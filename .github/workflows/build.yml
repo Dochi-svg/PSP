@@ -15,12 +15,18 @@ jobs:
           fetch-depth: 0
           submodules: false
 
-      - name: Init submodule
+      - name: Init semua submodule
         run: |
-          git submodule update --init \
-            ext/aemu_postoffice \
-            ext/rcheevos \
-            ext/libchdr
+          git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}' | while read p; do
+            if git ls-files -s -- "$p" | grep -q '^160000'; then
+              git submodule update --init --recursive -- "$p" || exit 1
+            fi
+          done
+          # library yang versinya terlalu lama di v1.20.4: ambil yang terbaru
+          git submodule update --init --remote ext/rcheevos ext/libchdr ext/aemu_postoffice
+          # oboe tidak terdaftar di repo, ambil manual
+          URL=$(git config -f .gitmodules --get submodule.ext/oboe.url || echo https://github.com/google/oboe)
+          [ -d ext/oboe/src ] || git clone --depth 1 "$URL" ext/oboe
 
       - name: Fetch tags (fallback, tidak boleh gagal)
         shell: bash
