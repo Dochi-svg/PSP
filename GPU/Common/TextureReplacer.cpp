@@ -32,6 +32,7 @@
 #include "Common/File/VFS/ZipFileReader.h"
 #include "Common/File/FileUtil.h"
 #include "Common/File/VFS/VFS.h"
+#include "Core/Util/PathUtil.h"
 #include "Common/StringUtils.h"
 #include "Common/System/OSD.h"
 #include "Common/Thread/ThreadManager.h"
@@ -47,25 +48,44 @@ static const std::string ZIP_FILENAME = "textures.zip";
 static const std::string NEW_TEXTURE_DIR = "new/";
 static const int VERSION = 1;
 static const double MAX_CACHE_SIZE = 4.0;
+
+// basisu only needs to be initialized once, to build some tables. This global is enough to track that.
+// Doesn't need to be deinited.
 static bool basisu_initialized = false;
+
+static void ScanForHashNamedFiles(VFSBackend *dir, std::map<ReplacementCacheKey, std::map<int, std::string>> *filenameMap);
+static void ComputeAliasMap(std::unordered_map<ReplacementCacheKey, std::string> *aliases, const std::map<ReplacementCacheKey, std::map<int, std::string>> &filenameMap);
 
 TextureReplacer::TextureReplacer(Draw::DrawContext *draw) {
 	if (!basisu_initialized) {
 		basist::basisu_transcoder_init();
 		basisu_initialized = true;
 	}
+
 	// We don't want to keep the draw object around, so extract the info we need.
-	if (draw->GetDataFormatSupport(Draw::DataFormat::BC3_UNORM_BLOCK)) formatSupport_.bc123 = true;
-	if (draw->GetDataFormatSupport(Draw::DataFormat::ASTC_4x4_UNORM_BLOCK)) formatSupport_.astc = true;
-	if (draw->GetDataFormatSupport(Draw::DataFormat::BC7_UNORM_BLOCK)) formatSupport_.bc7 = true;
-	if (draw->GetDataFormatSupport(Draw::DataFormat::ETC2_R8G8B8_UNORM_BLOCK)) formatSupport_.etc2 = true;
+	// In tests, draw may be null; formats then just default to unsupported.
+	if (draw) {
+		if (draw->GetDataFormatSupport(Draw::DataFormat::BC3_UNORM_BLOCK)) formatSupport_.bc123 = true;
+		if (draw->GetDataFormatSupport(Draw::DataFormat::ASTC_4x4_UNORM_BLOCK)) formatSupport_.astc = true;
+		if (draw->GetDataFormatSupport(Draw::DataFormat::BC7_UNORM_BLOCK)) formatSupport_.bc7 = true;
+		if (draw->GetDataFormatSupport(Draw::DataFormat::ETC2_R8G8B8_UNORM_BLOCK)) formatSupport_.etc2 = true;
+	}
 }
 
 TextureReplacer::~TextureReplacer() {
-	for (auto iter : levelCache_) {
+	for (const auto &iter : levelCache_) {
 		delete iter.second;
 	}
 	delete vfs_;
+}
+
+bool TextureReplacer::LoadPackForTesting(const Path &basePath, std::string *error, bool enableSaving) {
+	basePath_ = basePath;
+	gameID_ = "";
+	replaceEnabled_ = true;
+	saveEnabled_ = enableSaving;
+	replaceEnabled_ = LoadIni(error, false);
+	return replaceEnabled_;
 }
 
 void TextureReplacer::NotifyConfigChanged() {
@@ -89,8 +109,7 @@ void TextureReplacer::NotifyConfigChanged() {
 	}
 
 	if (!replaceEnabled_ && wasReplaceEnabled) {
-		delete vfs_;
-		vfs_ = nullptr;
+		DeleteVFS();
 		Decimate(ReplacerDecimateMode::ALL);
 	} else if (!wasReplaceEnabled && replaceEnabled_) {
 		std::string error;
@@ -105,29 +124,43 @@ void TextureReplacer::NotifyConfigChanged() {
 		std::string error;
 		bool result = LoadIni(&error, false);
 		if (!result) {
-			// Ignore errors here, just log if we successfully loaded an ini.
+			// Ignore errors here, just log if we successfully loaded an ini. But the VFS is gone, so replacement is off.
+			replaceEnabled_ = false;
 		} else {
 			INFO_LOG(Log::G3D, "Loaded INI file for saving.");
 		}
 	}
 }
 
+void TextureReplacer::DeleteVFS() {
+	// Everything in levelCache_ uses the VFS, and may have a load task running against it.
+	for (auto &repl : levelCache_) {
+		repl.second->Unload();
+	}
+	delete vfs_;
+	vfs_ = nullptr;
+}
+
 bool TextureReplacer::LoadIni(std::string *error, bool notify) {
-	hash_ = ReplacedTextureHash::QUICK;
+	textureHash_ = ReplacedTextureHash::QUICK;
 	aliases_.clear();
 	hashranges_.clear();
 	filtering_.clear();
 	reducehashranges_.clear();
+	// These hold what the old ini said about each texture, including "no replacement" markers.
+	// Only references go, the textures stay in levelCache_.
+	cache_.clear();
+	savedCache_.clear();
 
-	allowVideo_ = false;
+	indexed_.clear();
 	ignoreAddress_ = false;
 	reduceHash_ = false;
 	reduceHashGlobalValue = 0.5;
 	// Prevents dumping the mipmaps.
 	ignoreMipmap_ = false;
+	saveIndexed_ = SaveIndexedMode::OFF;
 
-	delete vfs_;
-	vfs_ = nullptr;
+	DeleteVFS();
 
 	Path zipPath = basePath_ / ZIP_FILENAME;
 
@@ -136,7 +169,11 @@ bool TextureReplacer::LoadIni(std::string *error, bool notify) {
 	if (!dir) {
 		INFO_LOG(Log::TexReplacement, "%s wasn't a zip file - opening the directory %s instead.", zipPath.c_str(), basePath_.c_str());
 		vfsIsZip_ = false;
-		dir = new DirectoryReader(basePath_);
+		// Android's shared storage, which is all a content URI can point at, already ignores case. Indexing a
+		// big pack there for nothing lists every directory through the content resolver, which can take long
+		// enough that loads and shutdown, which wait for it, hit an ANR.
+		const bool ignoreCase = basePath_.Type() != PathType::CONTENT_URI;
+		dir = new DirectoryReader(basePath_, ignoreCase);
 	} else {
 		if (!replaceEnabled_ && saveEnabled_) {
 			WARN_LOG(Log::TexReplacement, "Found zip file even though only saving is enabled! This is weird.");
@@ -158,6 +195,14 @@ bool TextureReplacer::LoadIni(std::string *error, bool notify) {
 		if (ini.GetOrCreateSection("games")->Get(gameID_.c_str(), &overrideFilename)) {
 			if (overrideFilename == "true") {
 				// Ignore it
+			} else if (HasParentDirComponent(overrideFilename)) {
+				// Same reason the [hashes] filenames are checked: for a directory-backed pack,
+				// DirectoryReader resolves this against the pack directory, so "../.." reaches
+				// anything on disk. Third-party packs are just downloads.
+				*error = "Override ini name must stay inside the pack: '" + overrideFilename + "'";
+				ERROR_LOG(Log::TexReplacement, "%s", error->c_str());
+				delete dir;
+				return false;
 			} else if (!overrideFilename.empty() && overrideFilename != INI_FILENAME) {
 				IniFile overrideIni;
 				iniLoaded = overrideIni.LoadFromVFS(*dir, overrideFilename);
@@ -191,14 +236,15 @@ bool TextureReplacer::LoadIni(std::string *error, bool notify) {
 			}
 			// Do what we can do anyway: Scan for textures and build the map.
 			std::map<ReplacementCacheKey, std::map<int, std::string>> filenameMap;
-			ScanForHashNamedFiles(dir, filenameMap);
+			ScanForHashNamedFiles(dir, &filenameMap);
 
 			if (filenameMap.empty()) {
 				WARN_LOG(Log::TexReplacement, "No replacement textures found.");
+				delete dir;
 				return false;
 			}
 
-			ComputeAliasMap(filenameMap);
+			ComputeAliasMap(&aliases_, filenameMap);
 		}
 	}
 
@@ -227,7 +273,7 @@ bool TextureReplacer::LoadIni(std::string *error, bool notify) {
 	return true;
 }
 
-void TextureReplacer::ScanForHashNamedFiles(VFSBackend *dir, std::map<ReplacementCacheKey, std::map<int, std::string>> &filenameMap) {
+static void ScanForHashNamedFiles(VFSBackend *dir, std::map<ReplacementCacheKey, std::map<int, std::string>> *filenameMap) {
 	// Scan the root of the texture folder/zip and preinitialize the hash map.
 	// TODO: Could put VFSFileReference into the map...
 	std::vector<File::FileInfo> filesInRoot;
@@ -250,13 +296,13 @@ void TextureReplacer::ScanForHashNamedFiles(VFSBackend *dir, std::map<Replacemen
 			int level = 0;  // sscanf might fail to pluck the level, but that's ok, we default to 0. sscanf doesn't write to non-matched outputs.
 			if (sscanf(hash.c_str(), "%16llx%8x_%d", &key.cachekey, &key.hash, &level) >= 1) {
 				// INFO_LOG(Log::TexReplacement, "hash-like file in root, adding: %s", file.name.c_str());
-				filenameMap[key][level] = file.name;
+				(*filenameMap)[key][level] = file.name;
 			}
 		}
 	}
 }
 
-void TextureReplacer::ComputeAliasMap(const std::map<ReplacementCacheKey, std::map<int, std::string>> &filenameMap) {
+static void ComputeAliasMap(std::unordered_map<ReplacementCacheKey, std::string> *aliases, const std::map<ReplacementCacheKey, std::map<int, std::string>> &filenameMap) {
 	for (auto &pair : filenameMap) {
 		std::string alias;
 		int mipIndex = 0;
@@ -278,7 +324,7 @@ void TextureReplacer::ComputeAliasMap(const std::map<ReplacementCacheKey, std::m
 				c = '/';
 			}
 		}
-		aliases_[pair.first] = alias;
+		(*aliases)[pair.first] = alias;
 	}
 }
 
@@ -292,29 +338,44 @@ bool TextureReplacer::LoadIniValues(IniFile &ini, VFSBackend *dir, bool isOverri
 		return false;
 	}
 	if (strcasecmp(hash.c_str(), "quick") == 0) {
-		hash_ = ReplacedTextureHash::QUICK;
+		textureHash_ = ReplacedTextureHash::QUICK;
 	} else if (strcasecmp(hash.c_str(), "xxh32") == 0) {
-		hash_ = ReplacedTextureHash::XXH32;
+		textureHash_ = ReplacedTextureHash::XXH32;
 	} else if (strcasecmp(hash.c_str(), "xxh64") == 0) {
-		hash_ = ReplacedTextureHash::XXH64;
+		textureHash_ = ReplacedTextureHash::XXH64;
 	} else if (!isOverride || !hash.empty()) {
 		*error = "textures.ini: Unsupported hash type: " + hash;
 		return false;
 	}
 
-	options->Get("video", &allowVideo_);
 	options->Get("ignoreAddress", &ignoreAddress_);
 	// Multiplies sizeInRAM/bytesPerLine in XXHASH by 0.5.
 	options->Get("reduceHash", &reduceHash_);
 	options->Get("ignoreMipmap", &ignoreMipmap_);
+	std::string saveIndexed;
+	if (options->Get("saveIndexed", &saveIndexed) && !saveIndexed.empty()) {
+		if (!strcasecmp(saveIndexed.c_str(), "all")) {
+			saveIndexed_ = SaveIndexedMode::ALL;
+		} else if (!strcasecmp(saveIndexed.c_str(), "true") || saveIndexed == "1") {
+			saveIndexed_ = SaveIndexedMode::LISTED;
+		} else if (!strcasecmp(saveIndexed.c_str(), "false") || saveIndexed == "0") {
+			saveIndexed_ = SaveIndexedMode::OFF;
+		} else {
+			ERROR_LOG(Log::TexReplacement, "Unsupported saveIndexed value: %s (use false, true or all)", saveIndexed.c_str());
+			saveIndexed_ = SaveIndexedMode::OFF;
+		}
+	}
 	options->Get("skipLastDXT1Blocks128x64", &skipLastDXT1Blocks128x64_);
 	options->Get("skipLastDXT1Blocks128x128", &skipLastDXT1Blocks128x128_);
-	if (reduceHash_ && hash_ == ReplacedTextureHash::QUICK) {
+	// These are subtracted from the hashed size, so can't be more than the blocks there are.
+	skipLastDXT1Blocks128x64_ = std::clamp(skipLastDXT1Blocks128x64_, 0, (128 / 4) * (64 / 4));
+	skipLastDXT1Blocks128x128_ = std::clamp(skipLastDXT1Blocks128x128_, 0, (128 / 4) * (128 / 4));
+	if (reduceHash_ && textureHash_ == ReplacedTextureHash::QUICK) {
 		reduceHash_ = false;
 		ERROR_LOG(Log::TexReplacement, "Texture Replacement: reduceHash option requires safer hash, use xxh32 or xxh64 instead.");
 	}
 
-	if (ignoreAddress_ && hash_ == ReplacedTextureHash::QUICK) {
+	if (ignoreAddress_ && textureHash_ == ReplacedTextureHash::QUICK) {
 		ignoreAddress_ = false;
 		ERROR_LOG(Log::TexReplacement, "Texture Replacement: ignoreAddress option requires safer hash, use xxh32 or xxh64 instead.");
 	}
@@ -329,7 +390,7 @@ bool TextureReplacer::LoadIniValues(IniFile &ini, VFSBackend *dir, bool isOverri
 	std::map<ReplacementCacheKey, std::map<int, std::string>> filenameMap;
 
 	if (dir) {
-		ScanForHashNamedFiles(dir, filenameMap);
+		ScanForHashNamedFiles(dir, &filenameMap);
 	}
 
 	std::string badFilenames;
@@ -351,6 +412,13 @@ bool TextureReplacer::LoadIniValues(IniFile &ini, VFSBackend *dir, bool isOverri
 			truncate_cpy(k, line.Key());
 			std::string_view v = line.Value();
 			if (sscanf(k, "%16llx%8x_%d", &key.cachekey, &key.hash, &level) >= 1) {
+				// Reject path traversal: a "../" component could make us read
+				// or write files outside the texture pack directory. '|' separates mip levels in the alias,
+				// so it would let a later level skip this check.
+				if (HasParentDirComponent(v) || v.find('|') != std::string_view::npos) {
+					ERROR_LOG(Log::TexReplacement, "Ignoring texture filename with parent dir component: %s", std::string(v).c_str());
+					continue;
+				}
 				// We allow empty filenames, to mark textures that we don't want to keep saving.
 				filenameMap[key][level] = v;
 				if (checkFilenames) {
@@ -379,11 +447,15 @@ bool TextureReplacer::LoadIniValues(IniFile &ini, VFSBackend *dir, bool isOverri
 	}
 
 	// Now, translate the filenameMap to the final aliasMap.
-	ComputeAliasMap(filenameMap);
+	ComputeAliasMap(&aliases_, filenameMap);
 
 	if (badFileNameCount > 0) {
 		auto err = GetI18NCategory(I18NCat::ERRORS);
-		g_OSD.Show(OSDType::MESSAGE_WARNING, err->T("textures.ini filenames may not be cross - platform(banned characters)"), badFilenames, 6.0f);
+		// Let's not bother with this warning on mobile. It's meant for texture pack authors, who are likely working on desktop.
+		// Though nowadays, you never know...
+#if !defined(MOBILE_DEVICE)
+		g_OSD.Show(OSDType::MESSAGE_WARNING, err->T("textures.ini filenames may not be cross-platform (banned characters)"), badFilenames, 6.0f);
+#endif
 		WARN_LOG(Log::TexReplacement, "Potentially bad filenames: %s", badFilenames.c_str());
 	}
 
@@ -400,6 +472,15 @@ bool TextureReplacer::LoadIniValues(IniFile &ini, VFSBackend *dir, bool isOverri
 		// Format: hashname = nearest or linear
 		for (const auto &[k, v] : filters) {
 			ParseFiltering(k, v);
+		}
+	}
+
+	if (ini.HasSection("indexed")) {
+		auto indexed = ini.GetOrCreateSection("indexed")->ToMap();
+		// Format: hashname = true. The image files then hold palette indices, which the
+		// game's palette colors, so one image serves every palette of the texture.
+		for (const auto &[k, v] : indexed) {
+			ParseIndexed(k, v);
 		}
 	}
 
@@ -445,8 +526,20 @@ void TextureReplacer::ParseHashRange(const std::string &key, const std::string &
 		return;
 	}
 
+	// Generous, PSP textures are at most 512x512. Values of 65536 or more would also spill into the other fields of the key.
+	if (fromW > 1024 || fromH > 1024) {
+		ERROR_LOG(Log::TexReplacement, "Ignoring invalid hashrange %s = %s, source bigger than 1024x1024", key.c_str(), value.c_str());
+		return;
+	}
+
 	if (toW > fromW || toH > fromH) {
 		ERROR_LOG(Log::TexReplacement, "Ignoring invalid hashrange %s = %s, range bigger than source", key.c_str(), value.c_str());
+		return;
+	}
+
+	if (toW == 0 || toH == 0) {
+		// These end up as desc_.newW/newH, which ReplacedTexture::Prepare divides by.
+		ERROR_LOG(Log::TexReplacement, "Ignoring invalid hashrange %s = %s, range is empty", key.c_str(), value.c_str());
 		return;
 	}
 
@@ -468,6 +561,23 @@ void TextureReplacer::ParseFiltering(const std::string &key, const std::string &
 		}
 	} else {
 		ERROR_LOG(Log::TexReplacement, "Unsupported syntax under [filtering]: %s", key.c_str());
+	}
+}
+
+void TextureReplacer::ParseIndexed(const std::string &key, const std::string &value) {
+	ReplacementCacheKey itemKey(0, 0);
+	if (sscanf(key.c_str(), "%16llx%8x", &itemKey.cachekey, &itemKey.hash) >= 1) {
+		if (!strcasecmp(value.c_str(), "true") || value == "1") {
+			indexed_[itemKey] = IndexedMode::CPU;
+		} else if (!strcasecmp(value.c_str(), "gpu")) {
+			indexed_[itemKey] = IndexedMode::GPU;
+		} else if (!strcasecmp(value.c_str(), "false") || value == "0") {
+			indexed_[itemKey] = IndexedMode::NONE;
+		} else {
+			ERROR_LOG(Log::TexReplacement, "Unsupported syntax under [indexed]: %s", value.c_str());
+		}
+	} else {
+		ERROR_LOG(Log::TexReplacement, "Unsupported syntax under [indexed]: %s", key.c_str());
 	}
 }
 
@@ -507,7 +617,7 @@ void TextureReplacer::ParseReduceHashRange(const std::string& key, const std::st
 u32 TextureReplacer::ComputeHash(u32 addr, int bufw, int w, int h, bool swizzled, GETextureFormat fmt, u16 maxSeenV) {
 	_dbg_assert_msg_(replaceEnabled_ || saveEnabled_, "Replacement not enabled");
 
-	// TODO: Take swizzled into account, like in QuickTexHash().
+	// TODO: Take swizzled into account, like in ComputeTextureHash().
 	// Note: Currently, only the MLB games are known to need this.
 
 	if (!LookupHashRange(addr, w, h, &w, &h)) {
@@ -524,6 +634,8 @@ u32 TextureReplacer::ComputeHash(u32 addr, int bufw, int w, int h, bool swizzled
 		reduceHashSize = LookupReduceHashRange(w, h);
 		// default to reduceHashGlobalValue which default is 0.5
 	}
+	// It's a reduction factor and comes from the pack's ini, so don't let it hash more than the texture.
+	reduceHashSize = std::clamp(reduceHashSize, 0.0f, 1.0f);
 
 	if (bufw <= w) {
 		// We can assume the data is contiguous.  These are the total used pixels.
@@ -537,15 +649,16 @@ u32 TextureReplacer::ComputeHash(u32 addr, int bufw, int w, int h, bool swizzled
 		}
 
 		// Hack for Yu Gi Oh texture hashing problem. See issue #19714
-		if (skipLastDXT1Blocks128x64_ && fmt == GE_TFMT_DXT1 && w == 128 && h == 64) {
+		// (reduceHash can make sizeInRAM smaller than all the blocks, so check it can't underflow.)
+		if (skipLastDXT1Blocks128x64_ && fmt == GE_TFMT_DXT1 && w == 128 && h == 64 && (u32)(8 * skipLastDXT1Blocks128x64_) < (u32)sizeInRAM) {
 			// Skip the last few blocks as specified.
 			sizeInRAM -= 8 * skipLastDXT1Blocks128x64_;
 		}
-		if (skipLastDXT1Blocks128x128_ && fmt == GE_TFMT_DXT1 && w == 128 && h == 128) {
+		if (skipLastDXT1Blocks128x128_ && fmt == GE_TFMT_DXT1 && w == 128 && h == 128 && (u32)(8 * skipLastDXT1Blocks128x128_) < (u32)sizeInRAM) {
 			sizeInRAM -= 8 * skipLastDXT1Blocks128x128_;
 		}
 
-		switch (hash_) {
+		switch (textureHash_) {
 		case ReplacedTextureHash::QUICK:
 			return StableQuickTexHash(checkp, sizeInRAM);
 		case ReplacedTextureHash::XXH32:
@@ -560,8 +673,16 @@ u32 TextureReplacer::ComputeHash(u32 addr, int bufw, int w, int h, bool swizzled
 		const u32 bytesPerLine = (textureBitsPerPixel[fmt] * w) / 8 * reduceHashSize;
 		const u32 stride = (textureBitsPerPixel[fmt] * bufw) / 8;
 
+		// Same sanity check as the contiguous path above - the rows are strided, so this is the
+		// span we actually touch. Without it, a large h walks far past the end of the region.
+		const u32 sizeInRAM = h > 0 ? (h - 1) * stride + bytesPerLine : 0;
+		if (Memory::MaxSizeAtAddress(addr) < sizeInRAM) {
+			ERROR_LOG(Log::G3D, "Can't hash a %d bytes texture at %08x - end point is outside memory", sizeInRAM, addr);
+			return 0;
+		}
+
 		u32 result = 0;
-		switch (hash_) {
+		switch (textureHash_) {
 		case ReplacedTextureHash::QUICK:
 			for (int y = 0; y < h; ++y) {
 				u32 rowHash = StableQuickTexHash(checkp, bytesPerLine);
@@ -594,13 +715,12 @@ u32 TextureReplacer::ComputeHash(u32 addr, int bufw, int w, int h, bool swizzled
 	}
 }
 
-ReplacedTexture *TextureReplacer::FindReplacement(u64 cachekey, u32 hash, int w, int h) {
+ReplacedTexture *TextureReplacer::FindReplacement(ReplacementCacheKey replacementKey, int w, int h) {
 	// Only actually replace if we're replacing.  We might just be saving.
-	if (!Enabled() || !g_Config.bReplaceTextures) {
+	if (!replaceEnabled_) {
 		return nullptr;
 	}
 
-	ReplacementCacheKey replacementKey(cachekey, hash);
 	auto it = cache_.find(replacementKey);
 	if (it != cache_.end()) {
 		return it->second.texture;
@@ -611,17 +731,22 @@ ReplacedTexture *TextureReplacer::FindReplacement(u64 cachekey, u32 hash, int w,
 	desc.newH = h;
 	desc.w = w;
 	desc.h = h;
-	desc.cachekey = cachekey;
-	desc.hash = hash;
-	LookupHashRange(cachekey >> 32, w, h, &desc.newW, &desc.newH);
+	desc.cacheKey = replacementKey;
+	desc.forceFiltering = (TextureFiltering)0;  // invalid value
 
+	// Hash ranges use the real address, since ComputeHash applies them. With ignoreAddress,
+	// a range with address 0 also matches.
+	LookupHashRange(replacementKey.Address(), w, h, &desc.newW, &desc.newH);
+
+	// cache_ stays keyed by the full key. ignoreAddress only affects finding the files.
+	ReplacementCacheKey lookupKey = replacementKey;
 	if (ignoreAddress_) {
-		cachekey = cachekey & 0xFFFFFFFFULL;
+		lookupKey.ZeroAddress();
 	}
 
 	bool foundAlias = false;
 	bool ignored = false;
-	std::string hashfiles = LookupHashFile(cachekey, hash, &foundAlias, &ignored);
+	std::string hashfiles = LookupHashFile(lookupKey, &foundAlias, &ignored);
 
 	// Early-out for ignored textures, let's not bother even starting a thread task.
 	if (ignored) {
@@ -632,38 +757,35 @@ ReplacedTexture *TextureReplacer::FindReplacement(u64 cachekey, u32 hash, int w,
 		return nullptr;
 	}
 
-	desc.forceFiltering = (TextureFiltering)0;  // invalid value
-	FindFiltering(cachekey, hash, &desc.forceFiltering);
+	FindFiltering(lookupKey, &desc.forceFiltering);
+	const IndexedMode indexedMode = LookupIndexed(lookupKey);
+	desc.indexed = indexedMode != IndexedMode::NONE;
+	desc.indexedOnGpu = indexedMode == IndexedMode::GPU;
 
-	if (!foundAlias) {
-		// We'll just need to generate the names for each level.
-		// By default, we look for png since that's also what's dumped.
-		// For other file formats, use the ini to create aliases.
-		desc.filenames.resize(MAX_REPLACEMENT_MIP_LEVELS);
-		for (int level = 0; level < desc.filenames.size(); level++) {
-			desc.filenames[level] = TextureReplacer::HashName(cachekey, hash, level) + ".png";
-		}
-		desc.logId = desc.filenames[0];
-		desc.hashfiles = desc.filenames[0];  // The generated filename of the top level is used as the key in the data cache.
-		hashfiles.clear();
-		hashfiles.reserve(desc.filenames[0].size() * (desc.filenames.size() + 1));
-		for (int level = 0; level < desc.filenames.size(); level++) {
-			hashfiles += desc.filenames[level];
-			hashfiles.push_back('|');
-		}
-	} else {
+	if (foundAlias) {
 		desc.logId = hashfiles;
 		SplitString(hashfiles, '|', desc.filenames);
 		desc.hashfiles = hashfiles;
+	} else {
+		DEBUG_LOG(Log::TexReplacement, "Replacement not found in alias list - skipping!");
+		// Not found in the alias map.
+		//
+		// Since we've added aliases generated from the file listing, if we didn't found an alias, that means that
+		// we shouldn't replace this texture. Add a marker to cache_.
+		ReplacedTextureRef ref{};
+		cache_.emplace(std::make_pair(replacementKey, ref));
+		return nullptr;
 	}
 
 	_dbg_assert_(!hashfiles.empty());
-	// OK, we might already have a matching texture, we use hashfiles as a key. Look it up in the level cache.
-	auto iter = levelCache_.find(hashfiles);
+	// OK, we might already have a matching texture. Textures sharing files can still differ in how
+	// they're scaled and filtered, so those go in the level cache key too.
+	std::string levelKey = StringFromFormat("%s#%dx%d>%dx%d#%d#%d", hashfiles.c_str(), desc.w, desc.h, desc.newW, desc.newH, (int)desc.forceFiltering, (int)indexedMode);
+	auto iter = levelCache_.find(levelKey);
 	if (iter != levelCache_.end()) {
 		// Insert an entry into the cache for faster lookup next time.
 		ReplacedTextureRef ref;
-		ref.hashfiles = hashfiles;
+		ref.hashfiles = levelKey;
 		ref.texture = iter->second;
 		cache_.emplace(std::make_pair(replacementKey, ref));
 		return iter->second;
@@ -676,12 +798,11 @@ ReplacedTexture *TextureReplacer::FindReplacement(u64 cachekey, u32 hash, int w,
 	ReplacedTexture *texture = new ReplacedTexture(vfs_, desc);
 
 	ReplacedTextureRef ref;
-	ref.hashfiles = hashfiles;
+	ref.hashfiles = levelKey;
 	ref.texture = texture;
 	cache_.emplace(std::make_pair(replacementKey, ref));
 
-	// Also, insert the level in the level cache so we can look up by desc_->hashfiles again.
-	levelCache_.emplace(std::make_pair(hashfiles, texture));
+	levelCache_.emplace(std::make_pair(levelKey, texture));
 	return texture;
 }
 
@@ -699,6 +820,11 @@ public:
 	Path saveFilename;
 
 	u32 replacedInfoHash = 0;
+
+	// With a palette, rgbaData holds one index per pixel instead.
+	bool indexed = false;
+	int numColors = 0;
+	u32 palette[256]{};
 
 	SaveTextureTask(u8 *_rgbaData) : rgbaData(_rgbaData) {}
 	~SaveTextureTask() {
@@ -734,7 +860,7 @@ public:
 		// going to write to to .png.
 		saveFilename = saveFilename.WithReplacedExtension(".png");
 
-		bool success = pngSave(saveFilename, rgbaData, w, h, 4);
+		bool success = indexed ? pngSaveIndexed(saveFilename, rgbaData, w, h, palette, numColors) : pngSave(saveFilename, rgbaData, w, h, 4);
 		if (!success) {
 			ERROR_LOG(Log::TexReplacement, "Saving texture to PNG produced errors.");
 		} else {
@@ -749,7 +875,7 @@ bool TextureReplacer::WillSave(const ReplacedTextureDecodeInfo &replacedInfo) co
 	// Don't save the PPGe texture.
 	if (replacedInfo.addr > 0x05000000 && replacedInfo.addr < PSP_GetKernelMemoryEnd())
 		return false;
-	if (replacedInfo.isVideo && !allowVideo_)
+	if (replacedInfo.isVideo)
 		return false;
 
 	return true;
@@ -776,9 +902,11 @@ void TextureReplacer::NotifyTextureDecoded(ReplacedTexture *texture, const Repla
 		cachekey = cachekey & 0xFFFFFFFFULL;
 	}
 
+	ReplacementCacheKey replacementKey(cachekey, replacedInfo.hash);
+
 	bool foundAlias = false;
 	bool ignored = false;
-	std::string replacedLevelNames = LookupHashFile(cachekey, replacedInfo.hash, &foundAlias, &ignored);
+	std::string replacedLevelNames = LookupHashFile(replacementKey, &foundAlias, &ignored);
 	if (ignored) {
 		// The ini file entry was set to empty string. We can early-out.
 		return;
@@ -793,13 +921,15 @@ void TextureReplacer::NotifyTextureDecoded(ReplacedTexture *texture, const Repla
 		hashfile = names[std::min(level, (int)(names.size() - 1))];
 	} else {
 		// Generate a new PNG filename, complete with level.
-		hashfile = HashName(cachekey, replacedInfo.hash, level) + ".png";
+		hashfile = HashName(replacementKey, level) + ".png";
 	}
 
-	ReplacementCacheKey replacementKey(cachekey, replacedInfo.hash);
+	if (level >= (int)ARRAY_SIZE(SavedTextureCacheData::levelSaved)) {
+		return;
+	}
 	auto it = savedCache_.find(replacementKey);
-	if (it != savedCache_.end()) {
-		// We've already saved this texture. Ignore it.
+	if (it != savedCache_.end() && it->second.levelSaved[level]) {
+		// We've already saved this level. Ignore it.
 		// We don't really care about changing the scale factor during runtime, only confusing.
 		return;
 	}
@@ -813,16 +943,16 @@ void TextureReplacer::NotifyTextureDecoded(ReplacedTexture *texture, const Repla
 		return;
 	}
 
-	// Only save the hashed portion of the PNG.
+	// Only save the hashed portion of the PNG, in case we have specified it in the ini file.
 	int lookupW;
 	int lookupH;
-	if (LookupHashRange(replacedInfo.addr, origW, origH, &lookupW, &lookupH)) {
+	if (LookupHashRange(replacedInfo.addr, origW, origH, &lookupW, &lookupH) && lookupW > 0 && lookupH > 0 && lookupW <= origW && lookupH <= origH) {
 		w = lookupW * (scaledW / origW);
 		h = lookupH * (scaledH / origH);
 	}
 
-
-	size_t saveBufSize = w * h * 4;
+	constexpr int bpp = 4;
+	size_t saveBufSize = (size_t)w * h * bpp;
 	u8 *saveBuf = (u8 *)malloc(saveBufSize);
 	if (!saveBuf) {
 		ERROR_LOG(Log::TexReplacement, "Failed to allocated %d bytes of memory for saving a texture", (int)saveBufSize);
@@ -832,7 +962,7 @@ void TextureReplacer::NotifyTextureDecoded(ReplacedTexture *texture, const Repla
 	// Copy data to a buffer so we can send it to the thread. Might as well compact-away the pitch
 	// while we're at it.
 	for (int y = 0; y < h; y++) {
-		memcpy(saveBuf + y * w * 4, (const u8 *)data + y * srcPitch, w * 4);
+		memcpy(saveBuf + (size_t)y * w * bpp, (const u8 *)data + (size_t)y * srcPitch, w * bpp);
 	}
 
 	SaveTextureTask *task = new SaveTextureTask(std::move(saveBuf));
@@ -852,6 +982,104 @@ void TextureReplacer::NotifyTextureDecoded(ReplacedTexture *texture, const Repla
 	saveData.levelH[level] = h;
 	saveData.levelSaved[level] = true;
 	saveData.lastTimeSaved = now;
+}
+
+// One image serves every palette of a texture, so the CLUT hash is zeroed (and the address too, if ignored).
+ReplacementCacheKey TextureReplacer::IndexedSaveKey(const ReplacedTextureDecodeInfo &replacedInfo) const {
+	ReplacementCacheKey key(replacedInfo.cachekey, replacedInfo.hash);
+	if (ignoreAddress_) {
+		key.ZeroAddress();
+	}
+	key.ZeroClutHash();
+	return key;
+}
+
+bool TextureReplacer::WillSaveIndexed(const ReplacedTextureDecodeInfo &replacedInfo) const {
+	if (saveIndexed_ == SaveIndexedMode::OFF || !WillSave(replacedInfo)) {
+		return false;
+	}
+	if (saveIndexed_ == SaveIndexedMode::ALL) {
+		return true;
+	}
+	// Only the ones listed in [indexed], found the same way as when replacing.
+	ReplacementCacheKey lookupKey(replacedInfo.cachekey, replacedInfo.hash);
+	if (ignoreAddress_) {
+		lookupKey.ZeroAddress();
+	}
+	return LookupIndexed(lookupKey) != IndexedMode::NONE;
+}
+
+bool TextureReplacer::HasSavedIndexed(const ReplacedTextureDecodeInfo &replacedInfo) const {
+	return savedCache_.find(IndexedSaveKey(replacedInfo)) != savedCache_.end();
+}
+
+void TextureReplacer::NotifyIndexedTextureDecoded(const ReplacedTextureDecodeInfo &replacedInfo, const u8 *indices, int srcPitch, const u32 *palette, int numColors, int w, int h) {
+	_assert_msg_(saveEnabled_, "Texture saving not enabled");
+	_assert_(srcPitch >= w);
+	_assert_(indices);
+	_assert_(numColors >= 1 && numColors <= 256);
+
+	if (!WillSaveIndexed(replacedInfo) || w <= 0 || h <= 0) {
+		return;
+	}
+
+	const ReplacementCacheKey saveKey = IndexedSaveKey(replacedInfo);
+	if (savedCache_.find(saveKey) != savedCache_.end()) {
+		return;
+	}
+
+	bool foundAlias = false;
+	bool ignored = false;
+	std::string replacedLevelNames = LookupHashFile(saveKey, &foundAlias, &ignored);
+	if (ignored) {
+		// The ini file entry was set to empty string.
+		return;
+	}
+
+	std::string hashfile;
+	if (!replacedLevelNames.empty()) {
+		// The user has named the file before, so it goes there (the first level, there's only one).
+		std::vector<std::string> names;
+		SplitString(replacedLevelNames, '|', names);
+		hashfile = names[0];
+	} else {
+		hashfile = HashName(saveKey, 0) + "_indexed.png";
+	}
+
+	// Only save the hashed portion of the PNG, in case we have specified it in the ini file.
+	int lookupW;
+	int lookupH;
+	if (LookupHashRange(replacedInfo.addr, w, h, &lookupW, &lookupH) && lookupW > 0 && lookupH > 0 && lookupW <= w && lookupH <= h) {
+		w = lookupW;
+		h = lookupH;
+	}
+
+	u8 *saveBuf = (u8 *)malloc((size_t)w * h);
+	if (!saveBuf) {
+		ERROR_LOG(Log::TexReplacement, "Failed to allocated %d bytes of memory for saving a texture", w * h);
+		return;
+	}
+	for (int y = 0; y < h; y++) {
+		memcpy(saveBuf + (size_t)y * w, indices + (size_t)y * srcPitch, w);
+	}
+
+	SaveTextureTask *task = new SaveTextureTask(saveBuf);
+	task->filename = basePath_ / hashfile;
+	task->saveFilename = newTextureDir_ / hashfile;
+	task->w = w;
+	task->h = h;
+	task->replacedInfoHash = replacedInfo.hash;
+	task->indexed = true;
+	task->numColors = numColors;
+	memcpy(task->palette, palette, numColors * sizeof(u32));
+	g_threadManager.EnqueueTask(task);
+
+	// Remember that we've saved this for next time.
+	SavedTextureCacheData &saveData = savedCache_[saveKey];
+	saveData.levelW[0] = w;
+	saveData.levelH[0] = h;
+	saveData.levelSaved[0] = true;
+	saveData.lastTimeSaved = time_now_d();
 }
 
 void TextureReplacer::Decimate(ReplacerDecimateMode mode) {
@@ -887,8 +1115,11 @@ void TextureReplacer::Decimate(ReplacerDecimateMode mode) {
 	lastTextureCacheSizeGB_ = totalSizeGB;
 }
 
-template <typename Key, typename Value>
-static typename std::unordered_map<Key, Value>::const_iterator LookupWildcard(const std::unordered_map<Key, Value> &map, Key &key, u64 cachekey, u32 hash, bool ignoreAddress) {
+template <typename Value>
+static typename std::unordered_map<ReplacementCacheKey, Value>::const_iterator LookupWildcard(const std::unordered_map<ReplacementCacheKey, Value> &map, ReplacementCacheKey key, bool ignoreAddress) {
+	u64 cachekey = key.CacheKey();
+	u32 hash = key.ContentsHash();
+
 	auto alias = map.find(key);
 	if (alias != map.end())
 		return alias;
@@ -926,19 +1157,27 @@ static typename std::unordered_map<Key, Value>::const_iterator LookupWildcard(co
 			return alias;
 	}
 
+	if (!ignoreAddress) {
+		// Address Only.
+		key.cachekey = cachekey & ~0xFFFFFFFFULL;
+		key.hash = 0;
+		alias = map.find(key);
+		if (alias != map.end())
+			return alias;
+	}
+
 	// Anything with this data hash (a little dangerous.)
 	key.cachekey = 0;
 	key.hash = hash;
 	return map.find(key);
 }
 
-bool TextureReplacer::FindFiltering(u64 cachekey, u32 hash, TextureFiltering *forceFiltering) {
-	if (!Enabled() || !g_Config.bReplaceTextures) {
+bool TextureReplacer::FindFiltering(ReplacementCacheKey replacementKey, TextureFiltering *forceFiltering) {
+	if (!replaceEnabled_) {
 		return false;
 	}
 
-	ReplacementCacheKey replacementKey(cachekey, hash);
-	auto filter = LookupWildcard(filtering_, replacementKey, cachekey, hash, ignoreAddress_);
+	auto filter = LookupWildcard(filtering_, replacementKey, ignoreAddress_);
 	if (filter == filtering_.end()) {
 		// Allow a global wildcard.
 		replacementKey.cachekey = 0;
@@ -952,9 +1191,13 @@ bool TextureReplacer::FindFiltering(u64 cachekey, u32 hash, TextureFiltering *fo
 	return false;
 }
 
-std::string TextureReplacer::LookupHashFile(u64 cachekey, u32 hash, bool *foundAlias, bool *ignored) {
-	ReplacementCacheKey key(cachekey, hash);
-	auto alias = LookupWildcard(aliases_, key, cachekey, hash, ignoreAddress_);
+TextureReplacer::IndexedMode TextureReplacer::LookupIndexed(ReplacementCacheKey key) const {
+	auto found = LookupWildcard(indexed_, key, ignoreAddress_);
+	return found != indexed_.end() ? found->second : IndexedMode::NONE;
+}
+
+std::string TextureReplacer::LookupHashFile(ReplacementCacheKey key, bool *foundAlias, bool *ignored) {
+	auto alias = LookupWildcard(aliases_, key, ignoreAddress_);
 	if (alias != aliases_.end()) {
 		// Note: this will be blank if explicitly ignored.
 		*foundAlias = true;
@@ -966,20 +1209,24 @@ std::string TextureReplacer::LookupHashFile(u64 cachekey, u32 hash, bool *foundA
 	return "";
 }
 
-std::string TextureReplacer::HashName(u64 cachekey, u32 hash, int level) {
+std::string TextureReplacer::HashName(ReplacementCacheKey key, int level) {
 	char hashname[16 + 8 + 1 + 11 + 1] = {};
 	if (level > 0) {
-		snprintf(hashname, sizeof(hashname), "%016llx%08x_%d", cachekey, hash, level);
+		snprintf(hashname, sizeof(hashname), "%016llx%08x_%d", key.cachekey, key.hash, level);
 	} else {
-		snprintf(hashname, sizeof(hashname), "%016llx%08x", cachekey, hash);
+		snprintf(hashname, sizeof(hashname), "%016llx%08x", key.cachekey, key.hash);
 	}
 
 	return hashname;
 }
 
 bool TextureReplacer::LookupHashRange(u32 addr, int w, int h, int *newW, int *newH) {
-	const u64 rangeKey = ((u64)addr << 32) | ((u64)w << 16) | h;
-	auto range = hashranges_.find(rangeKey);
+	const u64 sizeKey = ((u64)w << 16) | h;
+	auto range = hashranges_.find(((u64)addr << 32) | sizeKey);
+	if (range == hashranges_.end() && ignoreAddress_) {
+		// With ignoreAddress, a range with address 0 applies to every texture of that size.
+		range = hashranges_.find(sizeKey);
+	}
 	if (range != hashranges_.end()) {
 		const WidthHeightPair &wh = range->second;
 		*newW = wh.first;
@@ -1042,6 +1289,7 @@ hash = quick             # options available: "quick", "xxh32" - more accurate, 
 ignoreMipmap = true      # Usually, can just generate them with basisu, no need to dump.
 reduceHash = false       # Unsafe and can cause glitches in some cases, but allows to skip garbage data in some textures reducing endless duplicates as a side effect speeds up hashing as well, requires stronger hash like xxh32 or xxh64
 ignoreAddress = false    # Reduces duplicates at the cost of making hash less reliable, requires stronger hash like xxh32 or xxh64. Basically automatically sets the address to 0 in the dumped filenames.
+saveIndexed = false      # When dumping, textures with a palette (CLUT4/CLUT8) can be dumped as 8-bit palette PNGs of their indices, named <hash>_indexed.png, one for all palettes. "all" does that for every such texture, "true" only for the ones listed in [indexed]. Other textures are dumped as usual.
 
 [games]
 # Used to make it easier to install, and override settings for other regions.
@@ -1056,10 +1304,36 @@ ignoreAddress = false    # Reduces duplicates at the cost of making hash less re
 # This is useful for images that very clearly have smaller dimensions, like 480x272 image. They'll need to be redumped, since the hash will change. See the documentation.
 # Example: 08b31020,512,512 = 480,272
 # Example: 0x08b31020,512,512 = 480,272
+# With ignoreAddress = true, address 0 applies to all textures of that size that have no range of their own.
+# Example: 0,512,512 = 512,512 (always hash all 512 rows, so the hash doesn't depend on how much was drawn first)
 
 [filtering]
 # You can enforce specific filtering modes with this. Available modes are linear, nearest, auto. See the docs.
 # Example: 08d3961000000909ba70b2af = nearest
+
+[indexed]
+# Marks replacement images that hold palette indices instead of colors, for games that use many palettes
+# for one texture or let the player change them. The game's current palette colors the image, so a single
+# high resolution image works with every palette.
+# Supported files:
+# - PNG, either a palette (indexed) PNG, where the palette index of each pixel is used (the colors in the
+#   file's palette are ignored), or a grayscale PNG of at most 8 bits, where the gray value is the index.
+# - KTX2 in the R8_UNORM format (one byte per texel), uncompressed or with zstd supercompression, with the
+#   mipmaps stored in the file. This is lossless, and loads faster than PNG.
+# Lossy formats (Basis, DDS/BC, RGB/RGBA images) can't be used here, since a small error in an index picks
+# the wrong color. Mipmaps are not generated, only the levels in the file are used.
+# The image can have any resolution, for example 4x the original. The index values must match what the game uses.
+# Use the hashes section to name the file, with the CLUT hash set to 00000000 to match every palette.
+# Format: <address><clut hash><texture hash> = true
+# Example: 08d3961000000000ba70b2af = true
+# For textures where the game changes the palette often, use gpu instead of true. The indices are then
+# uploaded as they are and the palette is applied in the shader, so a palette change costs no CPU time and
+# builds no new texture. Only the first mip level is used, and the shader must support bitwise operations,
+# otherwise it falls back to true.
+# Example: 08d3961000000000ba70b2af = gpu
+# With saveIndexed in [options], dumped palette PNGs have the palette that the game used when dumping (for
+# viewing, the colors in it are ignored when loading). Add the file to [hashes] and the hash to this section
+# to use it.
 
 [reducehashranges]
 # Lets you set texture sizes where the hash range is reduced by a factor. See the docs.

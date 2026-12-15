@@ -16,14 +16,14 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
-#ifndef USING_QT_UI
 #include <png.h>
 #include <zlib.h>
-#endif
 #include "Common/Data/Encoding/Base64.h"
 #include "Common/StringUtils.h"
 #include "Core/Debugger/WebSocket/GPUBufferSubscriber.h"
 #include "Core/Debugger/WebSocket/WebSocketUtils.h"
+#include "Core/HLE/sceDisplay.h"
+#include "Core/MemMap.h"
 #include "Core/MIPS/MIPSDebugInterface.h"
 #include "Core/Screenshot.h"
 #include "GPU/Debugger/Stepping.h"
@@ -42,10 +42,6 @@ DebuggerSubscriber *WebSocketGPUBufferInit(DebuggerEventHandlerMap &map) {
 
 // Note: Calls req.Respond().  Other data can be added afterward.
 static bool StreamBufferToDataURI(DebuggerRequest &req, const GPUDebugBuffer &buf, bool isFramebuffer, bool includeAlpha, int stackWidth) {
-#ifdef USING_QT_UI
-	req.Fail("Not supported on Qt yet, pull requests accepted");
-	return false;
-#else
 	u8 *flipbuffer = nullptr;
 	u32 w = (u32)-1;
 	u32 h = (u32)-1;
@@ -57,8 +53,12 @@ static bool StreamBufferToDataURI(DebuggerRequest &req, const GPUDebugBuffer &bu
 
 	if (stackWidth > 0) {
 		u32 totalPixels = w * h;
-		w = stackWidth;
-		while ((totalPixels % w) != 0)
+		// stackWidth is client-supplied and otherwise unbounded; since totalPixels
+		// is the real (small) buffer size, clamping to it bounds this loop to at
+		// most totalPixels iterations instead of up to ~2 billion for a huge value.
+		// Keep it at least 1 to avoid a divide by zero below.
+		w = std::max<u32>(1, std::min((u32)stackWidth, totalPixels));
+		while (w > 1 && (totalPixels % w) != 0)
 			--w;
 		h = totalPixels / w;
 	}
@@ -157,7 +157,6 @@ static bool StreamBufferToDataURI(DebuggerRequest &req, const GPUDebugBuffer &bu
 	// End the string.
 	req.ws->AddFragment(false, "\"");
 	return true;
-#endif
 }
 
 static std::string DescribeFormat(GPUDebugBufferFormat fmt) {
@@ -181,9 +180,6 @@ static std::string DescribeFormat(GPUDebugBufferFormat fmt) {
 	case GPU_DBG_FORMAT_24BIT_8X: return "D24_X8";
 	case GPU_DBG_FORMAT_24X_8BIT: return "X24_S8";
 
-	case GPU_DBG_FORMAT_FLOAT_DIV_256: return "D32F_DIV_256";
-	case GPU_DBG_FORMAT_24BIT_8X_DIV_256: return "D32F_X8_DIV_256";
-
 	case GPU_DBG_FORMAT_888_RGB: return "R8G8B8_UNORM";
 
 	case GPU_DBG_FORMAT_INVALID:
@@ -195,7 +191,7 @@ static std::string DescribeFormat(GPUDebugBufferFormat fmt) {
 
 // Note: Calls req.Respond().  Other data can be added afterward.
 static bool StreamBufferToBase64(DebuggerRequest &req, const GPUDebugBuffer &buf, bool isFramebuffer) {
-	size_t length = buf.GetStride() * buf.GetHeight();
+	size_t length = buf.GetStride() * buf.GetHeight() * buf.PixelSize();
 
 	auto &json = req.Respond();
 	json.writeInt("width", buf.GetStride());
@@ -248,18 +244,20 @@ static void GenericStreamBuffer(DebuggerRequest &req, std::function<bool(const G
 	if (!func(buf, &isFramebuffer)) {
 		return req.Fail("Could not download output");
 	}
-	_assert_(buf != nullptr);
+	if (!buf) {
+		return req.Fail("No output available");
+	}
 
 	if (type == "base64") {
 		StreamBufferToBase64(req, *buf, isFramebuffer);
 	} else if (type == "uri") {
 		StreamBufferToDataURI(req, *buf, isFramebuffer, includeAlpha, stackWidth);
 	} else {
-		_assert_(false);
+		return req.Fail("Unexpected output type");
 	}
 }
 
-// Retrieve a screenshot (gpu.buffer.screenshot)
+// Retrieve a screenshot (gpu.buffer.screenshot). While the game has the display off, it's black.
 //
 // Parameters:
 //  - type: either 'uri' or 'base64' (optional, defaults to 'uri').
@@ -282,7 +280,22 @@ static void GenericStreamBuffer(DebuggerRequest &req, std::function<bool(const G
 void WebSocketGPUBufferScreenshot(DebuggerRequest &req) {
 	GenericStreamBuffer(req, [](const GPUDebugBuffer *&buf, bool *isFramebuffer) {
 		*isFramebuffer = false;
-		return GPUStepping::GPU_GetOutputFramebuffer(buf);
+		if (GPUStepping::GPU_GetOutputFramebuffer(buf)) {
+			return true;
+		}
+		// Without a backbuffer (headless Vulkan), the displayed PSP framebuffer is the closest thing.
+		PSPPointer<u8> displayAddr;
+		__DisplayGetFramebuf(&displayAddr, nullptr, nullptr, 0);
+		if (!Memory::IsValidAddress(displayAddr.ptr)) {
+			// The game has turned the display off (sceDisplaySetFrameBuf with 0), so the screen is black.
+			static GPUDebugBuffer black;
+			black.Allocate(480, 272, GE_FORMAT_8888);
+			memset(black.GetData(), 0, 480 * 272 * 4);
+			buf = &black;
+			return true;
+		}
+		*isFramebuffer = true;
+		return GPUStepping::GPU_GetCurrentFramebuffer(buf, GPU_DBG_FRAMEBUF_DISPLAY);
 	});
 }
 
@@ -392,6 +405,11 @@ void WebSocketGPUBufferTexture(DebuggerRequest &req) {
 	u32 level = 0;
 	if (!req.ParamU32("level", &level, false, DebuggerParamType::OPTIONAL))
 		return;
+	// Sanity check the level, to avoid overflow hacks. Also it just can't be very high,
+	// we currently support 12 levels for replacement (the PSP only supports 8).
+	if (level > 12) {
+		return req.Fail("Invalid level");
+	}
 
 	GenericStreamBuffer(req, [level](const GPUDebugBuffer *&buf, bool *isFramebuffer) {
 		return GPUStepping::GPU_GetCurrentTexture(buf, level, isFramebuffer);

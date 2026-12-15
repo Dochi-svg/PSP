@@ -9,6 +9,7 @@ enum {
 	ERROR_NET_INTERNAL = 0x80410002,
 	ERROR_NET_INVALID_ARG = 0x80410003,
 	ERROR_NET_NO_ENTRY = 0x80410004,
+	ERROR_NET_NOT_ENOUGH_STACK = 0x80410005,
 
 	// pspnet_core
 	ERROR_NET_CORE_NOT_TERMINATED = 0x80410101,
@@ -214,13 +215,15 @@ enum {
 #define	PSP_NET_INET_AF_MAX			31
 
 // Infrastructure ERRNO Values (similar to this https://github.com/eblot/newlib/blob/master/newlib/libc/include/sys/errno.h ?)
-#define	ERROR_INET_EINTR			4	// Interrupted system call 
+#define	ERROR_INET_EPERM			1	// Operation not permitted
+#define	ERROR_INET_EINTR			4	// Interrupted system call
 #define ERROR_INET_EBADF			9	//0x09  // Or was it 0x80010009 (SCE_ERROR_ERRNO_EBADF/SCE_KERNEL_ERROR_ERRNO_INVALID_FILE_DESCRIPTOR) ?
 #define ERROR_INET_EAGAIN			11	//0x0B  // Or was it 0x8001000B (SCE_ERROR_ERRNO_EAGAIN) ?
 #define ERROR_INET_EWOULDBLOCK		ERROR_INET_EAGAIN // Operation would block
 #define	ERROR_INET_EACCES			13	// Permission denied 
 #define	ERROR_INET_EFAULT			14	// Bad address 
 #define	ERROR_INET_EINVAL			22	// Invalid argument 
+#define	ERROR_INET_EMFILE			24	// Too many open files (pspautotests net/inet/errors)
 #define	ERROR_INET_ENOSPC			28	// No space left on device
 #define	ERROR_INET_EPIPE			32	// Broken pipe
 #define	ERROR_INET_ENOMSG			35	// No message of desired type
@@ -324,6 +327,5 @@ int convertSockoptNamePSP2Host(int optname, int level);
 int convertSockoptNameHost2PSP(int optname, int level);
 std::string inetSockoptName2str(int optname, int level);
 int convertInetErrnoHost2PSP(int error);
-int convertInetErrno2PSPError(int error);
 const char *convertInetErrno2str(int error);
 std::string convertNetError2str(uint32_t errorCode);

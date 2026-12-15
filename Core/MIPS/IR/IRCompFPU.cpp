@@ -15,7 +15,6 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
-#include "Core/Config.h"
 #include "Core/MemMap.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/MIPS/MIPSCodeUtils.h"
@@ -81,13 +80,31 @@ void IRFrontend::Comp_FPULS(MIPSOpcode op) {
 
 	CheckMemoryBreakpoint(rs, offset);
 
+	if (js.kernelMode) {
+		// Kernel code may reach hardware registers (MMIO). The kernel loads and stores handle those
+		// (and become ordinary ones where they can tell it's memory), so go through a GPR.
+		switch (op >> 26) {
+		case 49: // lwc1
+			ir.Write(IROp::LoadKernel32, IRTEMP_0, rs, 0, offset);
+			ir.Write(IROp::FMovFromGPR, ft, IRTEMP_0);
+			return;
+		case 57: // swc1
+			ir.Write(IROp::FMovToGPR, IRTEMP_0, ft);
+			ir.Write(IROp::StoreKernel32, IRTEMP_0, rs, 0, offset);
+			return;
+		default:
+			DISABLE;
+			return;
+		}
+	}
+
 	switch (op >> 26) {
-	case 49: //FI(ft) = Memory::Read_U32(addr); break; //lwc1
-		ir.Write(IROp::LoadFloat, ft, rs, ir.AddConstant(offset));
+	case 49: // lwc1
+		ir.Write(IROp::LoadFloat, ft, rs, 0, offset);
 		break;
 
-	case 57: //Memory::Write_U32(FI(ft), addr); break; //swc1
-		ir.Write(IROp::StoreFloat, ft, rs, ir.AddConstant(offset));
+	case 57: // swc1
+		ir.Write(IROp::StoreFloat, ft, rs, 0, offset);
 		break;
 
 	default:
@@ -207,10 +224,10 @@ void IRFrontend::Comp_mxc1(MIPSOpcode op) {
 			// This needs to insert fpcond.
 			ir.Write(IROp::FpCtrlToReg, rt);
 		} else if (fs == 0) {
-			ir.Write(IROp::SetConst, rt, ir.AddConstant(MIPSState::FCR0_VALUE));
+			ir.WriteSetConstant(rt, MIPSState::FCR0_VALUE);
 		} else {
 			// Unsupported regs are always 0.
-			ir.Write(IROp::SetConst, rt, ir.AddConstant(0));
+			ir.WriteSetConstant(rt, 0);
 		}
 		return;
 

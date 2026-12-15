@@ -78,7 +78,7 @@ static const IRMeta irMeta[] = {
 	{ IROp::Ext16to32, "Ext16to32", "GG" },
 	{ IROp::ReverseBits, "ReverseBits", "GG" },
 	{ IROp::Load8, "Load8", "GGC" },
-	{ IROp::Load8Ext, "Load8", "GGC" },
+	{ IROp::Load8Ext, "Load8Ext", "GGC" },
 	{ IROp::Load16, "Load16", "GGC" },
 	{ IROp::Load16Ext, "Load16Ext", "GGC" },
 	{ IROp::Load32, "Load32", "GGC" },
@@ -95,6 +95,15 @@ static const IRMeta irMeta[] = {
 	{ IROp::Store32Conditional, "Store32Conditional", "GGC", IRFLAG_SRC3DST },
 	{ IROp::StoreFloat, "StoreFloat", "FGC", IRFLAG_SRC3 },
 	{ IROp::StoreVec4, "StoreVec4", "VGC", IRFLAG_SRC3 },
+	// Barriers: a hardware register access has side effects, and mustn't move or merge.
+	{ IROp::LoadKernel8, "LoadKernel8", "GGC", IRFLAG_BARRIER },
+	{ IROp::LoadKernel8Ext, "LoadKernel8Ext", "GGC", IRFLAG_BARRIER },
+	{ IROp::LoadKernel16, "LoadKernel16", "GGC", IRFLAG_BARRIER },
+	{ IROp::LoadKernel16Ext, "LoadKernel16Ext", "GGC", IRFLAG_BARRIER },
+	{ IROp::LoadKernel32, "LoadKernel32", "GGC", IRFLAG_BARRIER },
+	{ IROp::StoreKernel8, "StoreKernel8", "GGC", IRFLAG_SRC3 | IRFLAG_BARRIER },
+	{ IROp::StoreKernel16, "StoreKernel16", "GGC", IRFLAG_SRC3 | IRFLAG_BARRIER },
+	{ IROp::StoreKernel32, "StoreKernel32", "GGC", IRFLAG_SRC3 | IRFLAG_BARRIER },
 	{ IROp::FAdd, "FAdd", "FFF" },
 	{ IROp::FSub, "FSub", "FFF" },
 	{ IROp::FMul, "FMul", "FFF" },
@@ -105,10 +114,15 @@ static const IRMeta irMeta[] = {
 	{ IROp::FSqrt, "FSqrt", "FF" },
 	{ IROp::FSin, "FSin", "FF" },
 	{ IROp::FCos, "FCos", "FF" },
-	{ IROp::FSqrt, "FSqrt", "FF" },
 	{ IROp::FRSqrt, "FRSqrt", "FF" },
 	{ IROp::FRecip, "FRecip", "FF" },
 	{ IROp::FAsin, "FAsin", "FF" },
+	{ IROp::FVSqrt, "FVSqrt", "FF" },
+	{ IROp::FExp2, "FExp2", "FF" },
+	{ IROp::FLog2, "FLog2", "FF" },
+	{ IROp::FHalfToFloat, "FHalfToFloat", "FFI" },
+	{ IROp::FSinCos, "FSinCos", "2F" },
+	{ IROp::FFloatToHalf2, "FFloatToHalf2", "FFF" },
 	{ IROp::FNeg, "FNeg", "FF" },
 	{ IROp::FSign, "FSign", "FF" },
 	{ IROp::FAbs, "FAbs", "FF" },
@@ -127,6 +141,12 @@ static const IRMeta irMeta[] = {
 	{ IROp::FMovToGPR, "FMovToGPR", "GF" },
 	{ IROp::OptFMovToGPRShr8, "OptFMovToGPRShr8", "GF" },
 	{ IROp::OptFCvtSWFromGPR, "OptFCvtSWFromGPR", "FG" },
+	{ IROp::OptExitToConstIfEqElse, "OptExitIfEqElse", "CGG", IRFLAG_EXIT },
+	{ IROp::OptExitToConstIfNeqElse, "OptExitIfNeqElse", "CGG", IRFLAG_EXIT },
+	{ IROp::OptExitToConstIfGtZElse, "OptExitIfGtZElse", "CG", IRFLAG_EXIT },
+	{ IROp::OptExitToConstIfGeZElse, "OptExitIfGeZElse", "CG", IRFLAG_EXIT },
+	{ IROp::OptExitToConstIfLtZElse, "OptExitIfLtZElse", "CG", IRFLAG_EXIT },
+	{ IROp::OptExitToConstIfLeZElse, "OptExitIfLeZElse", "CG", IRFLAG_EXIT },
 	{ IROp::FpCondFromReg, "FpCondFromReg", "_G" },
 	{ IROp::FpCondToReg, "FpCondToReg", "G" },
 	{ IROp::FpCtrlFromReg, "FpCtrlFromReg", "_G" },
@@ -138,6 +158,7 @@ static const IRMeta irMeta[] = {
 	{ IROp::FCmovVfpuCC, "FCmovVfpuCC", "FFI", IRFLAG_SRC3DST },
 	{ IROp::FCmpVfpuBit, "FCmpVfpuBit", "IFF" },
 	{ IROp::FCmpVfpuAggregate, "FCmpVfpuAggregate", "I" },
+	{ IROp::Vec4CmpVfpu, "Vec4CmpVfpu", "IVV" },
 	{ IROp::Vec4Init, "Vec4Init", "Vv" },
 	{ IROp::Vec4Shuffle, "Vec4Shuffle", "VVs" },
 	{ IROp::Vec4Blend, "Vec4Blend", "VVVc" },
@@ -147,9 +168,16 @@ static const IRMeta irMeta[] = {
 	{ IROp::Vec4Div, "Vec4Div", "VVV" },
 	{ IROp::Vec4Mul, "Vec4Mul", "VVV" },
 	{ IROp::Vec4Scale, "Vec4Scale", "VVF" },
-	{ IROp::Vec4Dot, "Vec4Dot", "FVV" },
+	{ IROp::Vec4VfpuDot, "Vec4VfpuDot", "FVV" },
+	{ IROp::Vec4VfpuMultiDot, "Vec4VfpuMultiDot", "VMVc" },
+	{ IROp::Vec4VfpuCross, "Vec4VfpuCross", "VVV" },
 	{ IROp::Vec4Neg, "Vec4Neg", "VV" },
 	{ IROp::Vec4Abs, "Vec4Abs", "VV" },
+	{ IROp::Vec4Min, "Vec4Min", "VVV" },
+	{ IROp::Vec4Max, "Vec4Max", "VVV" },
+	{ IROp::Vec4Slt, "Vec4Slt", "VVV" },
+	{ IROp::Vec4Sge, "Vec4Sge", "VVV" },
+	{ IROp::Vec4CvtScaledSW, "Vec4CvtScaledSW", "VVI" },
 
 		// Pack/Unpack
 	{ IROp::Vec2Unpack16To31, "Vec2Unpack16To31", "2F" },  // Note that the result is shifted down by 1, hence 31
@@ -157,8 +185,6 @@ static const IRMeta irMeta[] = {
 	{ IROp::Vec4Unpack8To32, "Vec4Unpack8To32", "VF" },
 	{ IROp::Vec4DuplicateUpperBitsAndShift1, "Vec4DuplicateUpperBitsAndShift1", "VV" },
 
-	{ IROp::Vec4ClampToZero, "Vec4ClampToZero", "VV" },
-	{ IROp::Vec2ClampToZero, "Vec2ClampToZero", "22" },
 	{ IROp::Vec4Pack32To8, "Vec4Pack32To8", "FV" },
 	{ IROp::Vec4Pack31To8, "Vec4Pack31To8", "FV" },
 	{ IROp::Vec2Pack32To16, "Vec2Pack32To16", "F2" },
@@ -176,6 +202,7 @@ static const IRMeta irMeta[] = {
 	{ IROp::ExitToConstIfLtZ, "ExitIfLtZ", "CG", IRFLAG_EXIT },
 	{ IROp::ExitToReg, "ExitToReg", "_G", IRFLAG_EXIT },
 	{ IROp::Syscall, "Syscall", "_C", IRFLAG_EXIT },
+	{ IROp::SyscallUnresolved, "SyscallUnresolved", "C", IRFLAG_EXIT },
 	{ IROp::Break, "Break", "", IRFLAG_EXIT },
 	{ IROp::SetPC, "SetPC", "_G" },
 	{ IROp::SetPCConst, "SetPC", "_C" },
@@ -196,6 +223,48 @@ static const IRMeta irMeta[] = {
 };
 
 const IRMeta *metaIndex[256];
+u8 irOpKinds[256];
+
+static u8 KindsOf(const IRMeta &m) {
+	u8 kinds = 0;
+	switch (m.op) {
+	case IROp::Load32Left:
+	case IROp::Load32Right:
+	case IROp::Store32Left:
+	case IROp::Store32Right:
+		kinds |= IRKIND_LEFT_RIGHT;
+		break;
+	case IROp::LoadKernel8:
+	case IROp::LoadKernel8Ext:
+	case IROp::LoadKernel16:
+	case IROp::LoadKernel16Ext:
+	case IROp::LoadKernel32:
+	case IROp::StoreKernel8:
+	case IROp::StoreKernel16:
+	case IROp::StoreKernel32:
+		kinds |= IRKIND_KERNEL_MEMORY;
+		break;
+	case IROp::FMovToGPR:
+		kinds |= IRKIND_FMOV_TO_GPR;
+		break;
+	case IROp::Load8:
+	case IROp::Load8Ext:
+	case IROp::Load16:
+	case IROp::Load16Ext:
+	case IROp::Load32:
+	case IROp::LoadFloat:
+	case IROp::LoadVec4:
+		kinds |= IRKIND_PLAIN_LOAD;
+		break;
+	default:
+		break;
+	}
+	for (int t = 0; t < 3; ++t) {
+		if (m.types[t] == 'V' || m.types[t] == 'M')
+			kinds |= IRKIND_VEC4;
+	}
+	return kinds;
+}
 
 // Is there a way to constexpr this?
 void InitIR() {
@@ -203,34 +272,29 @@ void InitIR() {
 		return;
 	for (size_t i = 0; i < ARRAY_SIZE(irMeta); i++) {
 		metaIndex[(int)irMeta[i].op] = &irMeta[i];
+		irOpKinds[(int)irMeta[i].op] = KindsOf(irMeta[i]);
 	}
 }
 
-void IRWriter::Write(IROp op, u8 dst, u8 src1, u8 src2) {
+void IRWriter::WriteFC(IROp op, u8 dst, u8 src1, u8 src2, float fconstant) {
+	u32 constant;
+	memcpy(&constant, &fconstant, sizeof(u32));
+
 	IRInst inst;
 	inst.op = op;
 	inst.dest = dst;
 	inst.src1 = src1;
 	inst.src2 = src2;
-	inst.constant = nextConst_;
-	insts_.push_back(inst);
-
-	nextConst_ = 0;
+	inst.constant = constant;
+	Write(inst);
 }
 
 void IRWriter::WriteSetConstant(u8 dst, u32 value) {
-	Write(IROp::SetConst, dst, AddConstant(value));
+	Write(IROp::SetConst, dst, 0, 0, value);
 }
 
-int IRWriter::AddConstant(u32 value) {
-	nextConst_ = value;
-	return 255;
-}
-
-int IRWriter::AddConstantFloat(float value) {
-	u32 val;
-	memcpy(&val, &value, 4);
-	return AddConstant(val);
+void IRWriter::WriteSetConstantFloat(u8 dst, float value) {
+	WriteFC(IROp::SetConstF, dst, 0, 0, value);
 }
 
 void IRWriter::ReplaceConstant(size_t instNumber, u32 newConstant) {
@@ -305,6 +369,9 @@ void DisassembleParam(char *buf, int bufSize, u8 param, char type, u32 constant)
 			snprintf(buf, bufSize, "f%d..f%d", param, param + 3);
 		}
 		break;
+	case 'M':
+		snprintf(buf, bufSize, "vf%d..vf%d", param - 32, param - 32 + 15);
+		break;
 	case '2':
 		if (param >= 32) {
 			snprintf(buf, bufSize, "vf%d,vf%d", param - 32, param - 32 + 1);
@@ -351,10 +418,6 @@ void DisassembleParam(char *buf, int bufSize, u8 param, char type, u32 constant)
 		snprintf(buf, bufSize, "?");
 		break;
 	}
-}
-
-const IRMeta *GetIRMeta(IROp op) {
-	return metaIndex[(int)op];
 }
 
 void DisassembleIR(char *buf, size_t bufsize, IRInst inst) {

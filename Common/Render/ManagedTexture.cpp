@@ -40,13 +40,9 @@ public:
 			return;
 		}
 
-		if (!tempImage_->LoadTextureLevelsFromFileData(buffer, fileSize, type_)) {
-			*state_ = ManagedTexture::LoadState::FAILED;
-			waitable_->Notify();
-			return;
-		}
+		bool success = tempImage_->LoadTextureLevelsFromFileData(buffer, fileSize, type_);
 		delete[] buffer;
-		*state_ = ManagedTexture::LoadState::SUCCESS;
+		*state_ = success ? ManagedTexture::LoadState::SUCCESS : ManagedTexture::LoadState::FAILED;
 		waitable_->Notify();
 	}
 
@@ -57,11 +53,6 @@ private:
 	ImageFileType type_;
 	ManagedTexture::LoadState *state_;
 };
-
-TempImage::~TempImage() {
-	// Make sure you haven't forgotten to call Free.
-	_dbg_assert_(levels[0] == nullptr);
-}
 
 static Draw::DataFormat ZimToT3DFormat(int zim) {
 	switch (zim) {
@@ -87,7 +78,7 @@ ImageFileType DetectImageFileType(const uint8_t *data, size_t size) {
 	}
 }
 
-bool TempImage::LoadTextureLevelsFromFileData(const uint8_t *data, size_t size, ImageFileType typeSuggestion) {
+bool TempImage::LoadTextureLevelsFromFileData(const uint8_t *data, size_t size, ImageFileType typeSuggestion, int maxWidth, int maxHeight) {
 	if (typeSuggestion == ImageFileType::DETECT) {
 		typeSuggestion = DetectImageFileType(data, size);
 	}
@@ -103,12 +94,24 @@ bool TempImage::LoadTextureLevelsFromFileData(const uint8_t *data, size_t size, 
 	switch (typeSuggestion) {
 	case ImageFileType::ZIM:
 		numLevels = LoadZIMPtr((const uint8_t *)data, size, width, height, &zimFlags, levels);
+		if (numLevels <= 0) {
+			numLevels = 0;
+			return false;
+		}
+		// Everything below treats the data as four bytes per pixel.
+		if ((zimFlags & ZIM_FORMAT_MASK) != ZIM_RGBA8888 || width[0] > maxWidth || height[0] > maxHeight) {
+			ERROR_LOG(Log::IO, "Unsupported ZIM: format %d, %dx%d", zimFlags & ZIM_FORMAT_MASK, width[0], height[0]);
+			free(levels[0]);
+			levels[0] = nullptr;
+			numLevels = 0;
+			return false;
+		}
 		fmt = ZimToT3DFormat(zimFlags & ZIM_FORMAT_MASK);
 		ConvertRGBA8888ToPremulAlpha((u32 *)levels[0], (const u32 *)levels[0], width[0] * height[0]);
 		break;
 
 	case ImageFileType::PNG:
-		if (1 == pngLoadPtr((const unsigned char *)data, size, &width[0], &height[0], &levels[0])) {
+		if (1 == pngLoadPtr((const unsigned char *)data, size, &width[0], &height[0], &levels[0], maxWidth, maxHeight)) {
 			numLevels = 1;
 			fmt = Draw::DataFormat::R8G8B8A8_UNORM;
 			if (!levels[0]) {
@@ -126,6 +129,22 @@ bool TempImage::LoadTextureLevelsFromFileData(const uint8_t *data, size_t size, 
 	case ImageFileType::JPEG:
 	{
 		int actual_components = 0;
+		if (size > INT_MAX) {
+			return false;
+		}
+		// Check the size before decoding.
+		{
+			jpgd::jpeg_decoder_mem_stream stream(data, (jpgd::uint)size);
+			jpgd::jpeg_decoder decoder(&stream);
+			if (decoder.get_error_code() != jpgd::JPGD_SUCCESS) {
+				ERROR_LOG(Log::IO, "Bad JPEG header");
+				return false;
+			}
+			if (decoder.get_width() <= 0 || decoder.get_height() <= 0 || decoder.get_width() > maxWidth || decoder.get_height() > maxHeight) {
+				ERROR_LOG(Log::IO, "JPEG too large: %dx%d (max %dx%d)", decoder.get_width(), decoder.get_height(), maxWidth, maxHeight);
+				return false;
+			}
+		}
 		unsigned char *jpegBuf = jpgd::decompress_jpeg_image_from_memory(data, (int)size, &width[0], &height[0], &actual_components, 4);
 		if (jpegBuf) {
 			numLevels = 1;
@@ -169,9 +188,9 @@ Draw::Texture *CreateTextureFromTempImage(Draw::DrawContext *draw, const TempIma
 	return draw->CreateTexture(desc);
 }
 
-Draw::Texture *CreateTextureFromFileData(Draw::DrawContext *draw, const uint8_t *data, size_t dataSize, ImageFileType type, bool generateMips, const char *name) {
+Draw::Texture *CreateTextureFromFileData(Draw::DrawContext *draw, const uint8_t *data, size_t dataSize, ImageFileType type, bool generateMips, const char *name, int maxWidth, int maxHeight) {
 	TempImage image;
-	if (!image.LoadTextureLevelsFromFileData(data, dataSize, type)) {
+	if (!image.LoadTextureLevelsFromFileData(data, dataSize, type, maxWidth, maxHeight)) {
 		return nullptr;
 	}
 	Draw::Texture *texture = CreateTextureFromTempImage(draw, image, generateMips, name);
@@ -179,14 +198,14 @@ Draw::Texture *CreateTextureFromFileData(Draw::DrawContext *draw, const uint8_t 
 	return texture;
 }
 
-Draw::Texture *CreateTextureFromFile(Draw::DrawContext *draw, const char *filename, ImageFileType type, bool generateMips) {
+Draw::Texture *CreateTextureFromFile(Draw::DrawContext *draw, const char *filename, ImageFileType type, bool generateMips, int maxWidth, int maxHeight) {
 	size_t fileSize;
 	uint8_t *buffer = g_VFS.ReadFile(filename, &fileSize);
 	if (!buffer) {
 		ERROR_LOG(Log::IO, "Failed to read file '%s'", filename);
 		return nullptr;
 	}
-	Draw::Texture *texture = CreateTextureFromFileData(draw, buffer, fileSize, type, generateMips, filename);
+	Draw::Texture *texture = CreateTextureFromFileData(draw, buffer, fileSize, type, generateMips, filename, maxWidth, maxHeight);
 	delete[] buffer;
 	return texture;
 }

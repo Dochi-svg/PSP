@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <mutex>
@@ -28,6 +29,7 @@
 #endif
 
 #include "Common/Data/Text/I18n.h"
+#include "Common/Data/Text/StringWriter.h"
 #include "Common/Profiler/Profiler.h"
 #include "Common/System/System.h"
 #include "Common/System/OSD.h"
@@ -48,6 +50,7 @@
 #include "Core/HLE/sceDisplay.h"
 #include "Core/HLE/sceKernel.h"
 #include "Core/HLE/sceNet.h"
+#include "Core/HLE/scePower.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceKernelInterrupt.h"
 #include "Core/HW/Display.h"
@@ -61,6 +64,12 @@
 #include "GPU/Common/FramebufferManagerCommon.h"
 #include "GPU/Common/PostShader.h"
 #include "GPU/Debugger/Record.h"
+
+#if PPSSPP_PLATFORM(SWITCH)
+#include <switch.h>
+// Missing usleep in the toolchain
+#define usleep(n) svcSleepThread((_s64)n * 1000)
+#endif
 
 struct FrameBufferState {
 	u32 topaddr;
@@ -92,11 +101,50 @@ static bool framebufIsLatched;
 
 static int enterVblankEvent = -1;
 static int leaveVblankEvent = -1;
+// Threads whose vblank wait is over, released a little after the vblank. They're released inside
+// the interrupt now (see hleEnterVblank), so this only fills from a state saved with some pending.
+static int vblankWakeEvent = -1;
+static std::vector<SceUID> vblankWakePending;
 static int afterFlipEvent = -1;
 static int lagSyncEvent = -1;
 
-static double lastLagSync = 0.0;
+// Lag sync keeps emulated time in step with the wall clock: lagSyncEmuBase (emulated us) was reached at
+// lagSyncRealBase, and each sync waits for the wall clock to catch up from there.
+static double lagSyncRealBase = 0.0;
+static u64 lagSyncEmuBase = 0;
+static float lagSyncScale = 1.0f;
 static bool lagSyncScheduled = false;
+static const int LAG_SYNC_INTERVAL_US = 1000;
+// Further behind than this (a pause, or loading), start over from now instead of catching up. Like the
+// frame throttle's limit, it lets the odd slow frame be made up for.
+static const double LAG_SYNC_MAX_BEHIND = 0.1;
+// Only sleep once this far ahead, which keeps it to a few hundred wakeups a second.
+static const double LAG_SYNC_MIN_SLEEP = 0.002;
+// How late the OS wakes a lag sync sleep, on average. Sleeps ask for that much less.
+static double lagSyncWakeLate = 0.0;
+
+// Pacing every millisecond only pays while there's time to spare. A host that's nearly flat out paces
+// per frame instead (bursting, with the frame throttle's waits, as without lag sync), and goes back
+// once it has time to spare again. Measured over windows of wall time: the share of it
+// spent waiting, either in lag sync or in the frame throttle.
+static bool lagSyncBursting = false;
+static double lagSyncWindowStart = 0.0;
+static double lagSyncWindowIdle = 0.0;
+static int lagSyncIdleWindows = 0;
+static const double LAG_SYNC_WINDOW = 1.0;
+static const double LAG_SYNC_BURST_BELOW = 0.10;
+static const double LAG_SYNC_PACE_ABOVE = 0.25;
+static const int LAG_SYNC_PACE_WINDOWS = 2;
+static LagSyncStats lagSyncStats;
+// How far emulation recently fell behind the wall clock while pacing, a stall in a busy frame for
+// example. The audio buffer needs that much room on top. The most over the last few seconds, so
+// stalls that recur keep it up while a single long one (loading a state) is soon forgotten.
+// Read from the audio thread.
+static const int LAG_SYNC_BEHIND_SECONDS = 5;
+static double lagSyncBehind[LAG_SYNC_BEHIND_SECONDS]{};
+static int lagSyncBehindSecond = 0;
+static double lagSyncBehindSecondStart = 0.0;
+static std::atomic<int> lagSyncBehindPeakUs{};
 
 static int numSkippedFrames;
 static bool hasSetMode;
@@ -119,6 +167,11 @@ static double curFrameTime;
 static double lastFrameTime;
 static double nextFrameTime;
 static int numVBlanksSinceFlip;
+// Host timestamp of the last flip we let through, for the fast-forward flip limiter in
+// __DisplayFlip. Up here with the rest of them so a boot resets it - as a static inside the
+// function it kept a timestamp from whatever ran before, and the first flip of a new game was
+// compared against it.
+static double lastFlipHostTime;
 
 const int PSP_DISPLAY_MODE_LCD = 0;
 
@@ -129,8 +182,9 @@ std::map<SceUID, int> vblankPausedWaits;
 
 // STATE END
 
-// The vblank period is 731.5 us (0.7315 ms)
-const double vblankMs = 0.7315;
+// The vblank ends ~818us after its interrupt, early in line 14 (pspautotests display/vblankphase;
+// display/vblanklen measures 730-740us from sceDisplayWaitVblankStart returning).
+const double vblankMs = 0.818;
 // These are guesses based on tests.
 const double vsyncStartMs = 0.5925;
 const double vsyncEndMs = 0.7265;
@@ -141,13 +195,32 @@ enum {
 	PSP_DISPLAY_SETBUF_NEXTFRAME = 1
 };
 
+// What the vblank interrupt costs the CPU: with no handler, and around the handlers when there are
+// some (pspautotests display/vblankphase).
+static const int VBLANK_NO_HANDLER_US = 66;
+static const int VBLANK_HANDLER_ENTRY_US = 29;
+static const int VBLANK_HANDLER_EXIT_US = 40;
+
 // For the "max 60 fps" setting.
 static int lastFlipsTooFrequent = 0;
 static u64 lastFlipCycles = 0;
 static u64 nextFlipCycles = 0;
 
+// For limiting the frame rate to 30fps. Not saved: after a load, pacing starts over.
+static u64 lastVblankTicks = 0;
+// When the GE was done with the last frame, paced or not. 0 when there's none yet.
+static u64 pacedFrameDoneTicks = 0;
+static bool flippedSincePacedFrame = false;
+// Times the game switched to a different framebuffer: its real frame rate, for headless's
+// --frame-stats. Setting the same buffer again (some games do it every vblank) doesn't count.
+static u32 lastSetTopaddr = 0;
+static int framebufChanges = 0;
+// How far past a vblank a paced frame is done.
+static const double PACE_MARGIN_MS = 1.0;
+
 void hleEnterVblank(u64 userdata, int cyclesLate);
 void hleLeaveVblank(u64 userdata, int cyclesLate);
+static void hleVblankWake(u64 userdata, int cyclesLate);
 void hleAfterFlip(u64 userdata, int cyclesLate);
 void hleLagSync(u64 userdata, int cyclesLate);
 
@@ -165,21 +238,66 @@ static bool UseLagSync() {
 	return g_Config.bForceLagSync && !UseAutoFrameSkip();
 }
 
-static void ScheduleLagSync(int over = 0) {
-	lagSyncScheduled = UseLagSync();
-	if (lagSyncScheduled) {
-		// Reset over if it became too high, such as after pausing or initial loading.
-		// There's no real sense in it being more than 1/60th of a second.
-		if (over > 1000000 / framerate) {
-			over = 0;
+// Whether lag sync should be pacing right now: on, and not fallen back to bursts.
+static bool WantLagSyncPacing() {
+	return UseLagSync() && !lagSyncBursting;
+}
+
+static void ResetLagSyncBase() {
+	lagSyncRealBase = time_now_d();
+	lagSyncEmuBase = CoreTiming::GetGlobalTimeUs();
+}
+
+static void UpdateLagSyncBehind(double behind, double now) {
+	if (now - lagSyncBehindSecondStart >= 1.0) {
+		// A long gap (a pause) skips seconds, which all count as quiet.
+		const int seconds = std::min((int)(now - lagSyncBehindSecondStart), LAG_SYNC_BEHIND_SECONDS);
+		for (int i = 0; i < seconds; i++) {
+			lagSyncBehindSecond = (lagSyncBehindSecond + 1) % LAG_SYNC_BEHIND_SECONDS;
+			lagSyncBehind[lagSyncBehindSecond] = 0.0;
 		}
-		CoreTiming::ScheduleEvent(usToCycles(1000 + over), lagSyncEvent, 0);
-		lastLagSync = time_now_d();
+		lagSyncBehindSecondStart = now;
 	}
+	lagSyncBehind[lagSyncBehindSecond] = std::max(lagSyncBehind[lagSyncBehindSecond], behind);
+	double peak = 0.0;
+	for (double b : lagSyncBehind) {
+		peak = std::max(peak, b);
+	}
+	lagSyncBehindPeakUs.store((int)(peak * 1000000.0), std::memory_order_relaxed);
+	lagSyncStats.maxBehind = std::max(lagSyncStats.maxBehind, behind);
+	if (behind > 0.003) {
+		lagSyncStats.stalls++;
+	}
+}
+
+static void ResetLagSyncWindow(double now) {
+	lagSyncWindowStart = now;
+	lagSyncWindowIdle = 0.0;
+}
+
+// Starts or stops lag sync to match the setting.
+static void ScheduleLagSync() {
+	CoreTiming::UnscheduleEvent(lagSyncEvent, 0);
+	if (!UseLagSync()) {
+		lagSyncBursting = false;
+	}
+	lagSyncScheduled = WantLagSyncPacing();
+	ResetLagSyncWindow(time_now_d());
+	lagSyncIdleWindows = 0;
+	if (lagSyncScheduled) {
+		ResetLagSyncBase();
+		CoreTiming::ScheduleEvent(usToCycles(LAG_SYNC_INTERVAL_US), lagSyncEvent, 0);
+	}
+}
+
+// wakeUs: the extra exit cost of the threads this vblank released.
+static void SetVblankHandlerCosts(int wakeUs) {
+	__SetIntrHandlerCosts(PSP_VBLANK_INTR, (int)usToCycles(VBLANK_HANDLER_ENTRY_US), (int)usToCycles(VBLANK_HANDLER_EXIT_US + wakeUs));
 }
 
 void __DisplayInit() {
 	__DisplaySetFramerate();
+	SetVblankHandlerCosts(0);
 	hasSetMode = false;
 	mode = 0;
 	resumeMode = 0;
@@ -198,19 +316,30 @@ void __DisplayInit() {
 	lastFlipsTooFrequent = 0;
 	lastFlipCycles = 0;
 	nextFlipCycles = 0;
+	lastVblankTicks = 0;
+	pacedFrameDoneTicks = 0;
+	flippedSincePacedFrame = false;
 	wasPaused = false;
 
 	enterVblankEvent = CoreTiming::RegisterEvent("EnterVBlank", &hleEnterVblank);
 	leaveVblankEvent = CoreTiming::RegisterEvent("LeaveVBlank", &hleLeaveVblank);
+	vblankWakeEvent = CoreTiming::RegisterEvent("VBlankWake", &hleVblankWake);
+	vblankWakePending.clear();
 	afterFlipEvent = CoreTiming::RegisterEvent("AfterFlip", &hleAfterFlip);
 
 	lagSyncEvent = CoreTiming::RegisterEvent("LagSync", &hleLagSync);
+	lagSyncBursting = false;
+	lagSyncWakeLate = 0.0;
+	lagSyncStats = LagSyncStats();
+	std::fill(std::begin(lagSyncBehind), std::end(lagSyncBehind), 0.0);
+	lagSyncBehindPeakUs = 0;
 	ScheduleLagSync();
 
 	CoreTiming::ScheduleEvent(msToCycles(frameMs - vblankMs), enterVblankEvent, 0);
 	curFrameTime = 0.0;
 	nextFrameTime = 0.0;
 	lastFrameTime = 0.0;
+	lastFlipHostTime = 0.0;
 
 	__KernelRegisterWaitTypeFuncs(WAITTYPE_VBLANK, __DisplayVblankBeginCallback, __DisplayVblankEndCallback);
 }
@@ -221,13 +350,34 @@ struct GPUStatistics_v0 {
 	int moreInts[15];
 };
 
+// A savestate's display framebuffer, straight from the file. The stride can be anything (the PSP
+// takes negative ones, and GE dump playback sets others): presenting checks that.
+static void SanitizeLoadedFramebuf(FrameBufferState &fb) {
+	const bool validAddr = fb.topaddr == 0 || Memory::IsRAMAddress(fb.topaddr) || Memory::IsVRAMAddress(fb.topaddr);
+	if (!validAddr || fb.fmt < GE_FORMAT_565 || fb.fmt > GE_FORMAT_8888) {
+		ERROR_LOG(Log::SaveState, "Savestate has an invalid display framebuffer (%08x, format %d), turning the display off", fb.topaddr, (int)fb.fmt);
+		fb.topaddr = 0;
+		fb.fmt = GE_FORMAT_8888;
+	}
+}
+
 void __DisplayDoState(PointerWrap &p) {
-	auto s = p.Section("sceDisplay", 1, 7);
+	auto s = p.Section("sceDisplay", 1, 8);
 	if (!s)
 		return;
 
+	if (p.mode == p.MODE_READ) {
+		// What a state from before the interrupt handlers saved their costs gets. A newer one
+		// overwrites this when the handlers are loaded, which comes later.
+		SetVblankHandlerCosts(0);
+	}
+
 	Do(p, framebuf);
 	Do(p, latchedFramebuf);
+	if (p.mode == p.MODE_READ) {
+		SanitizeLoadedFramebuf(framebuf);
+		SanitizeLoadedFramebuf(latchedFramebuf);
+	}
 	Do(p, framebufIsLatched);
 	DisplayHWDoState(p, s <= 2);
 	Do(p, hasSetMode);
@@ -249,14 +399,27 @@ void __DisplayDoState(PointerWrap &p) {
 	CoreTiming::RestoreRegisterEvent(leaveVblankEvent, "LeaveVBlank", &hleLeaveVblank);
 	Do(p, afterFlipEvent);
 	CoreTiming::RestoreRegisterEvent(afterFlipEvent, "AfterFlip", &hleAfterFlip);
+	if (s >= 8) {
+		Do(p, vblankWakeEvent);
+		Do(p, vblankWakePending);
+	} else {
+		vblankWakeEvent = -1;
+		vblankWakePending.clear();
+	}
+	CoreTiming::RestoreRegisterEvent(vblankWakeEvent, "VBlankWake", &hleVblankWake);
 
 	if (s >= 5) {
 		Do(p, lagSyncEvent);
 		Do(p, lagSyncScheduled);
 		CoreTiming::RestoreRegisterEvent(lagSyncEvent, "LagSync", &hleLagSync);
-		lastLagSync = time_now_d();
-		if (lagSyncScheduled != UseLagSync()) {
-			ScheduleLagSync();
+		if (p.mode == p.MODE_READ) {
+			// Start over pacing: whether this host needs to burst is measured again.
+			lagSyncBursting = false;
+			if (lagSyncScheduled != WantLagSyncPacing()) {
+				ScheduleLagSync();
+			} else {
+				ResetLagSyncBase();
+			}
 		}
 	} else {
 		lagSyncEvent = -1;
@@ -273,7 +436,7 @@ void __DisplayDoState(PointerWrap &p) {
 	gstate_c.DoState(p);
 	if (s < 2) {
 		// This shouldn't have been savestated anyway, but it was.
-		// It's unlikely to overlap with the first value in gpuStats.
+		// It's unlikely to overlap with the first value in gpuStats.perFrame.
 		int gpuVendorTemp = 0;
 		p.ExpectVoid(&gpuVendorTemp, sizeof(gpuVendorTemp));
 	}
@@ -283,12 +446,19 @@ void __DisplayDoState(PointerWrap &p) {
 	}
 
 	if (s < 7) {
-		u64 now = CoreTiming::GetTicks();
+		u64 now = CoreTiming::GetTicks(currentMIPS);
 		lastFlipCycles = now;
 		nextFlipCycles = now;
 	} else {
 		Do(p, lastFlipCycles);
 		Do(p, nextFlipCycles);
+	}
+	if (p.mode == p.MODE_READ) {
+		// Not saved. Start counting again rather than carry over the session before the load.
+		lastFlipsTooFrequent = 0;
+		lastVblankTicks = 0;
+		pacedFrameDoneTicks = 0;
+		flippedSincePacedFrame = false;
 	}
 
 	gpu->DoState(p);
@@ -301,13 +471,14 @@ void __DisplayDoState(PointerWrap &p) {
 
 void __DisplayShutdown() {
 	vblankWaitingThreads.clear();
+	vblankWakePending.clear();
 }
 
 void __DisplayVblankBeginCallback(SceUID threadID, SceUID prevCallbackId) {
 	SceUID pauseKey = prevCallbackId == 0 ? threadID : prevCallbackId;
 
-	// This means two callbacks in a row.  PSP crashes if the same callback waits inside itself (may need more testing.)
-	// TODO: Handle this better?
+	// Shouldn't happen: each nesting level pauses under its own key, and on hardware a callback can
+	// nest only one level (a CB wait that would go deeper never returns.)
 	if (vblankPausedWaits.find(pauseKey) != vblankPausedWaits.end()) {
 		return;
 	}
@@ -323,7 +494,7 @@ void __DisplayVblankBeginCallback(SceUID threadID, SceUID prevCallbackId) {
 	}
 
 	if (waitData.threadID != threadID) {
-		WARN_LOG_REPORT(Log::sceDisplay, "sceDisplayWaitVblankCB: could not find waiting thread info.");
+		WARN_LOG(Log::sceDisplay, "sceDisplayWaitVblankCB: could not find waiting thread info.");
 		return;
 	}
 
@@ -354,9 +525,10 @@ void __DisplayVblankEndCallback(SceUID threadID, SceUID prevCallbackId) {
 
 void __DisplaySetWasPaused() {
 	wasPaused = true;
+	ResetLagSyncWindow(time_now_d());
 }
 
-// TOOD: Should return 59.997?
+// TODO: Should return 59.997?
 static int FrameTimingLimit() {
 	if (!NetworkAllowSpeedControl()) {
 		return 60;
@@ -378,12 +550,18 @@ static int FrameTimingLimit() {
 		return 0;
 	// Can't slow down in hardcore mode.
 	if (PSP_CoreParameter().fpsLimit == FPSLimit::CUSTOM1)
-		return fixRate(g_Config.iFpsLimit1);
+		return fixRate(AltSpeedPercentToFps(g_Config.iAltSpeedPercent1));
 	if (PSP_CoreParameter().fpsLimit == FPSLimit::CUSTOM2)
-		return fixRate(g_Config.iFpsLimit2);
+		return fixRate(AltSpeedPercentToFps(g_Config.iAltSpeedPercent2));
 	if (PSP_CoreParameter().fpsLimit == FPSLimit::ANALOG)
 		return fixRate(PSP_CoreParameter().analogFpsLimit);
+	if (PSP_CoreParameter().fpsLimit == FPSLimit::DEBUGGER)
+		return fixRate(PSP_CoreParameter().debuggerFpsLimit);
 	return framerate;
+}
+
+int __DisplayGetFrameTimingLimit() {
+	return FrameTimingLimit();
 }
 
 static bool FrameTimingThrottled() {
@@ -395,7 +573,8 @@ static void DoFrameDropLogging(float scaledTimestep) {
 		const double actualTimestep = curFrameTime - lastFrameTime;
 
 		char stats[4096];
-		__DisplayGetDebugStats(stats, sizeof(stats));
+		StringWriter w(stats);
+		__DisplayGetDebugStats(w);
 		NOTICE_LOG(Log::sceDisplay, "Dropping frames - budget = %.2fms / %.1ffps, actual = %.2fms (+%.2fms) / %.1ffps\n%s", scaledTimestep * 1000.0, 1.0 / scaledTimestep, actualTimestep * 1000.0, (actualTimestep - scaledTimestep) * 1000.0, 1.0 / actualTimestep, stats);
 	}
 }
@@ -447,11 +626,14 @@ static void DoFrameTiming(bool throttle, bool *skipFrame, float scaledTimestep, 
 		}
 	}
 
-	if (curFrameTime < nextFrameTime && throttle) {
+	// Lag sync paces emulation already. A wait here too would be out of phase with it, and it would race
+	// to catch up afterwards.
+	if (curFrameTime < nextFrameTime && throttle && !lagSyncScheduled) {
 		// If time gap is huge just jump (somebody fast-forwarded)
 		if (nextFrameTime - curFrameTime > 2*scaledTimestep) {
 			nextFrameTime = curFrameTime;
 		} else {
+			lagSyncWindowIdle += nextFrameTime - curFrameTime;
 			// Wait until we've caught up.
 			// If we're ending the frame here, we'll defer the sleep until after the command buffers
 			// have been handed off to the render thread, for some more overlap.
@@ -470,7 +652,7 @@ static void DoFrameTiming(bool throttle, bool *skipFrame, float scaledTimestep, 
 
 static void DoFrameIdleTiming() {
 	PROFILE_THIS_SCOPE("timing");
-	if (!FrameTimingThrottled() || !g_Config.bEnableSound || wasPaused) {
+	if (!FrameTimingThrottled() || !g_Config.bEnableSound || wasPaused || lagSyncScheduled) {
 		return;
 	}
 
@@ -500,45 +682,113 @@ static void DoFrameIdleTiming() {
 #else
 			const double left = goal - cur_time;
 			if (left > 0.0f && left < 1.0f) {  // Sanity check
-				usleep((long)(left * 1000000));
+				sleep_us((int)(left * 1000000), "frame-idle");
 			}
 #endif
 		}
+		lagSyncWindowIdle += time_now_d() - before;
 
-		if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::FRAME_GRAPH || coreCollectDebugStats) {
+		if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::FRAME_GRAPH || g_coreCollectDebugStats) {
 			DisplayNotifySleep(time_now_d() - before);
 		}
 	}
 }
 
+// Picks between pacing every millisecond and bursting, once per window (see lagSyncBursting).
+static void UpdateLagSyncMode() {
+	if (!UseLagSync() || !FrameTimingThrottled()) {
+		return;
+	}
+	const double now = time_now_d();
+	const double length = now - lagSyncWindowStart;
+	if (length < LAG_SYNC_WINDOW) {
+		return;
+	}
+	const double idle = lagSyncWindowIdle / length;
+	ResetLagSyncWindow(now);
+	// A window this long had the emulator stopped in it (the debugger, say), which says nothing about
+	// the host.
+	if (length > LAG_SYNC_WINDOW * 2) {
+		return;
+	}
+	if (!lagSyncBursting) {
+		if (idle < LAG_SYNC_BURST_BELOW) {
+			INFO_LOG(Log::sceDisplay, "Lag sync: %.0f%% idle, bursting instead", idle * 100.0);
+			lagSyncBursting = true;
+			lagSyncStats.bursts++;
+			ScheduleLagSync();
+		}
+		return;
+	}
+	lagSyncIdleWindows = idle > LAG_SYNC_PACE_ABOVE ? lagSyncIdleWindows + 1 : 0;
+	if (lagSyncIdleWindows >= LAG_SYNC_PACE_WINDOWS) {
+		INFO_LOG(Log::sceDisplay, "Lag sync: %.0f%% idle, pacing again", idle * 100.0);
+		lagSyncBursting = false;
+		ScheduleLagSync();
+	}
+}
+
+void __DisplayGetLagSyncStats(LagSyncStats *stats) {
+	*stats = lagSyncStats;
+	stats->bursting = lagSyncBursting;
+}
+
+double __DisplayGetLagSyncBehindPeak() {
+	return lagSyncBehindPeakUs.load(std::memory_order_relaxed) / 1000000.0;
+}
+
+LagSyncMode __DisplayGetLagSyncMode() {
+	if (lagSyncScheduled) {
+		return LagSyncMode::PACING;
+	}
+	return UseLagSync() ? LagSyncMode::BURSTING : LagSyncMode::OFF;
+}
+
 void hleEnterVblank(u64 userdata, int cyclesLate) {
+	// Counted per frame: Tools/profile_report.py compares a frame's length with the vblanks in it.
+	PROFILE_THIS_SCOPE("vblank");
 	int vbCount = userdata;
 
+	UpdateLagSyncMode();
+
 	VERBOSE_LOG(Log::sceDisplay, "Enter VBlank %i", vbCount);
+
+	lastVblankTicks = CoreTiming::GetTicks(currentMIPS) - cyclesLate;
+
+	__PowerCheckLockedClock();
 
 	DisplayFireVblankStart();
 
 	CoreTiming::ScheduleEvent(msToCycles(vblankMs) - cyclesLate, leaveVblankEvent, vbCount + 1);
 
-	// Trigger VBlank interrupt handlers.
-	__TriggerInterrupt(PSP_INTR_IMMEDIATE | PSP_INTR_ONLY_IF_ENABLED | PSP_INTR_ALWAYS_RESCHED, PSP_VBLANK_INTR, PSP_INTR_SUB_ALL);
-
-	// Wake up threads waiting for VBlank
-	u32 error;
-	bool wokeThreads = false;
+	// The interrupt comes as the last line ends (the counters wrap inside it) and takes ~66us of
+	// CPU, or ~78us with a handler, which runs ~29us in. It also releases the threads waiting for
+	// this vblank, after the handlers: a lone waiter gets the CPU ~81us after the interrupt, or ~91us
+	// with a handler, and each extra waiter holds the first back ~3us more (pspautotests
+	// display/vblankphase). Which vblank a wait is for is decided here, so a thread that starts
+	// waiting in between waits a whole frame.
+	int released = 0;
 	for (size_t i = 0; i < vblankWaitingThreads.size(); i++) {
 		if (--vblankWaitingThreads[i].vcountUnblock == 0) {
-			// Only wake it if it wasn't already released by someone else.
-			SceUID waitID = __KernelGetWaitID(vblankWaitingThreads[i].threadID, WAITTYPE_VBLANK, error);
-			if (waitID == 1) {
-				__KernelResumeThreadFromWait(vblankWaitingThreads[i].threadID, 0);
-				wokeThreads = true;
-			}
+			const SceUID threadID = vblankWaitingThreads[i].threadID;
 			vblankWaitingThreads.erase(vblankWaitingThreads.begin() + i--);
+			u32 error;
+			if (__KernelGetWaitID(threadID, WAITTYPE_VBLANK, error) == 1) {
+				__KernelResumeThreadFromWait(threadID, 0);
+				released++;
+			}
 		}
 	}
-	if (wokeThreads) {
-		__KernelReSchedule("entered vblank");
+	const int wakeUs = released > 0 ? 7 + 3 * (released - 1) : 0;
+	SetVblankHandlerCosts(wakeUs);
+
+	const bool taken = __InterruptsEnabled() && !__IsInInterrupt();
+	const int handlers = __TriggerInterrupt(PSP_INTR_IMMEDIATE | PSP_INTR_ONLY_IF_ENABLED | PSP_INTR_ALWAYS_RESCHED, PSP_VBLANK_INTR, PSP_INTR_SUB_ALL);
+	if (taken && handlers == 0) {
+		currentMIPS->downcount -= (int)usToCycles(VBLANK_NO_HANDLER_US + wakeUs);
+	} else if (released && !taken) {
+		// No interrupt to return from, so nothing else will hand them the CPU.
+		__KernelReSchedule("vblank waiters released");
 	}
 
 	// We use the emulation timebase here, for auto movements to be smooth as seen from the game.
@@ -582,6 +832,8 @@ void __DisplaySetDisplayLayoutConfig(const DisplayLayoutConfig &config) {
 }
 
 void __DisplayFlip(int cyclesLate) {
+	// Runs on each vblank that hasn't flipped yet, and holds the frame-idle sleep.
+	PROFILE_THIS_SCOPE("flip");
 	if (!gpu) {
 		_dbg_assert_(gpu);
 		// Something has gone wrong.
@@ -643,12 +895,11 @@ void __DisplayFlip(int cyclesLate) {
 	// Alternative to frameskip fast-forward, where we draw everything.
 	// Useful if skipping a frame breaks graphics or for checking drawing speed.
 	if (g_frameTiming.FastForwardNeedsSkipFlip() && (!FrameTimingThrottled() || refreshRateNeedsSkip)) {
-		static double lastFlip = 0;
 		double now = time_now_d();
-		if ((now - lastFlip) < 1.0f / refreshRate) {
+		if ((now - lastFlipHostTime) < 1.0f / refreshRate) {
 			forceNoFlip = true;
 		} else {
-			lastFlip = now;
+			lastFlipHostTime = now;
 		}
 	}
 
@@ -674,7 +925,7 @@ void __DisplayFlip(int cyclesLate) {
 	}
 
 	if (fbDirty) {
-		gpuStats.numFlips++;
+		gpuStats.totals.numFlips++;
 	}
 
 	float scaledTimestep = (float)numVBlanksSinceFlip * timePerVblank;
@@ -690,7 +941,7 @@ void __DisplayFlip(int cyclesLate) {
 		// 4 here means 1 drawn, 4 skipped - so 12 fps minimum.
 		maxFrameskip = frameSkipNum;
 	}
-	if (numSkippedFrames >= maxFrameskip || gpuDebug->GetRecorder()->IsActivePending()) {
+	if (numSkippedFrames >= maxFrameskip || gpu->GetRecorder()->IsActivePending()) {
 		skipFrame = false;
 	}
 
@@ -718,7 +969,7 @@ void __DisplayFlip(int cyclesLate) {
 	CoreTiming::ScheduleEvent(0 - cyclesLate, afterFlipEvent, 0);
 	numVBlanksSinceFlip = 0;
 
-	if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::FRAME_GRAPH || coreCollectDebugStats) {
+	if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::FRAME_GRAPH || g_coreCollectDebugStats) {
 		// Track how long we sleep (whether vsync or sleep_ms.)
 		DisplayNotifySleep(time_now_d() - frameSleepStart, frameSleepPos);
 	}
@@ -730,8 +981,25 @@ void hleAfterFlip(u64 userdata, int cyclesLate) {
 	PPGeNotifyFrame();
 
 	// This seems like as good a time as any to check if the config changed.
-	if (lagSyncScheduled != UseLagSync()) {
+	if (lagSyncScheduled != WantLagSyncPacing()) {
 		ScheduleLagSync();
+	}
+}
+
+static void hleVblankWake(u64 userdata, int cyclesLate) {
+	u32 error;
+	bool wokeThreads = false;
+	for (SceUID threadID : vblankWakePending) {
+		// Only wake it if it wasn't already released by someone else.
+		SceUID waitID = __KernelGetWaitID(threadID, WAITTYPE_VBLANK, error);
+		if (waitID == 1) {
+			__KernelResumeThreadFromWait(threadID, 0);
+			wokeThreads = true;
+		}
+	}
+	vblankWakePending.clear();
+	if (wokeThreads) {
+		__KernelReSchedule("vblank waiters released");
 	}
 }
 
@@ -762,29 +1030,40 @@ void hleLagSync(u64 userdata, int cyclesLate) {
 		scale = (float)framerate / fpsLimit;
 	}
 
-	const double goal = lastLagSync + (scale / 1000.0f);
-	double before = time_now_d();
-	// Don't lag too long ever, if they leave it paused.
-	double now = before;
-	while (now < goal && goal < now + 0.01) {
-		// Tight loop on win32 - intentionally, as timing is otherwise not precise enough.
-		// TODO: Use the precise waits if available
-#ifndef _WIN32
-		const double left = goal - now;
-		if (left > 0.0f && left < 1.0f) {  // Sanity check
-			usleep((long)(left * 1000000.0));
-		}
-#else
-		yield();
-#endif
-		now = time_now_d();
+	if (scale != lagSyncScale) {
+		lagSyncScale = scale;
+		ResetLagSyncBase();
 	}
 
-	const int emuOver = (int)cyclesToUs(cyclesLate);
-	const int over = (int)((now - goal) * 1000000);
-	ScheduleLagSync(over - emuOver);
+	// Measured from a fixed base rather than from the previous sync, so oversleeping doesn't add up.
+	const double emulated = (double)(CoreTiming::GetGlobalTimeUs() - lagSyncEmuBase) / 1000000.0;
+	const double goal = lagSyncRealBase + emulated * scale;
+	const double before = time_now_d();
+	double now = before;
+	if (before > goal + LAG_SYNC_MAX_BEHIND || goal > before + LAG_SYNC_MAX_BEHIND) {
+		ResetLagSyncBase();
+		lagSyncStats.resets++;
+	} else if (goal - before >= LAG_SYNC_MIN_SLEEP) {
+		// Being late doesn't add up (the goal is measured from the base), so there's no need to spin
+		// for the exact time.
+		sleep_approx(goal - before - lagSyncWakeLate, "lag-sync");
+		now = time_now_d();
+		lagSyncWakeLate = std::clamp(lagSyncWakeLate + (now - goal) * 0.125, 0.0, LAG_SYNC_MIN_SLEEP * 0.5);
+		lagSyncWindowIdle += now - before;
+		lagSyncStats.sleeps++;
+		lagSyncStats.slept += now - before;
+		lagSyncStats.late += now - goal;
+		UpdateLagSyncBehind(0.0, now);
+	} else {
+		UpdateLagSyncBehind(before - goal, before);
+	}
 
-	if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::FRAME_GRAPH || coreCollectDebugStats) {
+	lagSyncScheduled = WantLagSyncPacing();
+	if (lagSyncScheduled) {
+		CoreTiming::ScheduleEvent(usToCycles(LAG_SYNC_INTERVAL_US) - cyclesLate, lagSyncEvent, 0);
+	}
+
+	if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::FRAME_GRAPH || g_coreCollectDebugStats) {
 		DisplayNotifySleep(now - before);
 	}
 }
@@ -794,7 +1073,15 @@ static u32 sceDisplayIsVblank() {
 }
 
 void __DisplayWaitForVblanks(const char *reason, int vblanks, bool callbacks) {
-	const s64 ticksIntoFrame = CoreTiming::GetTicks() - DisplayFrameStartTicks();
+	// Nothing can wait in an interrupt handler or with dispatch disabled, and sceDisplaySetMode
+	// then returns 0 without waiting (pspautotests intr/waits). Gods Eater Burst calls it from its
+	// vblank handler, and the wait went to the idle thread the handler runs on. Once both idle
+	// threads were waiting there was nothing left to schedule.
+	if (__IsInInterrupt() || !__KernelIsDispatchEnabled()) {
+		return;
+	}
+
+	const s64 ticksIntoFrame = CoreTiming::GetTicks(currentMIPS) - DisplayFrameStartTicks();
 	const s64 cyclesToNextVblank = msToCycles(frameMs) - ticksIntoFrame;
 
 	// These syscalls take about 115 us, so if the next vblank is before then, we're waiting extra.
@@ -804,12 +1091,14 @@ void __DisplayWaitForVblanks(const char *reason, int vblanks, bool callbacks) {
 	}
 
 	vblankWaitingThreads.push_back(WaitVBlankInfo(__KernelGetCurThread(), vblanks));
+	// Threads that wait again straight after a vblank take turns ~12us apart (display/vblankphase).
+	hleEatMicro(6);
 	__KernelWaitCurThread(WAITTYPE_VBLANK, 1, 0, 0, callbacks, reason);
 }
 
 static u32 sceDisplaySetMode(int displayMode, int displayWidth, int displayHeight) {
 	if (displayMode != PSP_DISPLAY_MODE_LCD || displayWidth != 480 || displayHeight != 272) {
-		WARN_LOG_REPORT(Log::sceDisplay, "Video out requested, not supported: mode=%d size=%d,%d", displayMode, displayWidth, displayHeight);
+		WARN_LOG(Log::sceDisplay, "Video out requested, not supported: mode=%d size=%d,%d", displayMode, displayWidth, displayHeight);
 	}
 	if (displayMode != PSP_DISPLAY_MODE_LCD) {
 		return hleLogWarning(Log::sceDisplay, SCE_KERNEL_ERROR_INVALID_MODE, "invalid mode");
@@ -844,9 +1133,9 @@ void __DisplaySetFramebuf(u32 topaddr, int linesize, int pixelFormat, int sync) 
 		// Doing it in non-buffered though creates problems (black screen) on occasion though
 		// so let's not.
 		if (!flippedThisFrame && !g_Config.bSkipBufferEffects) {
-			double before_flip = time_now_d();
+			const double before_flip = time_now_d();
 			__DisplayFlip(0);
-			double after_flip = time_now_d();
+			const double after_flip = time_now_d();
 			// Ignore for debug stats.
 			hleSetFlipTime(after_flip - before_flip);
 		}
@@ -862,7 +1151,7 @@ void __DisplaySetFramebuf(u32 topaddr, int linesize, int pixelFormat, int sync) 
 }
 
 // Some games (GTA) never call this during gameplay, so bad place to put a framerate counter.
-int sceDisplaySetFramebuf(u32 topaddr, int linesize, int pixelformat, int sync) {
+int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelformat, int sync) {
 	if (sync != PSP_DISPLAY_SETBUF_IMMEDIATE && sync != PSP_DISPLAY_SETBUF_NEXTFRAME) {
 		return hleLogError(Log::sceDisplay, SCE_KERNEL_ERROR_INVALID_MODE, "invalid sync mode");
 	}
@@ -881,7 +1170,7 @@ int sceDisplaySetFramebuf(u32 topaddr, int linesize, int pixelformat, int sync) 
 
 	if (sync == PSP_DISPLAY_SETBUF_IMMEDIATE) {
 		if ((GEBufferFormat)pixelformat != latchedFramebuf.fmt || linesize != latchedFramebuf.stride) {
-			return hleReportWarning(Log::sceDisplay, SCE_KERNEL_ERROR_INVALID_MODE, "must change latched framebuf first");
+			return hleLogWarning(Log::sceDisplay, SCE_KERNEL_ERROR_INVALID_MODE, "must change latched framebuf first");
 		}
 	}
 
@@ -903,7 +1192,7 @@ int sceDisplaySetFramebuf(u32 topaddr, int linesize, int pixelformat, int sync) 
 		// Otherwise it'll always be ahead if the game messes up even once.
 		const s64 LEEWAY_CYCLES_PER_FLIP = usToCycles(10);
 
-		u64 now = CoreTiming::GetTicks();
+		u64 now = CoreTiming::GetTicks(mips);
 		s64 cyclesAhead = nextFlipCycles - now;
 		if (cyclesAhead > FLIP_DELAY_CYCLES_MIN) {
 			if (lastFlipsTooFrequent >= FLIP_DELAY_MIN_FLIPS) {
@@ -923,6 +1212,14 @@ int sceDisplaySetFramebuf(u32 topaddr, int linesize, int pixelformat, int sync) 
 
 	__DisplaySetFramebuf(topaddr, linesize, pixelformat, sync);
 
+	if (topaddr != 0) {
+		flippedSincePacedFrame = true;
+		if (topaddr != lastSetTopaddr) {
+			framebufChanges++;
+			lastSetTopaddr = topaddr;
+		}
+	}
+
 	// No delaying while inside an interrupt.  It'll cause idle threads to starve.
 	if (delayCycles > 0 && !__IsInInterrupt()) {
 		// Okay, the game is going at too high a frame rate.  God of War and Fat Princess both do this.
@@ -938,7 +1235,49 @@ int sceDisplaySetFramebuf(u32 topaddr, int linesize, int pixelformat, int sync) 
 	}
 }
 
-bool __DisplayGetFramebuf(PSPPointer<u8> *topaddr, u32 *linesize, u32 *pixelFormat, int latchedMode) {
+// The start of the vblank that ticks falls in (it can be in the future, for a list the GE isn't done with).
+static s64 VblankAtOrBefore(u64 ticks, s64 frameCycles) {
+	s64 offset = (s64)(ticks - lastVblankTicks);
+	s64 frames = offset >= 0 ? offset / frameCycles : -((-offset + frameCycles - 1) / frameCycles);
+	return (s64)lastVblankTicks + frames * frameCycles;
+}
+
+int __DisplayGetFramebufChanges() {
+	return framebufChanges;
+}
+
+bool __DisplayLimitTo30FPS() {
+	switch ((FrameRateLimit30)g_Config.iLimitFrameRateTo30) {
+	case FrameRateLimit30::ALWAYS: return true;
+	case FrameRateLimit30::OFF: return false;
+	default: return PSP_CoreParameter().compat.flags().LimitFrameRateTo30;
+	}
+}
+
+u64 __DisplayPaceFrameEnd(u64 listStartTicks, u64 doneTicks) {
+	if (lastVblankTicks == 0) {
+		return doneTicks;
+	}
+	const s64 frameCycles = msToCycles(frameMs);
+	// The first list after a flip starts a new frame. Some games (Midnight Club) never flip during
+	// gameplay, and enqueue each frame's list from the vblank interrupt instead, so a list that starts
+	// after a vblank does too. Other lists are part of the frame before.
+	if (pacedFrameDoneTicks != 0 && !flippedSincePacedFrame && (s64)listStartTicks < VblankAtOrBefore(pacedFrameDoneTicks, frameCycles) + frameCycles) {
+		return doneTicks;
+	}
+	u64 endTicks = doneTicks;
+	if (pacedFrameDoneTicks != 0) {
+		// Just after the vblank two on from the one the previous frame was done in. Whether the game flips
+		// as soon as it's done or waits for a vblank, latched or not, the flip lands every other vblank.
+		const s64 paceTicks = VblankAtOrBefore(pacedFrameDoneTicks, frameCycles) + 2 * frameCycles + msToCycles(PACE_MARGIN_MS);
+		endTicks = std::max(endTicks, (u64)paceTicks);
+	}
+	pacedFrameDoneTicks = endTicks;
+	flippedSincePacedFrame = false;
+	return endTicks;
+}
+
+bool __DisplayGetFramebuf(PSPPointer<u8> *topaddr, u32 *linesize, GEBufferFormat *pixelFormat, int latchedMode) {
 	const FrameBufferState &fbState = latchedMode == PSP_DISPLAY_SETBUF_NEXTFRAME ? latchedFramebuf : framebuf;
 	if (topaddr != nullptr)
 		(*topaddr).ptr = fbState.topaddr;
@@ -953,12 +1292,12 @@ bool __DisplayGetFramebuf(PSPPointer<u8> *topaddr, u32 *linesize, u32 *pixelForm
 static u32 sceDisplayGetFramebuf(u32 topaddrPtr, u32 linesizePtr, u32 pixelFormatPtr, int latchedMode) {
 	const FrameBufferState &fbState = latchedMode == PSP_DISPLAY_SETBUF_NEXTFRAME ? latchedFramebuf : framebuf;
 
-	if (Memory::IsValidAddress(topaddrPtr))
-		Memory::Write_U32(fbState.topaddr, topaddrPtr);
-	if (Memory::IsValidAddress(linesizePtr))
-		Memory::Write_U32(fbState.stride, linesizePtr);
-	if (Memory::IsValidAddress(pixelFormatPtr))
-		Memory::Write_U32(fbState.fmt, pixelFormatPtr);
+	if (Memory::IsValid4AlignedAddress(topaddrPtr))
+		Memory::WriteUnchecked_U32(fbState.topaddr, topaddrPtr);
+	if (Memory::IsValid4AlignedAddress(linesizePtr))
+		Memory::WriteUnchecked_U32(fbState.stride, linesizePtr);
+	if (Memory::IsValid4AlignedAddress(pixelFormatPtr))
+		Memory::WriteUnchecked_U32(fbState.fmt, pixelFormatPtr);
 
 	return hleLogDebug(Log::sceDisplay, 0);
 }
@@ -1066,17 +1405,17 @@ static u32 sceDisplayIsForeground() {
 }
 
 static u32 sceDisplayGetMode(u32 modeAddr, u32 widthAddr, u32 heightAddr) {
-	if (Memory::IsValidAddress(modeAddr))
-		Memory::Write_U32(mode, modeAddr);
-	if (Memory::IsValidAddress(widthAddr))
-		Memory::Write_U32(width, widthAddr);
-	if (Memory::IsValidAddress(heightAddr))
-		Memory::Write_U32(height, heightAddr);
+	if (Memory::IsValid4AlignedAddress(modeAddr))
+		Memory::WriteUnchecked_U32(mode, modeAddr);
+	if (Memory::IsValid4AlignedAddress(widthAddr))
+		Memory::WriteUnchecked_U32(width, widthAddr);
+	if (Memory::IsValid4AlignedAddress(heightAddr))
+		Memory::WriteUnchecked_U32(height, heightAddr);
 	return hleLogDebug(Log::sceDisplay, 0);
 }
 
-static u32 sceDisplayIsVsync() {
-	u64 now = CoreTiming::GetTicks();
+static u32 sceDisplayIsVsync(MIPSState *mips) {
+	u64 now = CoreTiming::GetTicks(mips);
 	u64 start = DisplayFrameStartTicks() + msToCycles(vsyncStartMs);
 	u64 end = DisplayFrameStartTicks() + msToCycles(vsyncEndMs);
 
@@ -1084,8 +1423,8 @@ static u32 sceDisplayIsVsync() {
 }
 
 static u32 sceDisplayGetResumeMode(u32 resumeModeAddr) {
-	if (Memory::IsValidAddress(resumeModeAddr))
-		Memory::Write_U32(resumeMode, resumeModeAddr);
+	if (Memory::IsValid4AlignedAddress(resumeModeAddr))
+		Memory::WriteUnchecked_U32(resumeMode, resumeModeAddr);
 	return hleLogDebug(Log::sceDisplay, 0);
 }
 
@@ -1098,12 +1437,12 @@ static u32 sceDisplaySetResumeMode(u32 rMode) {
 static u32 sceDisplayGetBrightness(u32 levelAddr, u32 otherAddr) {
 	// Standard levels on a PSP: 44, 60, 72, 84 (AC only)
 
-	if (Memory::IsValidAddress(levelAddr)) {
-		Memory::Write_U32(brightnessLevel, levelAddr);
+	if (Memory::IsValid4AlignedAddress(levelAddr)) {
+		Memory::WriteUnchecked_U32(brightnessLevel, levelAddr);
 	}
 	// Always seems to write zero?
-	if (Memory::IsValidAddress(otherAddr)) {
-		Memory::Write_U32(0, otherAddr);
+	if (Memory::IsValid4AlignedAddress(otherAddr)) {
+		Memory::WriteUnchecked_U32(0, otherAddr);
 	}
 	return hleLogWarning(Log::sceDisplay, 0);
 }
@@ -1118,6 +1457,13 @@ static u32 sceDisplaySetHoldMode(u32 hMode) {
 	// Not sure what this does, seems to do nothing in tests and accept all values.
 	holdMode = hMode;
 	return hleLogWarning(Log::sceDisplay, 0, "UNIMPL");
+}
+
+// 6.61's display_02g.prx returns a global its init sets from the LCD panel type in IdStorage:
+// 0x0103000B for type 1, 0x0103020F for type 2 (sceDisplay_driver_206276C2), never 0. The VSH's
+// video player polls it through vshbridge.prx, and with 0 never sets up its picture output.
+static u32 sceDisplay_driver_996881D2() {
+	return hleLogDebug(Log::sceDisplay, 0x0103000B);
 }
 
 const HLEFunction sceDisplay[] = {
@@ -1144,6 +1490,7 @@ const HLEFunction sceDisplay[] = {
 	{0X9E3C6DC6, &WrapU_II<sceDisplaySetBrightness>,          "sceDisplaySetBrightness",           'x', "ii"  },
 	{0X4D4E10EC, &WrapU_V<sceDisplayIsVblank>,                "sceDisplayIsVblank",                'x', ""    },
 	{0X21038913, &WrapU_V<sceDisplayIsVsync>,                 "sceDisplayIsVsync",                 'x', ""    },
+	{0X996881D2, &WrapU_V<sceDisplay_driver_996881D2>,        "sceDisplay_driver_996881D2",        'x', ""    },
 };
 
 void Register_sceDisplay() {

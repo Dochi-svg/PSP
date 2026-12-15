@@ -153,11 +153,13 @@ void Arm64JitBackend::CompIR_Breakpoint(IRInst inst) {
 			if (memchecks.empty())
 				break;
 
+			// The flush may use SCRATCH1 for an imm, so the address waits in SCRATCH2.
 			ARM64Reg addrBase = regs_.MapGPR(inst.src1);
-			ADDI2R(SCRATCH1, addrBase, inst.constant, SCRATCH2);
+			ADDI2R(SCRATCH2, addrBase, inst.constant, SCRATCH1);
 
 			// We need to flush, or conditions and log expressions will see old register values.
 			FlushAll();
+			MOV(SCRATCH1, SCRATCH2);
 
 			std::vector<FixupBranch> hitChecks;
 			for (auto it : memchecks) {
@@ -211,34 +213,50 @@ void Arm64JitBackend::CompIR_System(IRInst inst) {
 		SaveStaticRegisters();
 
 		WriteDebugProfilerStatus(IRProfilerStatus::SYSCALL);
-#ifdef USE_PROFILER
-		// When profiling, we can't skip CallSyscall, since it times syscalls.
-		MOVI2R(W0, inst.constant);
-		QuickCallFunction(SCRATCH2_64, &CallSyscall);
-#else
-		// Skip the CallSyscall where possible.
+		// Skip the CallSyscall where possible (GetQuickSyscallFunc says when not).
 		{
 			MIPSOpcode op(inst.constant);
-			void *quickFunc = GetQuickSyscallFunc(op);
-			if (quickFunc) {
-				MOVP2R(X0, GetSyscallFuncPointer(op));
-				QuickCallFunction(SCRATCH2_64, (const u8 *)quickFunc);
+			const HLEFunction *func = GetSyscallFunctionData(op, 0);
+			if (func) {
+				void *quickFunc = GetQuickSyscallFunc(func, op);
+				if (quickFunc) {
+					MOVP2R(X0, mips_);
+					MOVP2R(X1, func);
+					QuickCallFunction(SCRATCH2_64, (const u8 *)quickFunc);
+				} else {
+					MOVP2R(X0, mips_);
+					MOVI2R(W1, inst.constant);
+					QuickCallFunction(SCRATCH2_64, &CallSyscall);
+				}
 			} else {
-				MOVI2R(W0, inst.constant);
-				QuickCallFunction(SCRATCH2_64, &CallSyscall);
+				// Shouldn't get here.
+				MOVP2R(X0, mips_);
+				MOVI2R(W1, 0);
+				QuickCallFunction(SCRATCH2_64, &CallSyscallUnresolvedAtPC);
 			}
 		}
-#endif
 
 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 		LoadStaticRegisters();
 		// This is always followed by an ExitToPC, where we check coreState.
 		break;
 
+	case IROp::SyscallUnresolved:
+		FlushAll();
+		SaveStaticRegisters();
+		WriteDebugProfilerStatus(IRProfilerStatus::SYSCALL);
+		MOVP2R(X0, mips_);
+		MOVI2R(W1, inst.constant);
+		QuickCallFunction(SCRATCH2_64, &CallSyscallUnresolvedAtPC);
+		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
+		LoadStaticRegisters();
+		break;
+
 	case IROp::CallReplacement:
 		FlushAll();
 		SaveStaticRegisters();
 		WriteDebugProfilerStatus(IRProfilerStatus::REPLACEMENT);
+		MOVP2R(X0, mips_);
 		QuickCallFunction(SCRATCH2_64, GetReplacementFunc(inst.constant)->replaceFunc);
 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 		LoadStaticRegisters();
@@ -417,15 +435,17 @@ void Arm64JitBackend::CompIR_ValidateAddress(IRInst inst) {
 	SetJumpTarget(tooHighScratch);
 
 	// If we got here, something unusual and bad happened, so we'll always go back to the dispatcher.
-	// Because of that, we can avoid flushing outside this case.
-	auto regsCopy = regs_;
-	regsCopy.FlushAll();
+	// Because of that, we can avoid flushing outside this case. The flush may use SCRATCH1 for an
+	// imm, so the address waits in SCRATCH2.
+	MOV(SCRATCH2, SCRATCH1);
+	regs_.FlushAllOnSidePath();
 
 	// Ignores the return value, always returns to the dispatcher.
 	// Otherwise would need a thunk to restore regs.
-	MOV(W0, SCRATCH1);
+	MOV(W0, SCRATCH2);
 	MOVI2R(W1, alignment);
 	MOVI2R(W2, isWrite ? 1 : 0);
+	MOVP2R(X3, mips_);
 	QuickCallFunction(SCRATCH2, &ReportBadAddress);
 	B(dispatcherCheckCoreState_);
 

@@ -45,13 +45,13 @@ struct GLExtensions {
 	bool GLES3;  // true if the full OpenGL ES 3.0 is supported
 
 	int maxTextureSize;
-	int maxClipPlanes;
+	int maxClipDistances;
+	int maxCullDistances;
 
 	// OES
 	bool OES_depth24;
 	bool OES_packed_depth_stencil;
 	bool OES_depth_texture;
-	bool OES_texture_npot;  // If this is set, can wrap non-pow-2 textures. Set on desktop.
 	bool OES_mapbuffer;
 	bool OES_vertex_array_object;
 	bool OES_copy_image;
@@ -73,8 +73,10 @@ struct GLExtensions {
 	bool ARB_texture_float;
 	bool ARB_draw_instanced;
 	bool ARB_buffer_storage;
+	bool ARB_clip_distance;
 	bool ARB_cull_distance;
 	bool ARB_depth_clamp;
+	bool ARB_clip_control;
 	bool ARB_uniform_buffer_object;
 	bool ARB_texture_non_power_of_two;
 	bool ARB_stencil_texturing;
@@ -103,6 +105,7 @@ struct GLExtensions {
 	bool EXT_buffer_storage;
 	bool EXT_clip_cull_distance;
 	bool EXT_depth_clamp;
+	bool EXT_clip_control;
 
 	// NV
 	bool NV_copy_image;
@@ -126,8 +129,6 @@ struct GLExtensions {
 	int range[2][6][2];  // [vs,fs][lowf,mediumf,highf,lowi,mediumi,highi][min,max]
 	int precision[2][6];  // [vs,fs][lowf...]
 
-	int maxVertexTextureUnits;
-
 	bool supportsETC2;
 	bool supportsBC123;
 	bool supportsBC45;
@@ -137,6 +138,15 @@ struct GLExtensions {
 	// greater-or-equal than
 	bool VersionGEThan(int major, int minor, int sub = 0);
 	int GLSLVersion();
+
+	bool FullPrecisionIntInFragment() const {
+		return range[1][5][0] >= 30 && range[1][5][1] >= 30;
+	}
+
+	// If 23, normal floats are supported.
+	int HighpFragmentFloatMantissaBits() const {
+		return precision[1][2];
+	}
 };
 
 extern GLExtensions gl_extensions;

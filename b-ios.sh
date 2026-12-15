@@ -8,7 +8,8 @@ mkdir -p build # For the final IPA & DEB file
 mkdir -p build-ios
 cd build-ios
 rm -rf PPSSPP.app # There seems to be an existing symlink, may be from ccache? We don't want to include old stuff that might be removed to be included in the final IPA file.
-# It seems xcodebuild is looking for "git-version.cpp" file inside "build-ios" directory instead of at repo's root dir.
+# git-version.cpp is listed as a source file at ${CMAKE_BINARY_DIR}/git-version.cpp,
+# so we pre-create it here so Xcode can find it before any script phases run.
 echo "const char *PPSSPP_GIT_VERSION = \"$(git describe --always)\";" > git-version.cpp
 echo "#define PPSSPP_GIT_VERSION_NO_UPDATE 1" >> git-version.cpp
 # Generate exportOptions.plist for xcodebuild
@@ -36,11 +37,14 @@ echo '<?xml version="1.0" encoding="UTF-8"?>
 cmake -DCMAKE_TOOLCHAIN_FILE=../cmake/Toolchains/ios.cmake -GXcode ..
 # Build PPSSPP using xcode
 #xcodebuild clean build -project PPSSPP.xcodeproj CODE_SIGNING_ALLOWED=NO -sdk iphoneos -configuration Release
-xcodebuild -project PPSSPP.xcodeproj -scheme PPSSPP -sdk iphoneos -configuration Release clean build archive -archivePath ./build/PPSSPP.xcarchive CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO #CODE_SIGN_IDENTITY="iPhone Distribution: Your NAME / Company (TeamID)" #PROVISIONING_PROFILE="xxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+xcodebuild -project PPSSPP.xcodeproj -scheme PPSSPP -sdk iphoneos -configuration Release -quiet clean build archive -archivePath ./build/PPSSPP.xcarchive CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO #CODE_SIGN_IDENTITY="iPhone Distribution: Your NAME / Company (TeamID)" #PROVISIONING_PROFILE="xxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 # Export IPA file from xcarchive (probably only works with signed build)
 #xcodebuild -exportArchive -archivePath ./build/PPSSPP.xcarchive -exportPath ./build -exportOptionsPlist exportOptions.plist
-# This folder only exist when building with xcodebuild
-if [ -e Release-iphoneos ]; then
+# Archiving installs the app into the archive (SKIP_INSTALL is NO), leaving no app in Release-iphoneos.
+if [ -e build/PPSSPP.xcarchive/Products/Applications/PPSSPP.app ]; then
+	mkdir -p PPSSPP.app
+	cp -Rfa build/PPSSPP.xcarchive/Products/Applications/PPSSPP.app/. PPSSPP.app/
+elif [ -e Release-iphoneos ]; then
 	# It seems there is an existing (from ccache?) PPSSPP.app symlink, so we copy & overwrites the content instead of the symlink, to the same location with what make use.
 	mkdir -p PPSSPP.app
 	cp -Rfa Release-iphoneos/PPSSPP.app/. PPSSPP.app/
@@ -50,13 +54,7 @@ fi
 #cmake -DCMAKE_TOOLCHAIN_FILE=../cmake/Toolchains/ios.cmake ..
 #make -j4
 
-cp ../ext/vulkan/iOS/Frameworks/libMoltenVK.dylib PPSSPP.app/Frameworks
 ln -s ./ Payload
-#ldid -w -S -IlibMoltenVK -K../../certificate.p12 -Upassword PPSSPP.app/Frameworks/libMoltenVK.dylib
-if [ -e PPSSPP.app/Frameworks/libMoltenVK.dylib ]; then
-	echo "Signing PPSSPP.app/Frameworks/libMoltenVK.dylib ..."
-	ldid -S -IlibMoltenVK PPSSPP.app/Frameworks/libMoltenVK.dylib
-fi
 
 echo '<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

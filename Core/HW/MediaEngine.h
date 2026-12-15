@@ -52,6 +52,9 @@ bool InitFFmpeg();
 
 class MediaEngine {
 public:
+	// Also the most DoState accepts.
+	static constexpr int MAX_RINGBUFFER_SIZE = 64 * 1024 * 1024;
+
 	MediaEngine();
 	~MediaEngine();
 
@@ -69,7 +72,7 @@ public:
 
 	bool setVideoStream(int streamNum, bool force = false);
 	// TODO: Return false if the stream doesn't exist.
-	bool setAudioStream(int streamNum) { m_audioStream = streamNum; return true; }
+	bool setAudioStream(int streamNum);
 
 	u8 *getFrameImage();
 	int getRemainSize();

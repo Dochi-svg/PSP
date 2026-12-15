@@ -3,6 +3,7 @@
 #include "Common/System/Display.h"
 #include "Common/Math/math_util.h"
 #include "Common/GPU/MiscTypes.h"
+#include "Common/Log.h"
 
 DisplayProperties g_display;
 
@@ -33,7 +34,7 @@ void RotateRectToDisplayImpl(DisplayRect<T> &rect, T curRTWidth, T curRTHeight) 
 		T origX = rect.x;
 		T origY = rect.y;
 		T rth = curRTWidth;
-		rect.x = clamp_value(rth - rect.h - origY, T{}, curRTHeight);
+		rect.x = clamp_value(rth - rect.h - origY, T{}, curRTWidth);
 		rect.y = origX;
 		T temp = rect.w;
 		rect.w = rect.h;
@@ -45,7 +46,8 @@ void RotateRectToDisplayImpl(DisplayRect<T> &rect, T curRTWidth, T curRTHeight) 
 		T origY = rect.y;
 		T rtw = curRTHeight;
 		rect.x = origY;
-		rect.y = clamp_value(rtw - rect.w - origX, T{}, curRTWidth);
+		// y runs along the physical height. Clamping it to the width broke scissors on the left of the screen (#15773).
+		rect.y = clamp_value(rtw - rect.w - origX, T{}, curRTHeight);
 		T temp = rect.w;
 		rect.w = rect.h;
 		rect.h = temp;
@@ -70,6 +72,7 @@ DisplayProperties::DisplayProperties() {
 }
 
 bool DisplayProperties::Recalculate(int new_pixel_xres, int new_pixel_yres, float new_scale_x, float new_scale_y, float customScale) {
+	INFO_LOG(Log::G3D, "recalculate: %dx%d, %f, %f, %f", new_pixel_xres, new_pixel_yres, new_scale_x, new_scale_y, customScale);
 	bool px_changed = false;
 	if (new_pixel_xres > 0 && pixel_xres != new_pixel_xres) {
 		pixel_xres = new_pixel_xres;
@@ -93,6 +96,15 @@ bool DisplayProperties::Recalculate(int new_pixel_xres, int new_pixel_yres, floa
 
 	int new_dp_xres = (int)(pixel_xres * dpi_scale_x);
 	int new_dp_yres = (int)(pixel_yres * dpi_scale_y);
+	// The UI projection stretches the whole dp resolution across the screen, so the truncation
+	// above changes the actual scale slightly. Match it, or snapping to pixels (and the scissor)
+	// ends up as much as a pixel off towards the right and bottom.
+	if (new_dp_xres > 0 && new_dp_yres > 0) {
+		dpi_scale_x = (float)new_dp_xres / (float)pixel_xres;
+		dpi_scale_y = (float)new_dp_yres / (float)pixel_yres;
+		pixel_in_dps_x = 1.0f / dpi_scale_x;
+		pixel_in_dps_y = 1.0f / dpi_scale_y;
+	}
 	if (new_dp_xres != dp_xres || new_dp_yres != dp_yres || px_changed) {
 		dp_xres = new_dp_xres;
 		dp_yres = new_dp_yres;
@@ -116,33 +128,22 @@ void DisplayProperties::Print() {
 	rot_matrix.print();
 }
 
-Lin::Matrix4x4 ComputeOrthoMatrix(float xres, float yres, CoordConvention coordConvention) {
+// Y-flip compensation is done elsewhere now.
+Lin::Matrix4x4 ComputeOrthoMatrix(float xres, float yres, CoordConvention coordConvention, bool rotateToDisplay) {
 	using namespace Lin;
-	// TODO: Should be able to share the y-flip logic here with the one in postprocessing/presentation, for example.
 	Matrix4x4 ortho;
 	switch (coordConvention) {
 	case CoordConvention::Vulkan:
-		ortho.setOrthoD3D(0.0f, xres, 0, yres, -1.0f, 1.0f);
-		break;
-	case CoordConvention::Direct3D9:
-		ortho.setOrthoD3D(0.0f, xres, yres, 0.0f, -1.0f, 1.0f);
-		Matrix4x4 translation;
-		// Account for the small window adjustment.
-		translation.setTranslation(Vec3(
-			-0.5f * g_display.dpi_scale_x / g_display.dpi_scale_real_x,
-			-0.5f * g_display.dpi_scale_y / g_display.dpi_scale_real_y, 0.0f));
-		ortho = translation * ortho;
-		break;
 	case CoordConvention::Direct3D11:
-		ortho.setOrthoD3D(0.0f, xres, yres, 0.0f, -1.0f, 1.0f);
+		ortho.setOrthoD3D(0.0f, xres, 0, yres, -1.0f, 1.0f);
 		break;
 	case CoordConvention::OpenGL:
 	default:
-		ortho.setOrtho(0.0f, xres, yres, 0.0f, -1.0f, 1.0f);
+		ortho.setOrthoGL(0.0f, xres, yres, 0.0f, -1.0f, 1.0f);
 		break;
 	}
 	// Compensate for rotated display if needed.
-	if (g_display.rotation != DisplayRotation::ROTATE_0) {
+	if (rotateToDisplay && g_display.rotation != DisplayRotation::ROTATE_0) {
 		ortho = ortho * g_display.rot_matrix;
 	}
 	return ortho;

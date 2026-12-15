@@ -25,6 +25,7 @@
 #include "Common/Swap.h"
 
 class PointerWrap;
+class MIPSState;
 
 // If you add to this, make sure to check KernelObjectPool::CreateByIDType().
 enum TMIDType : int {
@@ -82,6 +83,28 @@ struct SceKernelLoadExecParam
 	u32_le keyp; // Encryption key? Not yet used
 };
 
+// Used by the VSH's own LoadExec variants (sceKernelLoadExecVSHMs2 and friends, see
+// LoadExecForKernel in sceKernel.cpp) instead of SceKernelLoadExecParam above. The first four
+// fields share the same layout as SceKernelLoadExecParam, which is why the plain
+// sceKernelLoadExec happens to work fine even when handed one of these. Fields past "flags"
+// are only present if size >= 0x30 - see JPCSP's SceKernelLoadExecVSHParam for the reference
+// this was ported from.
+struct SceKernelLoadExecVSHParam
+{
+	SceSize_le size;             // Size of the structure
+	SceSize_le args;             // Size of the arg string
+	u32_le argp;                 // Pointer to the arg string
+	u32_le keyp;                 // Pointer to the encryption key string
+	SceSize_le vshmainArgsSize;  // Size of the vshmain-specific arg buffer
+	u32_le vshmainArgs;          // Pointer to the vshmain-specific arg buffer
+	u32_le configFilep;          // Pointer to a config file path string
+	u32_le unknownString;
+	u32_le flags;
+	u32_le extArgs;
+	u32_le extArgp;
+	u32_le opt11;
+};
+
 void __KernelInit();
 void __KernelShutdown();
 void __KernelDoState(PointerWrap &p);
@@ -91,7 +114,9 @@ bool __KernelLoadExec(const char *filename, SceKernelLoadExecParam *param);
 // For crash reporting.
 std::string __KernelStateSummary();
 
-int sceKernelLoadExec(const char *filename, u32 paramPtr);
+// These HLE functions are declared here to be included in tables that are in other files.
+
+int sceKernelLoadExec(MIPSState *mips, const char *filename, u32 paramPtr);
 
 void sceKernelExitGame();
 void sceKernelExitGameWithStatus();
@@ -111,9 +136,9 @@ int sceKernelDcacheWritebackRange(u32 addr, int size);
 int sceKernelDcacheWritebackInvalidateRange(u32 addr, int size);
 int sceKernelDcacheWritebackInvalidateAll();
 int sceKernelGetThreadStackFreeSize(SceUID threadID);
-u32 sceKernelIcacheInvalidateAll();
-u32 sceKernelIcacheClearAll();
-int sceKernelIcacheInvalidateRange(u32 addr, int size);
+u32 sceKernelIcacheInvalidateAll(MIPSState *mips);
+u32 sceKernelIcacheClearAll(MIPSState *mips);
+int sceKernelIcacheInvalidateRange(MIPSState *mips, u32 addr, int size);
 
 #define KERNELOBJECT_MAX_NAME_LENGTH 31
 
@@ -223,6 +248,20 @@ public:
 		}
 	}
 
+	// Like Iterate<T>(), but every live object regardless of type - only the base KernelObject
+	// interface (GetUID/GetTypeName/GetName/GetQuickInfo/...) is available on each. Used for a
+	// coarse "what's alive right now" overview across every kernel object kind at once, e.g. the
+	// WebSocket debugger's hle.object.list.
+	template <typename F>
+	void IterateAll(F func) {
+		for (int i = 0; i < maxCount; i++) {
+			if (!occupied[i])
+				continue;
+			if (!func(i + handleOffset, pool[i]))
+				break;
+		}
+	}
+
 	int ListIDType(int type, SceUID_le *uids, int count) const {
 		int total = 0;
 		for (int i = 0; i < maxCount; i++) {
@@ -299,7 +338,9 @@ void Register_ThreadManForUser();
 void Register_ThreadManForKernel();
 void Register_LoadExecForUser();
 void Register_LoadExecForKernel();
+void Register_ExceptionManagerForKernel();
 void Register_UtilsForKernel();
+void Register_InitForKernel();
 
 // returns nullptr if not found.
 const char *KernelErrorToString(u32 err);

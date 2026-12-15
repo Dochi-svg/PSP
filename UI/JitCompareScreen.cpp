@@ -3,6 +3,7 @@
 #include "UI/JitCompareScreen.h"
 #include "Common/Data/Text/I18n.h"
 #include "Common/UI/ViewGroup.h"
+#include "Common/UI/ScreenManager.h"
 #include "Common/Render/DrawBuffer.h"
 #include "Core/MemMap.h"
 #include "Core/MIPS/MIPSTables.h"
@@ -12,10 +13,10 @@
 #include "UI/PopupScreens.h"
 
 JitCompareScreen::JitCompareScreen() : UITabbedBaseDialogScreen(Path()) {
-	if (!MIPSComp::jit) {
+	if (!mipsr4k.jit) {
 		return;
 	}
-	JitBlockCacheDebugInterface *blockCacheDebug = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCacheDebug = mipsr4k.jit->GetBlockCacheDebugInterface();
 	// The only defaults that make sense.
 	if (blockCacheDebug->SupportsProfiling()) {
 		listSort_ = ListSort::TIME_SPENT;
@@ -42,8 +43,8 @@ void JitCompareScreen::CreateTabs() {
 			{ "Executions", "I_ARROW_DOWN" },
 		};
 		int sortCount = ARRAY_SIZE(sortMenu);
-		if (MIPSComp::jit) {
-			JitBlockCacheDebugInterface *blockCacheDebug = MIPSComp::jit->GetBlockCacheDebugInterface();
+		if (mipsr4k.jit) {
+			JitBlockCacheDebugInterface *blockCacheDebug = mipsr4k.jit->GetBlockCacheDebugInterface();
 			if (!blockCacheDebug->SupportsProfiling()) {
 				sortCount -= 2;
 			}
@@ -132,7 +133,7 @@ void JitCompareScreen::CreateTabs() {
 }
 
 void JitCompareScreen::FillBlockList() {
-	JitBlockCacheDebugInterface *blockCacheDebug = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCacheDebug = mipsr4k.jit->GetBlockCacheDebugInterface();
 	blockList_.clear();
 	int64_t sumTotalNanos = 0;
 	int64_t sumExecutions = 0;
@@ -225,11 +226,11 @@ void JitCompareScreen::UpdateDisasm() {
 
 	using namespace UI;
 
-	if (!MIPSComp::jit) {
+	if (!mipsr4k.jit) {
 		return;
 	}
 
-	JitBlockCacheDebugInterface *blockCacheDebug = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCacheDebug = mipsr4k.jit->GetBlockCacheDebugInterface();
 
 	FillBlockList();
 
@@ -336,11 +337,10 @@ void JitCompareScreen::OnBlockClick(UI::EventParams &e) {
 }
 
 void JitCompareScreen::OnAddressChange(UI::EventParams &e) {
-	std::lock_guard<std::recursive_mutex> guard(MIPSComp::jitLock);
-	if (!MIPSComp::jit) {
+	if (!mipsr4k.jit) {
 		return;
 	}
-	JitBlockCacheDebugInterface *blockCache = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCache = mipsr4k.jit->GetBlockCacheDebugInterface();
 	if (!blockCache)
 		return;
 	u32 addr;
@@ -363,12 +363,11 @@ void JitCompareScreen::OnSelectBlock(UI::EventParams &e) {
 }
 
 void JitCompareScreen::OnBlockAddress(UI::EventParams &e) {
-	std::lock_guard<std::recursive_mutex> guard(MIPSComp::jitLock);
-	if (!MIPSComp::jit) {
+	if (!mipsr4k.jit) {
 		return;
 	}
 
-	JitBlockCacheDebugInterface *blockCache = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCache = mipsr4k.jit->GetBlockCacheDebugInterface();
 	if (!blockCache)
 		return;
 
@@ -382,11 +381,11 @@ void JitCompareScreen::OnBlockAddress(UI::EventParams &e) {
 
 /*
 void JitCompareScreen::OnRandomBlock(int flag) {
-	std::lock_guard<std::recursive_mutex> guard(MIPSComp::jitLock);
-	if (!MIPSComp::jit) {
+	std::lock_guard<std::recursive_mutex> guard(mipsr4k.jitLock);
+	if (!mipsr4k.jit) {
 		return;
 	}
-	JitBlockCacheDebugInterface *blockCache = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCache = mipsr4k.jit->GetBlockCacheDebugInterface();
 	if (!blockCache)
 		return;
 
@@ -496,10 +495,10 @@ bool AddressPromptScreen::key(const KeyInput &key) {
 		} else if (key.keyCode == NKCODE_ENTER) {
 			TriggerFinish(DR_OK);
 		} else {
-			return UIDialogScreen::key(key);
+			return PopupScreen::key(key);
 		}
 	} else {
-		return UIDialogScreen::key(key);
+		return PopupScreen::key(key);
 	}
 	return true;
 }

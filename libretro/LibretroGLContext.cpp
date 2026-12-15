@@ -5,10 +5,16 @@
 #include "Core/System.h"
 #include "Common/GPU/OpenGL/GLFeatures.h"
 
+#if PPSSPP_PLATFORM(SWITCH)
+#include "Common/GPU/OpenGL/GLCommon.h"
+#include <glsym/rglgen.h>
+// not in libretro-common's glsym map (GLSwitch.h)
+PPSSPP_PFNGLCLIPCONTROLPROC ppsspp_glClipControl;
+#endif
 #include "libretro/LibretroGLContext.h"
 
-bool LibretroGLContext::Init() {
-	if (!LibretroHWRenderContext::Init(false))
+bool LibretroGLContext::InitAPI(void *wnd, std::string *deviceName, std::string *error_message) {
+	if (!LibretroHWRenderContext::InitHW(false))
 		return false;
 
 	g_Config.iGPUBackend = (int)GPUBackend::OPENGL;
@@ -16,8 +22,14 @@ bool LibretroGLContext::Init() {
 }
 
 void LibretroGLContext::CreateDrawContext() {
-
-#ifndef USING_GLES2
+#if PPSSPP_PLATFORM(SWITCH)
+    // No glew here - entry points come from eglGetProcAddress through glsym.
+    if (!glewInitDone) {
+        rglgen_resolve_symbols(&eglGetProcAddress);
+        ppsspp_glClipControl = (PPSSPP_PFNGLCLIPCONTROLPROC)eglGetProcAddress("glClipControl");
+        glewInitDone = true;
+    }
+#elif !defined(USING_GLES2)
     // Some core profile drivers elide certain extensions from GL_EXTENSIONS/etc.
     // glewExperimental allows us to force GLEW to search for the pointers anyway.
     if (gl_extensions.IsCoreContext)
@@ -35,10 +47,13 @@ void LibretroGLContext::CreateDrawContext() {
     renderManager_ = (GLRenderManager *)draw_->GetNativeObject(Draw::NativeObject::RENDER_MANAGER);
     renderManager_->SetInflightFrames(g_Config.iInflightFrames);
     SetGPUBackend(GPUBackend::OPENGL);
-    draw_->CreatePresets();
 }
 
 void LibretroGLContext::DestroyDrawContext() {
 	LibretroHWRenderContext::DestroyDrawContext();
 	renderManager_ = nullptr;
+}
+
+void LibretroGLContext::NotifyEmuThreadExit() {
+   renderManager_->NotifyEmuThreadExit();
 }

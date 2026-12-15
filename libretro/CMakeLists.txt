@@ -4,8 +4,9 @@ set(LIBRETRO_SRCS
 	LibretroGraphicsContext.cpp
 	LibretroGLContext.cpp
 	LibretroGLCoreContext.cpp
+	LibretroVR.cpp
 	LibretroVulkanContext.cpp
-	libretro_vulkan.cpp)
+	LibretroVulkanPresentation.cpp)
 
 if(WIN32)
 	set(LIBRETRO_SRCS ${LIBRETRO_SRCS}
@@ -21,6 +22,7 @@ set(LIBRETRO_SRCS ${LIBRETRO_SRCS}
 	libretro-common/file/file_path_io.c
 	libretro-common/streams/file_stream.c
 	libretro-common/streams/file_stream_transforms.c
+	libretro-common/string/rstrtod.c
 	libretro-common/string/stdstring.c
 	libretro-common/time/rtime.c
 	libretro-common/vfs/vfs_implementation.c)
@@ -42,4 +44,7 @@ if(NOT MSVC)
    	target_link_libraries(ppsspp_libretro "-Wl,-Bsymbolic")
    endif()
 endif()
-target_link_libraries(ppsspp_libretro ${LinkCommon})
+target_link_libraries(ppsspp_libretro Core ${CMAKE_THREAD_LIBS_INIT})
+if(ANDROID)
+	target_link_libraries(ppsspp_libretro log)
+endif()

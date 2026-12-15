@@ -38,13 +38,14 @@ protected:
 
 	void CreateConnectTab(UI::ViewGroup *viewGroup);
 	void CreateSettingsTab(UI::ViewGroup *viewGroup);
-	bool ShowSearchControls() const override { return false; }
 
 	void update() override;
 
 	void HandleStartServer(UI::EventParams &e);
 	void HandleStopServer(UI::EventParams &e);
 	void HandleBrowse(UI::EventParams &e);
+
+	void sendMessage(UIMessage message, const char *value) override;
 
 	UI::TextView *firewallWarning_ = nullptr;
 	bool serverRunning_ = false;

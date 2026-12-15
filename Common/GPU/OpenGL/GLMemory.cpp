@@ -4,13 +4,6 @@
 #include "Common/GPU/OpenGL/GLFeatures.h"
 #include "Common/Data/Text/Parsers.h"
 
-extern std::thread::id renderThreadId;
-#if MAX_LOGLEVEL >= DEBUG_LEVEL
-static bool OnRenderThread() {
-	return std::this_thread::get_id() == renderThreadId;
-}
-#endif
-
 void *GLRBuffer::Map(GLBufferStrategy strategy) {
 	_assert_(buffer_ != 0);
 
@@ -102,7 +95,6 @@ void GLPushBuffer::Unmap() {
 
 void GLPushBuffer::Flush() {
 	// Must be called from the render thread.
-	_dbg_assert_(OnRenderThread());
 	if (buf_ >= buffers_.size()) {
 		_dbg_assert_msg_(false, "buf_ somehow got out of sync: %d vs %d", (int)buf_, (int)buffers_.size());
 		return;
@@ -138,14 +130,22 @@ void GLPushBuffer::Flush() {
 }
 
 void GLPushBuffer::AddBuffer() {
+	bool success = TryAddBuffer();
+	_assert_msg_(success, "GLPushBuffer alloc fail: %d (%s)", (int)nextBufferSize_, tag_);
+}
+
+bool GLPushBuffer::TryAddBuffer() {
 	// INFO_LOG(Log::G3D, "GLPushBuffer(%s): Allocating %d bytes", tag_, size_);
 	BufInfo info;
 	info.localMemory = (uint8_t *)AllocateAlignedMemory(nextBufferSize_, 16);
-	_assert_msg_(info.localMemory != 0, "GLPushBuffer alloc fail: %d (%s)", (int)nextBufferSize_, tag_);
+	if (!info.localMemory) {
+		return false;
+	}
 	info.buffer = render_->CreateBuffer(target_, nextBufferSize_, GL_DYNAMIC_DRAW);
 	info.size = nextBufferSize_;
 	buf_ = buffers_.size();
 	buffers_.push_back(info);
+	return true;
 }
 
 void GLPushBuffer::Destroy(bool onRenderThread) {
@@ -184,8 +184,6 @@ void GLPushBuffer::NextBuffer(size_t minSize) {
 }
 
 void GLPushBuffer::Defragment() {
-	_dbg_assert_msg_(!OnRenderThread(), "Defragment must not run on the render thread");
-
 	if (buffers_.size() <= 1) {
 		// Let's take this opportunity to jettison any localMemory we don't need.
 		for (auto &info : buffers_) {
@@ -210,7 +208,15 @@ void GLPushBuffer::Defragment() {
 
 	// Set some sane but very free limits. If there's another spike, we'll just allocate more anyway.
 	nextBufferSize_ = std::min(std::max(newSize, (size_t)65536), (size_t)(512 * 1024 * 1024));
-	AddBuffer();
+	// One block the size of the whole frame can fail where the pieces fit, in a fragmented 32-bit address
+	// space. A smaller one just spills into more buffers again.
+	while (nextBufferSize_ > 65536 && !TryAddBuffer()) {
+		WARN_LOG(Log::G3D, "GLPushBuffer(%s): Failed to allocate %d bytes, trying half", tag_, (int)nextBufferSize_);
+		nextBufferSize_ /= 2;
+	}
+	if (buffers_.empty()) {
+		AddBuffer();
+	}
 }
 
 size_t GLPushBuffer::GetTotalSize() const {
@@ -227,8 +233,6 @@ size_t GLPushBuffer::GetTotalSize() const {
 }
 
 void GLPushBuffer::MapDevice(GLBufferStrategy strategy) {
-	_dbg_assert_msg_(OnRenderThread(), "MapDevice must run on render thread");
-
 	strategy_ = strategy;
 	if (strategy_ == GLBufferStrategy::SUBDATA) {
 		return;
@@ -261,8 +265,6 @@ void GLPushBuffer::MapDevice(GLBufferStrategy strategy) {
 }
 
 void GLPushBuffer::UnmapDevice() {
-	_dbg_assert_msg_(OnRenderThread(), "UnmapDevice must run on render thread");
-
 	for (auto &info : buffers_) {
 		if (info.deviceMemory) {
 			// TODO: Technically this can return false?

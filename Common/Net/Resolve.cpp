@@ -1,21 +1,32 @@
 #include "ppsspp_config.h"
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <map>
+#include <mutex>
+#include <random>
 
 #include "Common/Log.h"
 #include "Common/TimeUtil.h"
 #include "Common/StringUtils.h"
+#include "Common/Swap.h"
 #include "Common/Data/Encoding/Utf8.h"
 #include "Common/Net/SocketCompat.h"
 #include "Common/Net/Resolve.h"
 
 #ifndef HTTPS_NOT_AVAILABLE
-#include "ext/naett/naett.h"
+#include "Common/Net/HTTPNaettRequest.h"
+#include "ext/naett-lib/naett.h"
+// Note: PPSSPP_PLATFORM(LINUX) is also set on Android, which needs no loader.
+#if PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+// On Linux, naett goes through libcurl, which we load at runtime - so HTTPS support is
+// only known once we've tried.
+#include "ext/naett-lib/src/naett_curl.h"
+#endif
 #endif
 
 #if PPSSPP_PLATFORM(ANDROID)
@@ -25,7 +36,6 @@ extern JavaVM *gJvm;
 
 namespace net {
 
-static bool g_naettInitialized;
 static bool g_wsaInitialized;
 
 void Init() {
@@ -33,25 +43,43 @@ void Init() {
 	// WSA does its own internal reference counting, no need to keep track of if we inited or not.
 	WSADATA wsaData{};
 	if (FAILED(WSAStartup(MAKEWORD(2, 2), &wsaData))) {
-		ERROR_LOG(Log::sceNet, "WSAStartup failed");
+		ERROR_LOG(Log::Net, "WSAStartup failed");
 	} else {
 		g_wsaInitialized = true;
 	}
 #endif
-	if (!g_naettInitialized) {
+	// naett ignores repeat calls the same way WSAStartup does, so there's nothing to track here
+	// either. HTTPSAvailable is cheap to ask twice - on Linux it's a cached dlopen result.
 #ifndef HTTPS_NOT_AVAILABLE
 #if PPSSPP_PLATFORM(ANDROID)
-		_assert_(gJvm != nullptr);
+	// Headless has no JVM, and so no HTTPS.
+	if (gJvm) {
 		naettInit(gJvm);
-#else
-		naettInit(NULL);
-#endif
-#endif
-		g_naettInitialized = true;
 	}
+#else
+	if (HTTPSAvailable()) {
+		naettInit(NULL);
+	}
+#endif
+#endif
+}
+
+bool HTTPSAvailable() {
+#ifdef HTTPS_NOT_AVAILABLE
+	return false;
+#elif PPSSPP_PLATFORM(ANDROID)
+	return gJvm != nullptr;
+#elif PPSSPP_PLATFORM(LINUX)
+	return naettCurlLoad() != 0;
+#else
+	return true;
+#endif
 }
 
 void Shutdown() {
+#ifndef HTTPS_NOT_AVAILABLE
+	http::HTTPSShutdown();
+#endif
 #ifdef _WIN32
 	if (g_wsaInitialized) {
 		WSACleanup();
@@ -59,10 +87,6 @@ void Shutdown() {
 #endif
 }
 
-// This checks whether a TCP connection to host : port can be established within a given timeout.
-// It does this by attempting a new, non - blocking TCP connect() and waiting for it to succeed or time out.
-// The socket is closed immediately after the check.
-// It does not inspect or detect existing connections from other applications; it only tests reachability by making its own connection attempt.
 bool HostPortExists(const std::string &host, int port, int timeout_ms) {
 	if (host.empty() || (port <= 0 || port > 65535) || timeout_ms < 0) return false;
 
@@ -254,8 +278,7 @@ bool DNSResolve(const std::string &host, const std::string &service, addrinfo **
 	return true;
 }
 
-void DNSResolveFree(addrinfo *res)
-{
+void DNSResolveFree(addrinfo *res) {
 	if (res)
 		freeaddrinfo(res);
 }
@@ -263,8 +286,8 @@ void DNSResolveFree(addrinfo *res)
 bool GetLocalIP4List(std::vector<std::string> &IP4s) {
 	char ipstr[INET6_ADDRSTRLEN]; // We use IPv6 length since it's longer than IPv4
 // getifaddrs first appeared in glibc 2.3, On Android officially supported since __ANDROID_API__ >= 24
-#if defined(_IFADDRS_H_) || (__GLIBC__ > 2) || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 3) || (__ANDROID_API__ >= 24)
-	INFO_LOG(Log::sceNet, "GetIPList from getifaddrs");
+#if !PPSSPP_PLATFORM(SWITCH) && (defined(_IFADDRS_H_) || (__GLIBC__ > 2) || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 3) || (__ANDROID_API__ >= 24))
+	INFO_LOG(Log::Net, "GetIPList from getifaddrs");
 	struct ifaddrs* ifAddrStruct = NULL;
 	struct ifaddrs* ifa = NULL;
 
@@ -292,7 +315,7 @@ bool GetLocalIP4List(std::vector<std::string> &IP4s) {
 		return true;
 	}
 #elif defined(SIOCGIFCONF) // Better detection on Linux/UNIX/MacOS/some Android
-	INFO_LOG(Log::IO, "GetIPList from SIOCGIFCONF");
+	INFO_LOG(Log::Net, "GetIPList from SIOCGIFCONF");
 	static struct ifreq ifreqs[32];
 	struct ifconf ifc{};
 	ifc.ifc_req = ifreqs;
@@ -300,13 +323,13 @@ bool GetLocalIP4List(std::vector<std::string> &IP4s) {
 
 	int sd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (sd < 0) {
-		ERROR_LOG(Log::IO, "GetIPList failed to create socket (result = %i, errno = %i)", sd, socket_errno);
+		ERROR_LOG(Log::Net, "GetIPList failed to create socket (result = %i, errno = %i)", sd, socket_errno);
 		return false;
 	}
 
 	int r = ioctl(sd, SIOCGIFCONF, (char*)&ifc);
 	if (r != 0) {
-		ERROR_LOG(Log::IO, "GetIPList failed ioctl/SIOCGIFCONF (result = %i, errno = %i)", r, socket_errno);
+		ERROR_LOG(Log::Net, "GetIPList failed ioctl/SIOCGIFCONF (result = %i, errno = %i)", r, socket_errno);
 		return false;
 	}
 
@@ -322,7 +345,7 @@ bool GetLocalIP4List(std::vector<std::string> &IP4s) {
 		r = ioctl(sd, SIOCGIFADDR, item);
 		if (r != 0)
 		{
-			ERROR_LOG(Log::IO, "GetIPList failed ioctl/SIOCGIFADDR (i = %i, result = %i, errno = %i)", i, r, socket_errno);
+			ERROR_LOG(Log::Net, "GetIPList failed ioctl/SIOCGIFADDR (i = %i, result = %i, errno = %i)", i, r, socket_errno);
 		}
 
 		if (ifreqs[i].ifr_addr.sa_family == AF_INET) {
@@ -342,7 +365,7 @@ bool GetLocalIP4List(std::vector<std::string> &IP4s) {
 	close(sd);
 	return true;
 #else // Fallback to POSIX/Cross-platform way but may not work well on Linux (ie. only shows 127.0.0.1)
-	DEBUG_LOG(Log::IO, "GetIPList from fallback method");
+	DEBUG_LOG(Log::Net, "GetIPList from fallback method");
 	struct addrinfo hints, * res, * p;
 	memset(&hints, 0, sizeof hints);
 	hints.ai_family = AF_UNSPEC; // AF_INET or AF_INET6 to force version
@@ -380,77 +403,123 @@ bool GetLocalIP4List(std::vector<std::string> &IP4s) {
 	return false;
 }
 
-// IP address parser
-int inet_pton(int af, const char* src, void* dst)
-{
-	if (af == AF_INET)
-	{
-		unsigned char *ip = (unsigned char *)dst;
-		int k = 0, x = 0;
-		char ch;
-		for (int i = 0; (ch = src[i]) != 0; i++)
-		{
-			if (ch == '.')
-			{
-				ip[k++] = x;
-				if (k == 4)
-					return 0;
-				x = 0;
-			}
-			else if (ch < '0' || ch > '9')
-				return 0;
-			else
-				x = x * 10 + ch - '0';
-			if (x > 255)
-				return 0;
-		}
-		ip[k++] = x;
-		if (k != 4)
-			return 0;
+static int HexDigitValue(char c) {
+	if (c >= '0' && c <= '9') {
+		return c - '0';
+	} else if (c >= 'a' && c <= 'f') {
+		return c - 'a' + 10;
+	} else if (c >= 'A' && c <= 'F') {
+		return c - 'A' + 10;
 	}
-	else if (af == AF_INET6)
-	{
-		unsigned short* ip = ( unsigned short* )dst;
-		int i;
-		for (i = 0; i < 8; i++) ip[i] = 0;
+	return -1;
+}
+
+// IP address parser. Like the POSIX one, returns 1 on success, 0 for a malformed address and -1
+// for an unsupported family. IPv6 with an embedded IPv4 address ("::ffff:1.2.3.4") isn't supported.
+int inet_pton(int af, const char* src, void* dst) {
+	if (af == AF_INET) {
+		uint8_t ip[4];
 		int k = 0;
-		unsigned int x = 0;
-		char ch;
-		int marknum = 0;
-		for (i = 0; src[i] != 0; i++)
-		{
-			if (src[i] == ':')
-				marknum++;
-		}
-		for (i = 0; (ch = src[i]) != 0; i++)
-		{
-			if (ch == ':')
-			{
-				x = ((x & 0xFF00) >> 8) | ((x & 0x00FF) << 8);
-				ip[k++] = x;
-				if (k == 8)
+		int x = 0;
+		int digits = 0;
+		for (const char *p = src; *p; p++) {
+			if (*p == '.') {
+				if (digits == 0 || k == 3) {
 					return 0;
+				}
+				ip[k++] = x;
 				x = 0;
-				if (i > 0 && src[i - 1] == ':')
-					k += 7 - marknum;
+				digits = 0;
+			} else if (*p >= '0' && *p <= '9') {
+				x = x * 10 + (*p - '0');
+				digits++;
+				if (x > 255) {
+					return 0;
+				}
+			} else {
+				return 0;
 			}
-			else if (ch >= '0' && ch <= '9')
-				x = x * 16 + ch - '0';
-			else if (ch >= 'a' && ch <= 'f')
-				x = x * 16 + ch - 'a' + 10;
-			else if (ch >= 'A' && ch <= 'F')
-				x = x * 16 + ch - 'A' + 10;
-			else
-				return 0;
-			if (x > 0xFFFF)
-				return 0;
 		}
-		x = ((x & 0xFF00) >> 8) | ((x & 0x00FF) << 8);
-		ip[k++] = x;
-		if (k != 8)
+		if (digits == 0 || k != 3) {
 			return 0;
+		}
+		ip[k] = x;
+		memcpy(dst, ip, sizeof(ip));
+		return 1;
 	}
-	return 1;
+
+	if (af == AF_INET6) {
+		// The groups before and after "::", which stands for one or more zero groups.
+		uint16_t head[8];
+		uint16_t tail[8];
+		int headCount = 0;
+		int tailCount = 0;
+		bool sawDoubleColon = false;
+		const char *p = src;
+		if (p[0] == ':') {
+			if (p[1] != ':') {
+				return 0;
+			}
+			sawDoubleColon = true;
+			p += 2;
+		}
+		while (*p) {
+			unsigned int x = 0;
+			int digits = 0;
+			int value;
+			while ((value = HexDigitValue(*p)) >= 0) {
+				if (++digits > 4) {
+					return 0;
+				}
+				x = x * 16 + value;
+				p++;
+			}
+			if (digits == 0 || headCount + tailCount == 8) {
+				return 0;
+			}
+			if (sawDoubleColon) {
+				tail[tailCount++] = (uint16_t)x;
+			} else {
+				head[headCount++] = (uint16_t)x;
+			}
+			if (*p == 0) {
+				break;
+			}
+			if (*p != ':') {
+				return 0;
+			}
+			p++;
+			if (*p == ':') {
+				if (sawDoubleColon) {
+					return 0;
+				}
+				sawDoubleColon = true;
+				p++;
+			} else if (*p == 0) {
+				// A single trailing colon.
+				return 0;
+			}
+		}
+		const int groups = headCount + tailCount;
+		if (sawDoubleColon ? groups > 7 : groups != 8) {
+			return 0;
+		}
+		// Network byte order.
+		uint8_t ip[16]{};
+		for (int i = 0; i < headCount; i++) {
+			ip[i * 2] = head[i] >> 8;
+			ip[i * 2 + 1] = head[i] & 0xFF;
+		}
+		for (int i = 0; i < tailCount; i++) {
+			const int group = 8 - tailCount + i;
+			ip[group * 2] = tail[i] >> 8;
+			ip[group * 2 + 1] = tail[i] & 0xFF;
+		}
+		memcpy(dst, ip, sizeof(ip));
+		return 1;
+	}
+
+	return -1;
 }
 
 // Structs for implementing DNS are available here:
@@ -459,6 +528,16 @@ int inet_pton(int af, const char* src, void* dst)
 #define DNS_PORT 53
 #define DNS_QUERY_TYPE_A 1
 #define DNS_QUERY_CLASS_IN 1
+
+#define DNS_FLAG_RESPONSE 0x8000
+#define DNS_FLAG_TRUNCATED 0x0200
+#define DNS_RCODE_MASK 0x000F
+
+// The packet has no alignment, so write fields with memcpy (ReadBE16/32 from Swap.h read them).
+static void WriteBE16(unsigned char *p, uint16_t value) {
+	value = htons(value);
+	memcpy(p, &value, sizeof(value));
+}
 
 // DNS header structure
 struct DNSHeader {
@@ -472,9 +551,10 @@ struct DNSHeader {
 
 // Function to convert a domain name to DNS query format
 // http://www.tcpipguide.com/free/t_DNSNameNotationandMessageCompressionTechnique.htm
-static void encode_domain_name(const char *domain, unsigned char *encoded) {
+static bool encode_domain_name(const char *domain, unsigned char *encoded, size_t max_len) {
 	const char *pos = domain;
 	unsigned char *ptr = encoded;
+	const unsigned char *end = encoded + max_len;
 
 	while (*pos) {
 		const char *start = pos;
@@ -482,74 +562,143 @@ static void encode_domain_name(const char *domain, unsigned char *encoded) {
 			pos++;
 		}
 
-		*ptr++ = (unsigned char)(pos - start);  // length field
-		memcpy(ptr, start, pos - start);
-		ptr += pos - start;
+		size_t label_len = pos - start;
+		if (label_len == 0) {
+			// A leading or doubled dot. Its zero length byte would end the name early, and we'd look
+			// up something else. (A trailing dot never gets here.)
+			return false;
+		}
+		if (label_len > 63 || ptr + label_len + 1 >= end) {
+			return false;  // Label too long or buffer overflow
+		}
+
+		*ptr++ = (unsigned char)label_len;  // length field
+		memcpy(ptr, start, label_len);
+		ptr += label_len;
 
 		if (*pos == '.') {
 			pos++;
 		}
 	}
+	if (ptr >= end) {
+		return false;
+	}
 	*ptr = 0; // End of domain name
+	return true;
 }
 
 // Function to parse and print the DNS response
-static bool parse_dns_response(unsigned char *buffer, size_t response_len, uint32_t *output) {
-	DNSHeader *dns = (DNSHeader *)buffer;
-	unsigned char *ptr = buffer + sizeof(struct DNSHeader);
+static bool parse_dns_response(const unsigned char *buffer, size_t response_len, uint16_t expected_id, uint32_t *output) {
+	if (response_len < sizeof(DNSHeader)) {
+		ERROR_LOG(Log::Net, "DNS response too short");
+		return false;
+	}
 
-	DEBUG_LOG(Log::sceNet, "DNS Response:");
-	DEBUG_LOG(Log::sceNet, "ID: 0x%x", ntohs(dns->id));
-	DEBUG_LOG(Log::sceNet, "Flags: 0x%x", ntohs(dns->flags));
-	DEBUG_LOG(Log::sceNet, "Questions: %d", ntohs(dns->q_count));
-	DEBUG_LOG(Log::sceNet, "Answers: %d", ntohs(dns->ans_count));
-	DEBUG_LOG(Log::sceNet, "Authority Records: %d", ntohs(dns->auth_count));
-	DEBUG_LOG(Log::sceNet, "Additional Records: %d", ntohs(dns->add_count));
+	const uint16_t id = ReadBE16(buffer + offsetof(DNSHeader, id));
+	const uint16_t flags = ReadBE16(buffer + offsetof(DNSHeader, flags));
+	const unsigned char *ptr = buffer + sizeof(struct DNSHeader);
+	const unsigned char *end = buffer + response_len;
+
+	DEBUG_LOG(Log::Net, "DNS Response:");
+	DEBUG_LOG(Log::Net, "ID: 0x%x", id);
+	DEBUG_LOG(Log::Net, "Flags: 0x%x", flags);
+	DEBUG_LOG(Log::Net, "Questions: %d", ReadBE16(buffer + offsetof(DNSHeader, q_count)));
+	DEBUG_LOG(Log::Net, "Answers: %d", ReadBE16(buffer + offsetof(DNSHeader, ans_count)));
+	DEBUG_LOG(Log::Net, "Authority Records: %d", ReadBE16(buffer + offsetof(DNSHeader, auth_count)));
+	DEBUG_LOG(Log::Net, "Additional Records: %d", ReadBE16(buffer + offsetof(DNSHeader, add_count)));
+
+	if (id != expected_id || !(flags & DNS_FLAG_RESPONSE)) {
+		ERROR_LOG(Log::Net, "DNS response doesn't answer our query (ID 0x%04x, expected 0x%04x, flags 0x%04x)", id, expected_id, flags);
+		return false;
+	}
+	if (flags & DNS_FLAG_TRUNCATED) {
+		// We'd have to retry over TCP to get the rest.
+		ERROR_LOG(Log::Net, "DNS response truncated");
+		return false;
+	}
+	if ((flags & DNS_RCODE_MASK) != 0) {
+		WARN_LOG(Log::Net, "DNS server returned error %d", flags & DNS_RCODE_MASK);
+		return false;
+	}
 
 	// Skip over the question section
-	const int q_count = ntohs(dns->q_count);
+	const int q_count = ReadBE16(buffer + offsetof(DNSHeader, q_count));
 	for (int i = 0; i < q_count; i++) {
-		while (*ptr != 0) {
-			ptr += (*ptr) + 1;
+		while (ptr < end && *ptr != 0) {
+			int jump = *ptr;
+			ptr += jump + 1;
+			if (ptr >= end) {
+				ERROR_LOG(Log::Net, "DNS response malformed (question section)");
+				return false;
+			}
 		}
 		ptr += 5; // Null byte + QTYPE (2 bytes) + QCLASS (2 bytes)
+		if (ptr > end) {
+			ERROR_LOG(Log::Net, "DNS response malformed (question section end)");
+			return false;
+		}
 	}
 
 	*output = 0;
 
 	// Parse the answer section
-	const int ans_count = ntohs(dns->ans_count);
+	const int ans_count = ReadBE16(buffer + offsetof(DNSHeader, ans_count));
 	for (int i = 0; i < ans_count; i++) {
-		DEBUG_LOG(Log::sceNet, "Answer %d:\n", i + 1);
+		DEBUG_LOG(Log::Net, "Answer %d:\n", i + 1);
 
 		// Skip the name (can be a pointer or a sequence)
+		if (ptr >= end) {
+			ERROR_LOG(Log::Net, "DNS response malformed (answer %d name)", i);
+			return false;
+		}
+
 		if ((*ptr & 0xC0) == 0xC0) {
+			if (ptr + 2 > end) {
+				ERROR_LOG(Log::Net, "DNS response malformed (answer %d name pointer)", i);
+				return false;
+			}
 			ptr += 2; // Pointer (2 bytes)
 		} else {
-			while (*ptr != 0) ptr += (*ptr) + 1;
+			while (ptr < end && *ptr != 0) {
+				int jump = *ptr;
+				ptr += jump + 1;
+				if (ptr >= end) {
+					ERROR_LOG(Log::Net, "DNS response malformed (answer %d name loop)", i);
+					return false;
+				}
+			}
 			ptr++;
 		}
 
-		// TODO: Use a struct or something.
-		uint16_t type = ntohs(*((uint16_t *)ptr));
+		if (ptr + 10 > end) {
+			ERROR_LOG(Log::Net, "DNS response too short for answer %d header", i);
+			return false;
+		}
+
+		uint16_t type = ReadBE16(ptr);
 		ptr += 2;
-		uint16_t clazz = ntohs(*((uint16_t *)ptr));
+		uint16_t clazz = ReadBE16(ptr);
 		ptr += 2;
-		uint32_t ttl = ntohl(*((uint32_t *)ptr));
+		uint32_t ttl = ReadBE32(ptr);
 		ptr += 4;
-		uint16_t data_len = ntohs(*((uint16_t *)ptr));
+		uint16_t data_len = ReadBE16(ptr);
 		ptr += 2;
 
-		DEBUG_LOG(Log::sceNet, "  Type: %d", type);
-		DEBUG_LOG(Log::sceNet, "  Class: %d", clazz);
-		DEBUG_LOG(Log::sceNet, "  TTL: %u", ttl);
-		DEBUG_LOG(Log::sceNet, "  Data length: %d", (int)data_len);
+		DEBUG_LOG(Log::Net, "  Type: %d", type);
+		DEBUG_LOG(Log::Net, "  Class: %d", clazz);
+		DEBUG_LOG(Log::Net, "  TTL: %u", ttl);
+		DEBUG_LOG(Log::Net, "  Data length: %d", (int)data_len);
+
+		if (ptr + data_len > end) {
+			ERROR_LOG(Log::Net, "DNS response data exceeds buffer");
+			return false;
+		}
 
 		if (type == DNS_QUERY_TYPE_A && data_len == 4) {
 			// IPv4 address
 			char ip[INET_ADDRSTRLEN];
 			inet_ntop(AF_INET, ptr, ip, sizeof(ip));
-			DEBUG_LOG(Log::sceNet, "  IPV4 Address: %s", ip);
+			DEBUG_LOG(Log::Net, "  IPV4 Address: %s", ip);
 			memcpy(output, ptr, 4);
 			// Skipping further responses.
 			return true;
@@ -567,72 +716,108 @@ struct DNSCacheEntry {
 	uint32_t ipv4Address;
 };
 
+// Only used from the emu thread currently, but cheap to protect.
+static std::mutex g_directDNSCacheLock;
 static std::map<std::string, DNSCacheEntry> g_directDNSCache;
 
 bool DirectDNSLookupIPV4(const char *dns_server_ip, const char *domain, uint32_t *ipv4_addr) {
 	if (!strlen(dns_server_ip)) {
-		WARN_LOG(Log::sceNet, "Direct lookup: DNS server not specified");
+		WARN_LOG(Log::Net, "Direct lookup: DNS server not specified");
 		return false;
 	}
 
 	if (!strlen(domain)) {
-		ERROR_LOG(Log::sceNet, "Direct lookup: Can't look up an empty domain");
+		ERROR_LOG(Log::Net, "Direct lookup: Can't look up an empty domain");
 		return false;
 	}
 
 	std::string key = StringFromFormat("%s:%s", dns_server_ip, domain);
 
-	auto iter = g_directDNSCache.find(key);
-	if (iter != g_directDNSCache.end()) {
-		INFO_LOG(Log::sceNet, "Returning cached response from direct DNS request for '%s' to DNS server '%s", domain, dns_server_ip);
-		*ipv4_addr = iter->second.ipv4Address;
-		return true;
+	{
+		std::lock_guard<std::mutex> guard(g_directDNSCacheLock);
+		auto iter = g_directDNSCache.find(key);
+		if (iter != g_directDNSCache.end()) {
+			INFO_LOG(Log::Net, "Returning cached response from direct DNS request for '%s' to DNS server '%s", domain, dns_server_ip);
+			*ipv4_addr = iter->second.ipv4Address;
+			return true;
+		}
 	}
 
 	SOCKET sockfd = socket(AF_INET, SOCK_DGRAM, 0);
 	// Create UDP socket
-	if (sockfd < 0) {
-		ERROR_LOG(Log::sceNet, "Socket creation for direct DNS failed");
+	if (sockfd == INVALID_SOCKET) {
+		ERROR_LOG(Log::Net, "Socket creation for direct DNS failed");
 		return false;
 	}
+
+#ifndef _WIN32
+	// On non-Windows, we can't use select() if fd >= FD_SETSIZE
+	// For DNS, just set a socket timeout instead
+	struct timeval timeout;
+	timeout.tv_sec = 5;
+	timeout.tv_usec = 0;
+	if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) {
+		WARN_LOG(Log::Net, "Failed to set socket timeout for DNS query");
+	}
+#else
+	// Windows version
+	DWORD timeout = 5000; // 5 seconds
+	if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout)) < 0) {
+		WARN_LOG(Log::Net, "Failed to set socket timeout for DNS query");
+	}
+#endif
 
 	struct sockaddr_in server_addr{};
 	server_addr.sin_family = AF_INET;
 	server_addr.sin_port = htons(DNS_PORT);
 
 	if (net::inet_pton(AF_INET, dns_server_ip, &server_addr.sin_addr) <= 0) {
-		ERROR_LOG(Log::sceNet,"Invalid DNS server IP address %s", dns_server_ip);
+		ERROR_LOG(Log::Net,"Invalid DNS server IP address %s", dns_server_ip);
 		closesocket(sockfd);
 		return false;
 	}
 
+	// Connecting a UDP socket makes the OS drop datagrams from anyone but the server.
+	if (connect(sockfd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+		ERROR_LOG(Log::Net, "Failed to connect to DNS server %s", dns_server_ip);
+		closesocket(sockfd);
+		return false;
+	}
+
+	// A random ID, so a stale or stray reply isn't mistaken for the answer.
+	std::random_device rd;
+	const uint16_t query_id = (uint16_t)rd();
+
 	// Build DNS query
 	unsigned char buffer[1024]{};
-	struct DNSHeader *dns = (struct DNSHeader *)buffer;
-	dns->id = htons(0x1234);  // Random ID
-	dns->flags = htons(0x0100); // Standard query
-	dns->q_count = htons(1);    // One question
+	WriteBE16(buffer + offsetof(DNSHeader, id), query_id);
+	WriteBE16(buffer + offsetof(DNSHeader, flags), 0x0100);  // Standard query, recursion desired
+	WriteBE16(buffer + offsetof(DNSHeader, q_count), 1);     // One question
 
 	unsigned char *qname = buffer + sizeof(DNSHeader);
-	encode_domain_name(domain, qname);
+	size_t qname_space = sizeof(buffer) - sizeof(DNSHeader) - 4;  // Reserve 4 bytes for qtype and qclass
+	if (!encode_domain_name(domain, qname, qname_space)) {
+		ERROR_LOG(Log::Net, "Domain name too long or invalid: %s", domain);
+		closesocket(sockfd);
+		return false;
+	}
 
 	unsigned char *qinfo = qname + strlen((const char *)qname) + 1;
-	*((uint16_t *)qinfo) = htons(DNS_QUERY_TYPE_A); // Query type: A
-	*((uint16_t *)(qinfo + 2)) = htons(DNS_QUERY_CLASS_IN); // Query class: IN
+	WriteBE16(qinfo, DNS_QUERY_TYPE_A);
+	WriteBE16(qinfo + 2, DNS_QUERY_CLASS_IN);
 
 	// Send DNS query
-	size_t query_len = sizeof(DNSHeader) + (qinfo - buffer) + 4;
-	if (sendto(sockfd, (const char *)buffer, (int)query_len, 0, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
-		ERROR_LOG(Log::sceNet, "Failed to send DNS query");
+	size_t query_len = (qinfo + 4) - buffer;
+	if (send(sockfd, (const char *)buffer, (int)query_len, 0) < 0) {
+		ERROR_LOG(Log::Net, "Failed to send DNS query");
 		closesocket(sockfd);
 		return false;
 	}
 
 	// Receive DNS response
-	socklen_t server_len = sizeof(server_addr);
-	size_t response_len;
-	if ((response_len = recvfrom(sockfd, (char *)buffer, sizeof(buffer), 0, (struct sockaddr *)&server_addr, &server_len)) < 0) {
-		ERROR_LOG(Log::sceNet, "Failed to receive DNS response");
+	int response_len = recv(sockfd, (char *)buffer, sizeof(buffer), 0);
+	if (response_len < 0) {
+		ERROR_LOG(Log::Net, "Failed to receive DNS response (timeout or error)");
 		closesocket(sockfd);
 		return false;
 	}
@@ -641,10 +826,11 @@ bool DirectDNSLookupIPV4(const char *dns_server_ip, const char *domain, uint32_t
 	closesocket(sockfd);
 
 	// Done communicating, time to parse.
-	if (!parse_dns_response(buffer, response_len, ipv4_addr)) {
+	if (!parse_dns_response(buffer, (size_t)response_len, query_id, ipv4_addr)) {
 		return false;
 	}
 
+	std::lock_guard<std::mutex> guard(g_directDNSCacheLock);
 	g_directDNSCache[key] = DNSCacheEntry{ *ipv4_addr };
 	return true;
 }

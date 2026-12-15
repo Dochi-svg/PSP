@@ -842,7 +842,7 @@ static inline u32 EncodeFVF(RiscVReg vd, RiscVReg rs1, RiscVReg vs2, VUseMask vm
 
 static inline u16 EncodeCR(Opcode16 op, RiscVReg rs2, RiscVReg rd, Funct4 funct4) {
 	_assert_msg_(SupportsCompressed(), "Compressed instructions unsupported");
-	return (u16)op | ((u16)rs2 << 2) | ((u16)rd << 7) | ((u16)funct4 << 12);
+	return (u16)op | ((u16)DecodeReg(rs2) << 2) | ((u16)DecodeReg(rd) << 7) | ((u16)funct4 << 12);
 }
 
 static inline u16 EncodeCI(Opcode16 op, u8 uimm6, RiscVReg rd, Funct3 funct3) {
@@ -850,13 +850,13 @@ static inline u16 EncodeCI(Opcode16 op, u8 uimm6, RiscVReg rd, Funct3 funct3) {
 	_assert_msg_(uimm6 <= 0x3F, "CI immediate overflow: %04x", uimm6);
 	u16 imm4_0 = ImmBits16(uimm6, 0, 5);
 	u16 imm5 = ImmBit16(uimm6, 5);
-	return (u16)op | (imm4_0 << 2) | ((u16)rd << 7) | (imm5 << 12) | ((u16)funct3 << 13);
+	return (u16)op | (imm4_0 << 2) | ((u16)DecodeReg(rd) << 7) | (imm5 << 12) | ((u16)funct3 << 13);
 }
 
 static inline u16 EncodeCSS(Opcode16 op, RiscVReg rs2, u8 uimm6, Funct3 funct3) {
 	_assert_msg_(SupportsCompressed(), "Compressed instructions unsupported");
 	_assert_msg_(uimm6 <= 0x3F, "CI immediate overflow: %04x", uimm6);
-	return (u16)op | ((u16)rs2 << 2) | ((u16)uimm6 << 7) | ((u16)funct3 << 13);
+	return (u16)op | ((u16)DecodeReg(rs2) << 2) | ((u16)uimm6 << 7) | ((u16)funct3 << 13);
 }
 
 static inline u16 EncodeCIW(Opcode16 op, RiscCReg rd, u8 uimm8, Funct3 funct3) {
@@ -941,13 +941,17 @@ static inline u16 EncodeCJ(Opcode16 op, s32 simm12, Funct3 funct3) {
 static inline u16 EncodeCLB(Opcode16 op, RiscCReg rd, u8 uimm2, RiscCReg rs1, Funct6 funct6) {
 	_assert_msg_(SupportsCompressed(), "Compressed instructions unsupported");
 	_assert_msg_((uimm2 & 3) == uimm2, "CLB immediate must be 2 bit: %d", uimm2);
-	return (u16)op | ((u16)rd << 2) | ((u16)uimm2 << 5) | ((u16)rs1 << 7) | ((u16)funct6 << 10);
+	// uimm[0] goes in bit 6 and uimm[1] in bit 5.
+	u16 imm = ((uimm2 & 1) << 1) | (uimm2 >> 1);
+	return (u16)op | ((u16)rd << 2) | (imm << 5) | ((u16)rs1 << 7) | ((u16)funct6 << 10);
 }
 
 static inline u16 EncodeCSB(Opcode16 op, RiscCReg rs2, u8 uimm2, RiscCReg rs1, Funct6 funct6) {
 	_assert_msg_(SupportsCompressed(), "Compressed instructions unsupported");
 	_assert_msg_((uimm2 & 3) == uimm2, "CSB immediate must be 2 bit: %d", uimm2);
-	return (u16)op | ((u16)rs2 << 2) | ((u16)uimm2 << 5) | ((u16)rs1 << 7) | ((u16)funct6 << 10);
+	// uimm[0] goes in bit 6 and uimm[1] in bit 5.
+	u16 imm = ((uimm2 & 1) << 1) | (uimm2 >> 1);
+	return (u16)op | ((u16)rs2 << 2) | (imm << 5) | ((u16)rs1 << 7) | ((u16)funct6 << 10);
 }
 
 static inline u16 EncodeCLH(Opcode16 op, RiscCReg rd, u8 uimm1, bool funct1, RiscCReg rs1, Funct6 funct6) {
@@ -1619,7 +1623,7 @@ void RiscVEmitter::SW(RiscVReg rs2, RiscVReg rs1, s32 simm12) {
 			C_SW(rs2, rs1, (u8)simm12);
 			return;
 		} else if (rs1 == R_SP && (simm12 & 0xFC) == simm12) {
-			C_LWSP(rs2, (u8)simm12);
+			C_SWSP(rs2, (u8)simm12);
 			return;
 		}
 	}
@@ -2414,6 +2418,12 @@ static RiscVReg EncodeFLImm(int bits, double v) {
 bool RiscVEmitter::CanFLI(int bits, double v) const {
 	if (!SupportsFloatExtra())
 		return false;
+	// FLI's only NaN is the canonical one. Any other would match it, since converting a NaN
+	// (to float in EncodeFLImm) may quiet it or drop its payload.
+	uint64_t dbits;
+	memcpy(&dbits, &v, sizeof(dbits));
+	if (v != v && dbits != 0x7FF8000000000000ULL)
+		return false;
 	if (bits == 16 && !SupportsFloatHalf())
 		return false;
 	if (bits > FloatBitsSupported())
@@ -2425,6 +2435,15 @@ bool RiscVEmitter::CanFLI(int bits, uint32_t pattern) const {
 	float f;
 	memcpy(&f, &pattern, sizeof(f));
 	return CanFLI(bits, f);
+}
+
+bool RiscVEmitter::CanFLI(int bits, float v) const {
+	// Checked here as well, since converting to double can already change a NaN.
+	uint32_t fbits;
+	memcpy(&fbits, &v, sizeof(fbits));
+	if (v != v && fbits != 0x7FC00000)
+		return false;
+	return CanFLI(bits, (double)v);
 }
 
 void RiscVEmitter::FLI(int bits, RiscVReg rd, double v) {
@@ -2555,8 +2574,9 @@ void RiscVEmitter::VSETIVLI(RiscVReg rd, u8 uimm5, VType vtype) {
 	_assert_msg_((vtype.value & ~0xFF) == 0, "%s with invalid vtype", __func__);
 	_assert_msg_(IsGPR(rd), "%s rd (VL) must be GPR", __func__);
 	_assert_msg_((u32)uimm5 <= 0x1F, "%s (AVL) can only set up to 31", __func__);
+	// vsetivli is distinguished from vsetvli by imm[11:10] == 0b11, so the vtype alone isn't enough.
 	s32 simm12 = 0xFFFFFC00 | vtype.value;
-	Write32(EncodeI(Opcode32::OP_V, rd, Funct3::OPCFG, (RiscVReg)uimm5, (s32)vtype.value));
+	Write32(EncodeI(Opcode32::OP_V, rd, Funct3::OPCFG, (RiscVReg)uimm5, simm12));
 }
 
 void RiscVEmitter::VSETVL(RiscVReg rd, RiscVReg rs1, RiscVReg rs2) {
@@ -3056,7 +3076,7 @@ void RiscVEmitter::VMINU_VV(RiscVReg vd, RiscVReg vs2, RiscVReg vs1, VUseMask vm
 }
 
 void RiscVEmitter::VMINU_VX(RiscVReg vd, RiscVReg vs2, RiscVReg rs1, VUseMask vm) {
-	Write32(EncodeIVV(vd, rs1, vs2, vm, Funct6::VMINU));
+	Write32(EncodeIVX(vd, rs1, vs2, vm, Funct6::VMINU));
 }
 
 void RiscVEmitter::VMIN_VV(RiscVReg vd, RiscVReg vs2, RiscVReg vs1, VUseMask vm) {
@@ -3064,7 +3084,7 @@ void RiscVEmitter::VMIN_VV(RiscVReg vd, RiscVReg vs2, RiscVReg vs1, VUseMask vm)
 }
 
 void RiscVEmitter::VMIN_VX(RiscVReg vd, RiscVReg vs2, RiscVReg rs1, VUseMask vm) {
-	Write32(EncodeIVV(vd, rs1, vs2, vm, Funct6::VMIN));
+	Write32(EncodeIVX(vd, rs1, vs2, vm, Funct6::VMIN));
 }
 
 void RiscVEmitter::VMAXU_VV(RiscVReg vd, RiscVReg vs2, RiscVReg vs1, VUseMask vm) {
@@ -3072,7 +3092,7 @@ void RiscVEmitter::VMAXU_VV(RiscVReg vd, RiscVReg vs2, RiscVReg vs1, VUseMask vm
 }
 
 void RiscVEmitter::VMAXU_VX(RiscVReg vd, RiscVReg vs2, RiscVReg rs1, VUseMask vm) {
-	Write32(EncodeIVV(vd, rs1, vs2, vm, Funct6::VMAXU));
+	Write32(EncodeIVX(vd, rs1, vs2, vm, Funct6::VMAXU));
 }
 
 void RiscVEmitter::VMAX_VV(RiscVReg vd, RiscVReg vs2, RiscVReg vs1, VUseMask vm) {
@@ -3080,7 +3100,7 @@ void RiscVEmitter::VMAX_VV(RiscVReg vd, RiscVReg vs2, RiscVReg vs1, VUseMask vm)
 }
 
 void RiscVEmitter::VMAX_VX(RiscVReg vd, RiscVReg vs2, RiscVReg rs1, VUseMask vm) {
-	Write32(EncodeIVV(vd, rs1, vs2, vm, Funct6::VMAX));
+	Write32(EncodeIVX(vd, rs1, vs2, vm, Funct6::VMAX));
 }
 
 void RiscVEmitter::VMUL_VV(RiscVReg vd, RiscVReg vs2, RiscVReg vs1, VUseMask vm) {
@@ -3903,7 +3923,7 @@ void RiscVEmitter::VMV_X_S(RiscVReg rd, RiscVReg vs2) {
 void RiscVEmitter::VMV_S_X(RiscVReg vd, RiscVReg rs1) {
 	_assert_msg_(IsVPR(vd), "%s instruction vd must be VPR", __func__);
 	_assert_msg_(IsGPR(rs1), "%s instruction rs1 must be GPR", __func__);
-	Write32(EncodeV(vd, Funct3::OPMVV, rs1, V0, VUseMask::NONE, Funct6::VRWUNARY0));
+	Write32(EncodeV(vd, Funct3::OPMVX, rs1, V0, VUseMask::NONE, Funct6::VRWUNARY0));
 }
 
 void RiscVEmitter::VFMV_F_S(RiscVReg rd, RiscVReg vs2) {
@@ -3916,7 +3936,7 @@ void RiscVEmitter::VFMV_S_F(RiscVReg vd, RiscVReg rs1) {
 	_assert_msg_(FloatBitsSupported() >= 32, "FVV instruction requires vector float support");
 	_assert_msg_(IsVPR(vd), "%s instruction vd must be VPR", __func__);
 	_assert_msg_(IsFPR(rs1), "%s instruction rs1 must be FPR", __func__);
-	Write32(EncodeV(vd, Funct3::OPFVV, rs1, V0, VUseMask::NONE, Funct6::VRWUNARY0));
+	Write32(EncodeV(vd, Funct3::OPFVF, rs1, V0, VUseMask::NONE, Funct6::VRWUNARY0));
 }
 
 void RiscVEmitter::VSLIDEUP_VX(RiscVReg vd, RiscVReg vs2, RiscVReg rs1, VUseMask vm) {
@@ -4850,12 +4870,12 @@ void RiscVEmitter::C_MUL(RiscVReg rd, RiscVReg rs2) {
 	Write16(EncodeCA(Opcode16::C1, CompressReg(rs2), Funct2::C_MUL, CompressReg(rd), Funct6::C_OP_32));
 }
 
-void RiscVCodeBlock::PoisonMemory(int offset) {
+void RiscVCodeBlock::PoisonMemory(int offset, int end) {
 	// So we can adjust region to writable space.  Might be zero.
 	ptrdiff_t writable = writable_ - code_;
 
 	u32 *ptr = (u32 *)(region + offset + writable);
-	u32 *maxptr = (u32 *)(region + region_size - offset + writable);
+	u32 *maxptr = (u32 *)(region + end + writable);
 	// This will only write an even multiple of u32, but not much else to do.
 	// RiscV: 0x00100073 = EBREAK, 0x9002 = C.EBREAK
 	while (ptr + 1 <= maxptr)

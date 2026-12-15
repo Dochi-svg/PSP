@@ -2,11 +2,10 @@
 
 #import "SceneDelegate.h"
 #import "AppDelegate.h"
+#import "ExternalDisplaySceneDelegate.h"
 
 #import "iOSCoreAudio.h"
-#import "ViewControllerCommon.h"
 #import "ViewController.h"
-#import "ViewControllerMetal.h"
 #import "Common/System/NativeApp.h"
 #import "Common/System/System.h"
 #import "Core/System.h"
@@ -14,11 +13,12 @@
 #import "Common/Log.h"
 #import "IAPManager.h"
 #include "Core/Util/PathUtil.h"
+#include "Core/CmdLine.h"
+#include "Core/Util/DarwinFileSystemServices.h"
 
 #import <AVFoundation/AVFoundation.h>
 #include <string>
-
-static std::string gStartupArgStorage;
+#include <vector>
 
 static NSString *ExtractDeepLinkPath(NSURL *url) {
 	if (![[url scheme] isEqualToString:@"ppsspp"]) {
@@ -35,23 +35,47 @@ static NSString *ExtractDeepLinkPath(NSURL *url) {
 	return nil;
 }
 
+// Detects a library-export request of the form "ppsspp://gameInfo?scheme=<callerScheme>"
+// and returns the caller's URL scheme to respond to (or nil if it's not one).
+static NSString *ExtractGameInfoScheme(NSURL *url) {
+	if (![[url scheme] isEqualToString:@"ppsspp"]) {
+		return nil;
+	}
+	if (![[url host] isEqualToString:@"gameInfo"]) {
+		return nil;
+	}
+
+	NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+	for (NSURLQueryItem *item in components.queryItems) {
+		if ([item.name isEqualToString:@"scheme"] && item.value.length > 0) {
+			return item.value;
+		}
+	}
+
+	return nil;
+}
+
 @interface SceneDelegate ()
 @property (nonatomic, strong) NSString *pendingLaunchPath;
+@property (nonatomic, strong) NSString *pendingExportScheme;
 @end
 
 @implementation SceneDelegate
 
-+ (void)load {
-	NSLog(@"✅ SceneDelegate class was loaded!");
-}
-
 - (void)capturePendingPathFromURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
 	for (UIOpenURLContext *context in URLContexts) {
+		NSString *exportScheme = ExtractGameInfoScheme(context.URL);
+		if (exportScheme.length > 0) {
+			// The library export is performed after PPSSPP has initialized (and loaded its config)
+			self.pendingExportScheme = exportScheme;
+			NSLog(@"SceneDelegate: captured cold-start gameInfo export scheme: %@", exportScheme);
+			continue;
+		}
+
 		NSString *path = ExtractDeepLinkPath(context.URL);
 		if (path.length > 0) {
 			self.pendingLaunchPath = path;
 			NSLog(@"SceneDelegate: captured cold-start deep link path: %@", self.pendingLaunchPath);
-			break;
 		}
 	}
 }
@@ -60,6 +84,13 @@ static NSString *ExtractDeepLinkPath(NSURL *url) {
 	AppDelegate *appDelegate = (AppDelegate *)[UIApplication sharedApplication].delegate;
 	for (UIOpenURLContext *context in URLContexts) {
 		NSLog(@"SceneDelegate: openURLContexts called with URL: %@", context.URL);
+
+		NSString *exportScheme = ExtractGameInfoScheme(context.URL);
+		if (exportScheme.length > 0) {
+			[appDelegate exportLibraryToScheme:exportScheme];
+			continue;
+		}
+
 		NSString *path = ExtractDeepLinkPath(context.URL);
 		if (path.length > 0) {
 			[appDelegate processFilePath:path];
@@ -82,16 +113,16 @@ static NSString *ExtractDeepLinkPath(NSURL *url) {
 		return;
 	}
 	self.windowScene = windowScene;
-	[self launchPPSSPP];
+	[self launchPPSSPP:""];
 }
 
--(void) launchPPSSPP {
+-(void) launchPPSSPP:(const std::string &)extraArgs {
 	INFO_LOG(Log::G3D, "SceneDelegate: Launching PPSSPP");
 	AppDelegate *appDelegate = (AppDelegate *)[UIApplication sharedApplication].delegate;
 	NSDictionary *launchOptions = appDelegate.launchOptions;
 
-	int argc = 1;
-	char *argv[5]{};
+	// argv[0] is never looked at.
+	std::vector<std::string> args{"ppsspp"};
 	NSString *startupPath = nil;
 	NSURL *nsUrl = [launchOptions objectForKey:UIApplicationLaunchOptionsURLKey];
 
@@ -109,31 +140,67 @@ static NSString *ExtractDeepLinkPath(NSURL *url) {
 		// Keep cold-start argv behavior aligned with processFilePath().
 		std::string startupPathUtf8(startupPath.UTF8String);
 		Path gamePath(startupPathUtf8);
-		gStartupArgStorage = gamePath.ToString();
-		argv[argc++] = (char *)gStartupArgStorage.c_str();
-		NSLog(@"SceneDelegate: startup path passed to argv: %s", gStartupArgStorage.c_str());
+		args.push_back(gamePath.ToString());
+		NSLog(@"SceneDelegate: startup path passed to argv: %s", args.back().c_str());
 	}
 
-	NSString *documentsPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) objectAtIndex:0];
+	// Options the process itself was launched with, from Xcode or devicectl (like --graphics=metal).
+	NSArray<NSString *> *processArgs = [NSProcessInfo processInfo].arguments;
+	for (NSUInteger i = 1; i < processArgs.count; i++) {
+		if ([processArgs[i] hasPrefix:@"--"]) {
+			args.push_back(processArgs[i].UTF8String);
+		}
+	}
+
+	// From a restart, like --start-screen=touchscreentest.
+	for (const std::string &arg : SplitCommandLine(extraArgs)) {
+		args.push_back(arg);
+	}
+
+	std::vector<const char *> argv;
+	for (const std::string &arg : args) {
+		argv.push_back(arg.c_str());
+	}
+	const int argc = (int)argv.size();
+
+	CommandLineOptions cmdLineOptions;
+	CommandLineParseResult parseResult = cmdLineOptions.Parse(argc, argv.data());
+	switch (parseResult) {
+	case CommandLineParseResult::Exit:
+		INFO_LOG(Log::System, "Command line parse said to exit - mobile, so ignoring.");
+		break;
+	case CommandLineParseResult::Error:
+		INFO_LOG(Log::System, "Command line parse reported error - mobile, so ignoring.");
+		break;
+	default:
+		// Continue with launch.
+		break;
+	}
+
+	// Documents, except on tvOS, which has no persistent storage. See defaultMemoryStickPath().
+	NSString *documentsPath = @(DarwinFileSystemServices::defaultMemoryStickPath().c_str());
 	NSString *bundlePath = [[[NSBundle mainBundle] resourcePath] stringByAppendingString:@"/assets/"];
-	NativeInit(argc, (const char**)argv, documentsPath.UTF8String, bundlePath.UTF8String, NULL);
+	// Caches the system may clear when space runs low, and the zips ShareFilesAsZip hands to other apps.
+	NSString *cachesPath = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) objectAtIndex:0];
+	NativeInit(argc, argv.data(), cmdLineOptions, documentsPath.UTF8String, bundlePath.UTF8String, cachesPath.UTF8String);
+
+	// If we were cold-started by a library export request, serve it now that
+	// the config (and recent games list) has been loaded by NativeInit.
+	if (self.pendingExportScheme.length > 0) {
+		NSString *exportScheme = self.pendingExportScheme;
+		self.pendingExportScheme = nil;
+		[appDelegate exportLibraryToScheme:exportScheme];
+	}
 
 	self.window = [[UIWindow alloc] initWithWindowScene:self.windowScene];
 //	self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
 
-	// Choose viewcontroller depending on backend.
-	if (g_Config.iGPUBackend == (int)GPUBackend::VULKAN) {
-		PPSSPPViewControllerMetal *vc = [[PPSSPPViewControllerMetal alloc] init];
-		// sharedViewController gets initialized in the constructor.
-		self.window.rootViewController = vc;
-
-	} else {
-		PPSSPPViewControllerGL *vc = [[PPSSPPViewControllerGL alloc] init];
-		// Here we can switch viewcontroller depending on backend.
-		self.window.rootViewController = vc;
-	}
+	// sharedViewController gets initialized in the constructor.
+	self.window.rootViewController = [[PPSSPPViewController alloc] init];
 
 	[self.window makeKeyAndVisible];
+
+	ExternalDisplayNotifyLaunched();
 }
 
 - (void)restart:(const char*)restartArgs {
@@ -152,7 +219,7 @@ static NSString *ExtractDeepLinkPath(NSURL *url) {
 	NativeShutdown();
 
 	// Launch a fresh instance
-	[self launchPPSSPP];
+	[self launchPPSSPP:restartArgs];
 
 	// Notify new view controller
 	[sharedViewController didBecomeActive];
@@ -167,9 +234,7 @@ static NSString *ExtractDeepLinkPath(NSURL *url) {
 
 	[sharedViewController willResignActive];
 
-	if (g_Config.bEnableSound) {
-		iOSCoreAudioShutdown();
-	}
+	iOSCoreAudioShutdown();
 
 	System_PostUIMessage(UIMessage::LOST_FOCUS);
 }
@@ -177,9 +242,7 @@ static NSString *ExtractDeepLinkPath(NSURL *url) {
 - (void)sceneDidBecomeActive:(UIScene *)scene {
 	INFO_LOG(Log::G3D, "sceneDidBecomeActive");
 
-	if (g_Config.bEnableSound) {
-		iOSCoreAudioInit();
-	}
+	iOSCoreAudioInit();
 
 	System_PostUIMessage(UIMessage::GOT_FOCUS);
 

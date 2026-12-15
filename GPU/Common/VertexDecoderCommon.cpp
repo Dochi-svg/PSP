@@ -23,15 +23,16 @@
 
 #include "Common/CommonTypes.h"
 #include "Common/Data/Convert/ColorConv.h"
+#include "Common/Data/Text/StringWriter.h"
 #include "Common/Math/CrossSIMD.h"
 #include "Common/Log.h"
 #include "Common/LogReporting.h"
-#include "Core/Config.h"
 #include "Core/ConfigValues.h"
 #include "Core/HDRemaster.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
 #include "Core/Util/AudioFormat.h"  // for clamp_u8
 #include "GPU/Common/ShaderCommon.h"
+#include "GPU/Common/VertexReader.h"
 #include "GPU/GPUState.h"
 #include "GPU/ge_constants.h"
 #include "GPU/Math3D.h"
@@ -46,19 +47,11 @@ static const u8 wtsize[4] = { 0, 1, 2, 4 }, wtalign[4] = { 0, 1, 2, 4 };
 
 static constexpr bool validateJit = false;
 
-// When software skinning. This array is only used when non-jitted - when jitted, the matrix
-// is kept in registers.
+// This array might only be used when non-jitted - when jitted, the matrix is kept in registers whenever possible.
 alignas(16) static float skinMatrix[12];
 
 inline int align(int n, int align) {
 	return (n + (align - 1)) & ~(align - 1);
-}
-
-int TranslateNumBones(int bones) {
-	if (!bones) return 0;
-	if (bones < 4) return 4;
-	// if (bones < 8) return 8;   I get drawing problems in FF:CC with this!
-	return bones;
 }
 
 static int DecFmtSize(u8 fmt) {
@@ -83,8 +76,46 @@ static int DecFmtSize(u8 fmt) {
 	}
 }
 
+const char *DecFmtComponentToString(u8 fmt) {
+	switch (fmt) {
+	case DEC_NONE: return "NONE";
+	case DEC_FLOAT_1: return "FLOAT_1";
+	case DEC_FLOAT_2: return "FLOAT_2";
+	case DEC_FLOAT_3: return "FLOAT_3";
+	case DEC_FLOAT_4: return "FLOAT_4";
+	case DEC_S8_3: return "S8_3";
+	case DEC_S16_3: return "S16_3";
+	case DEC_U8_1:  return "U8_1";
+	case DEC_U8_2:  return "U8_2";
+	case DEC_U8_3:  return "U8_3";
+	case DEC_U8_4:  return "U8_4";
+	case DEC_U16_1: return "U16_1";
+	case DEC_U16_2: return "U16_2";
+	case DEC_U16_3: return "U16_3";
+	case DEC_U16_4: return "U16_4";
+	default: return "UNKNOWN";
+	}
+}
+
+std::string DecVtxFormat::ToString() const {
+	char buf[256];
+	StringWriter w(buf, sizeof(buf));
+	if (w0fmt) {
+		w.F("W0: %s ", DecFmtComponentToString(w0fmt));
+	}
+	w.F("W1: %s ", DecFmtComponentToString(w1fmt));
+	w.F("UV: %s ", DecFmtComponentToString(uvfmt));
+	w.F("C0: %s ", DecFmtComponentToString(c0fmt));
+	w.F("C1: %s ", DecFmtComponentToString(c1fmt));
+	w.F("N: %s", DecFmtComponentToString(nrmfmt));
+	if (cpuLit) {
+		w.C(" CPU lit");
+	}
+	return w.as_string();
+}
+
 void DecVtxFormat::ComputeID() {
-	id = w0fmt | (w1fmt << 4) | (uvfmt << 8) | (c0fmt << 12) | (c1fmt << 16) | (nrmfmt << 20);
+	id = w0fmt | (w1fmt << 4) | (uvfmt << 8) | (c0fmt << 12) | (c1fmt << 16) | (nrmfmt << 20) | ((cpuLit ? 1 : 0) << 24);
 }
 
 void DecVtxFormat::InitializeFromID(uint32_t id) {
@@ -95,6 +126,7 @@ void DecVtxFormat::InitializeFromID(uint32_t id) {
 	c0fmt = ((id >> 12) & 0xF);
 	c1fmt = ((id >> 16) & 0xF);
 	nrmfmt = ((id >> 20) & 0xF);
+	cpuLit = (id >> 24) & 1;
 	w0off = 0;
 	w1off = w0off + DecFmtSize(w0fmt);
 	uvoff = w1off + DecFmtSize(w1fmt);
@@ -102,6 +134,7 @@ void DecVtxFormat::InitializeFromID(uint32_t id) {
 	c1off = c0off + DecFmtSize(c0fmt);
 	nrmoff = c1off + DecFmtSize(c1fmt);
 	posoff = nrmoff + DecFmtSize(nrmfmt);
+	cpuLitOff = 0;
 	stride = posoff + DecFmtSize(PosFmt());
 }
 
@@ -142,8 +175,9 @@ void GetIndexBounds(const void *inds, int count, u32 vertType, u16 *indexLowerBo
 		bool oob = false;
 		const u32_le *ind32 = (const u32_le *)inds;
 		for (int i = 0; i < count; i++) {
+			// The PSP ignores the upper 16 bits, so only the low ones count.
 			const u16 value = (u16)ind32[i];
-			// These aren't documented and should be rare.  Let's bounds check each one.
+			// Games setting the upper bits should be rare, so report them.
 			if (ind32[i] != value) {
 				oob = true;
 			}
@@ -155,6 +189,7 @@ void GetIndexBounds(const void *inds, int count, u32 vertType, u16 *indexLowerBo
 		*indexLowerBound = (u16)lowerBound;
 		*indexUpperBound = (u16)upperBound;
 		if (oob) {
+			// Report kind 859. Collecting a lot of these but I think they're mostly noise from bad display lists.
 			ERROR_LOG_REPORT_ONCE(indexBounds32Bounds, Log::G3D, "GetIndexBounds: Index outside 16-bit range");
 		}
 	} else {
@@ -165,6 +200,25 @@ void GetIndexBounds(const void *inds, int count, u32 vertType, u16 *indexLowerBo
 			*indexUpperBound = 0;
 		}
 	}
+}
+
+bool IsValidIndexedDrawRange(u32 vertexAddr, u32 indexAddr, int count, u32 vertType, int vertexSize) {
+	const u32 idx = vertType & GE_VTYPE_IDX_MASK;
+	const int indexShift = (idx >> GE_VTYPE_IDX_SHIFT) - 1;
+	if (!Memory::IsValidRange(indexAddr, count << indexShift)) {
+		return false;
+	}
+	// Indices are at most 16 bits, so this usually saves looking at them.
+	const u32 maxIndex = idx == GE_VTYPE_IDX_8BIT ? 0xFF : 0xFFFF;
+	if (Memory::IsValidRange(vertexAddr, (maxIndex + 1) * vertexSize)) {
+		return true;
+	}
+	if (count <= 0) {
+		return true;
+	}
+	u16 lowerBound, upperBound;
+	GetIndexBounds(Memory::GetPointerUnchecked(indexAddr), count, vertType, &lowerBound, &upperBound);
+	return Memory::IsValidRange(vertexAddr, (upperBound + 1) * vertexSize);
 }
 
 void PrintDecodedVertex(const VertexReader &vtx) {
@@ -194,66 +248,6 @@ void PrintDecodedVertex(const VertexReader &vtx) {
 	printf("P: %f %f %f\n", pos[0], pos[1], pos[2]);
 }
 
-void VertexDecoder::Step_WeightsU8(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
-	u8 *wt = (u8 *)(decoded + dec->decFmt.w0off);
-	const u8 *wdata = (const u8*)(ptr);
-	int j;
-	const int nweights = dec->nweights;
-	for (j = 0; j < nweights; j++)
-		wt[j] = wdata[j];
-	while (j & 3)   // Zero additional weights rounding up to 4.
-		wt[j++] = 0;
-}
-
-void VertexDecoder::Step_WeightsU16(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
-	u16 *wt = (u16 *)(decoded + dec->decFmt.w0off);
-	const u16_le *wdata = (const u16_le *)(ptr);
-	int j;
-	const int nweights = dec->nweights;
-	for (j = 0; j < nweights; j++)
-		wt[j] = wdata[j];
-	while (j & 3)   // Zero additional weights rounding up to 4.
-		wt[j++] = 0;
-}
-
-void VertexDecoder::Step_WeightsU8ToFloat(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
-	float *wt = (float *)(decoded + dec->decFmt.w0off);
-	const u8 *wdata = (const u8*)(ptr);
-	int j;
-	const int nweights = dec->nweights;
-	for (j = 0; j < nweights; j++) {
-		wt[j] = (float)wdata[j] * (1.0f / 128.0f);
-	}
-	while (j & 3)   // Zero additional weights rounding up to 4.
-		wt[j++] = 0;
-}
-
-void VertexDecoder::Step_WeightsU16ToFloat(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
-	float *wt = (float *)(decoded + dec->decFmt.w0off);
-	const u16_le *wdata = (const u16_le *)(ptr);
-	int j;
-	const int nweights = dec->nweights;
-	for (j = 0; j < nweights; j++) {
-		wt[j] = (float)wdata[j] * (1.0f / 32768.0f);
-	}
-	while (j & 3)   // Zero additional weights rounding up to 4.
-		wt[j++] = 0;
-}
-
-// Float weights should be uncommon, we can live with having to multiply these by 2.0
-// to avoid special checks in the vertex shader generator.
-// (PSP uses 0.0-2.0 fixed point numbers for weights)
-void VertexDecoder::Step_WeightsFloat(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
-	float *wt = (float *)(decoded + dec->decFmt.w0off);
-	const float_le *wdata = (const float_le *)(ptr);
-	int j;
-	for (j = 0; j < dec->nweights; j++) {
-		wt[j] = wdata[j];
-	}
-	while (j & 3)   // Zero additional weights rounding up to 4.
-		wt[j++] = 0.0f;
-}
-
 void VertexDecoder::ComputeSkinMatrix(const float weights[8]) const {
 	const int count = nweights;
 #if PPSSPP_ARCH(SSE2)
@@ -278,12 +272,20 @@ void VertexDecoder::ComputeSkinMatrix(const float weights[8]) const {
 	float32x4_t skin2 = vdupq_n_f32(0.0f);
 	for (int j = 0; j < count; j++) {
 		const float *bone = &gstate.boneMatrix[j * 12];
+#if PPSSPP_ARCH(ARM64_NEON)
+		// Every weight, fused, like the vertex JIT (and no branch on varying weights).
+		const float32x4_t w = vdupq_n_f32(weights[j]);
+		skin0 = vfmaq_f32(skin0, vld1q_f32(bone), w);
+		skin1 = vfmaq_f32(skin1, vld1q_f32(bone + 4), w);
+		skin2 = vfmaq_f32(skin2, vld1q_f32(bone + 8), w);
+#else
 		if (weights[j] != 0.0f) {
 			float32x4_t w = vdupq_n_f32(weights[j]);
 			skin0 = vaddq_f32(skin0, vmulq_f32(vld1q_f32(bone), w));
 			skin1 = vaddq_f32(skin1, vmulq_f32(vld1q_f32(bone + 4), w));
 			skin2 = vaddq_f32(skin2, vmulq_f32(vld1q_f32(bone + 8), w));
 		}
+#endif
 	}
 	vst1q_f32(skinMatrix, skin0);
 	vst1q_f32(skinMatrix + 4, skin1);
@@ -387,29 +389,29 @@ void VertexDecoder::Step_TcFloatThrough(const VertexDecoder *dec, const u8 *ptr,
 void VertexDecoder::Step_TcU8Prescale(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
 	float *uv = (float *)(decoded + dec->decFmt.uvoff);
 	const u8 *uvdata = (const u8 *)(ptr + dec->tcoff);
-	uv[0] = (float)uvdata[0] * (1.f / 128.f) * dec->prescaleUV_->uScale + dec->prescaleUV_->uOff;
-	uv[1] = (float)uvdata[1] * (1.f / 128.f) * dec->prescaleUV_->vScale + dec->prescaleUV_->vOff;
+	uv[0] = PrescaleUV((float)uvdata[0] * (1.f / 128.f), dec->prescaleUV_->uScale, dec->prescaleUV_->uOff);
+	uv[1] = PrescaleUV((float)uvdata[1] * (1.f / 128.f), dec->prescaleUV_->vScale, dec->prescaleUV_->vOff);
 }
 
 void VertexDecoder::Step_TcU16Prescale(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
 	float *uv = (float *)(decoded + dec->decFmt.uvoff);
 	const u16_le *uvdata = (const u16_le *)(ptr + dec->tcoff);
-	uv[0] = (float)uvdata[0] * (1.f / 32768.f) * dec->prescaleUV_->uScale + dec->prescaleUV_->uOff;
-	uv[1] = (float)uvdata[1] * (1.f / 32768.f) * dec->prescaleUV_->vScale + dec->prescaleUV_->vOff;
+	uv[0] = PrescaleUV((float)uvdata[0] * (1.f / 32768.f), dec->prescaleUV_->uScale, dec->prescaleUV_->uOff);
+	uv[1] = PrescaleUV((float)uvdata[1] * (1.f / 32768.f), dec->prescaleUV_->vScale, dec->prescaleUV_->vOff);
 }
 
 void VertexDecoder::Step_TcU16DoublePrescale(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
 	float *uv = (float *)(decoded + dec->decFmt.uvoff);
 	const u16_le *uvdata = (const u16_le *)(ptr + dec->tcoff);
-	uv[0] = (float)uvdata[0] * (1.f / 16384.f) * dec->prescaleUV_->uScale + dec->prescaleUV_->uOff;
-	uv[1] = (float)uvdata[1] * (1.f / 16384.f) * dec->prescaleUV_->vScale + dec->prescaleUV_->vOff;
+	uv[0] = PrescaleUV((float)uvdata[0] * (1.f / 16384.f), dec->prescaleUV_->uScale, dec->prescaleUV_->uOff);
+	uv[1] = PrescaleUV((float)uvdata[1] * (1.f / 16384.f), dec->prescaleUV_->vScale, dec->prescaleUV_->vOff);
 }
 
 void VertexDecoder::Step_TcFloatPrescale(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
 	float *uv = (float *)(decoded + dec->decFmt.uvoff);
 	const float_le *uvdata = (const float_le *)(ptr + dec->tcoff);
-	uv[0] = uvdata[0] * dec->prescaleUV_->uScale + dec->prescaleUV_->uOff;
-	uv[1] = uvdata[1] * dec->prescaleUV_->vScale + dec->prescaleUV_->vOff;
+	uv[0] = PrescaleUV(uvdata[0], dec->prescaleUV_->uScale, dec->prescaleUV_->uOff);
+	uv[1] = PrescaleUV(uvdata[1], dec->prescaleUV_->vScale, dec->prescaleUV_->vOff);
 }
 
 void VertexDecoder::Step_TcU8MorphToFloat(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
@@ -777,9 +779,7 @@ void VertexDecoder::Step_NormalS16Morph(const VertexDecoder *dec, const u8 *ptr,
 			acc[j] += sv[j] * multiplier;
 	}
 	float *normal = (float *)(decoded + dec->decFmt.nrmoff);
-	normal[0] = acc[0] * (1.0f / 32768.0f);
-	normal[1] = acc[1] * (1.0f / 32768.0f);
-	normal[2] = acc[2] * (1.0f / 32768.0f);
+	memcpy(normal, acc, sizeof(float) * 3);
 }
 
 void VertexDecoder::Step_NormalFloatMorph(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
@@ -866,9 +866,11 @@ void VertexDecoder::Step_PosS16(const VertexDecoder *dec, const u8 *ptr, u8 *dec
 }
 
 void VertexDecoder::Step_PosFloat(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
-	u8 *v = (u8 *)(decoded + dec->decFmt.posoff);
-	const u8 *fv = (const u8*)(ptr + dec->posoff);
-	memcpy(v, fv, 12);
+	Vec4F32 v = Vec4F32::Load((const float *)(ptr + dec->posoff));
+	// NaN and infinity only have to come out finite, so that the viewport scale can zero them later
+	// like the PSP does (0 * NaN == 0 there). The platforms differ in how (SSE clamps, NEON zeroes),
+	// and so do the JITs, which is fine.
+	v.CleanNaNInfs().Store((float *)(decoded + dec->decFmt.posoff));
 }
 
 void VertexDecoder::Step_PosS8Skin(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
@@ -886,6 +888,7 @@ void VertexDecoder::Step_PosS16Skin(const VertexDecoder *dec, const u8 *ptr, u8 
 }
 
 void VertexDecoder::Step_PosFloatSkin(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
+	// TODO: Clean for NaN/INF here.
 	float *pos = (float *)(decoded + dec->decFmt.posoff);
 	const float_le *fn = (const float_le *)(ptr + dec->posoff);
 	Vec3ByMatrix43(pos, fn, skinMatrix);
@@ -920,7 +923,9 @@ void VertexDecoder::Step_PosFloatThrough(const VertexDecoder *dec, const u8 *ptr
 	float *v = (float *)(decoded + dec->decFmt.posoff);
 	const float *fv = (const float *)(ptr + dec->posoff);
 	memcpy(v, fv, 8);
-	v[2] = fv[2] > 65535.0f ? 65535.0f : (fv[2] < 0.0f ? 0.0f : fv[2]);
+	// Depth is an integer in through mode: truncate, and clamp to 16 bits (NaN becomes 0).
+	const float z = fv[2];
+	v[2] = z >= 65535.0f ? 65535.0f : (z > 0.0f ? (float)(int)z : 0.0f);
 }
 
 void VertexDecoder::Step_PosS8Morph(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
@@ -1024,20 +1029,6 @@ void VertexDecoder::Step_PosFloatMorphSkin(const VertexDecoder *dec, const u8 *p
 	float *v = (float *)(decoded + dec->decFmt.posoff);
 	Vec3ByMatrix43(v, pos, skinMatrix);
 }
-
-static const StepFunction wtstep[4] = {
-	0,
-	&VertexDecoder::Step_WeightsU8,
-	&VertexDecoder::Step_WeightsU16,
-	&VertexDecoder::Step_WeightsFloat,
-};
-
-static const StepFunction wtstepToFloat[4] = {
-	0,
-	&VertexDecoder::Step_WeightsU8ToFloat,
-	&VertexDecoder::Step_WeightsU16ToFloat,
-	&VertexDecoder::Step_WeightsFloat,
-};
 
 // TODO: Morph weights correctly! This is missing. Not sure if any game actually
 // use this functionality at all.
@@ -1232,13 +1223,13 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 	memset(&decFmt, 0, sizeof(decFmt));
 
 	if (morphcount > 1) {
-		DEBUG_LOG_REPORT_ONCE(vtypeM, Log::G3D, "VTYPE with morph used: THRU=%i TC=%i COL=%i POS=%i NRM=%i WT=%i NW=%i IDX=%i MC=%i", (int)throughmode, tc, col, pos, nrm, weighttype, nweights, idx, morphcount);
+		DEBUG_LOG(Log::G3D, "VTYPE with morph used: THRU=%i TC=%i COL=%i POS=%i NRM=%i WT=%i NW=%i IDX=%i MC=%i", (int)throughmode, tc, col, pos, nrm, weighttype, nweights, idx, morphcount);
 	} else {
 		DEBUG_LOG(Log::G3D, "VTYPE: THRU=%i TC=%i COL=%i POS=%i NRM=%i WT=%i NW=%i IDX=%i MC=%i", (int)throughmode, tc, col, pos, nrm, weighttype, nweights, idx, morphcount);
 	}
 
-	skinInDecode = weighttype != 0 && VertTypeIDSkinInDecode(fmt);
-
+	const bool callerSkins = weighttype != 0 && !throughmode && options.callerSkins;
+	skinInDecode = weighttype != 0 && !callerSkins;
 	if (weighttype) { // && nweights?
 		weightoff = size;
 		//size = align(size, wtalign[weighttype]);	unnecessary
@@ -1246,43 +1237,10 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 		if (wtalign[weighttype] > biggest)
 			biggest = wtalign[weighttype];
 
-		if (skinInDecode) {
-			// No visible output, computes a matrix that is passed through the skinMatrix variable
-			// to the "nrm" and "pos" steps.
-			// Technically we should support morphing the weights too, but I have a hard time
-			// imagining that any game would use that.. but you never know.
+		// No visible output, computes a matrix that is passed through the skinMatrix variable
+		// to the "nrm" and "pos" steps.
+		if (skinInDecode)
 			steps_[numSteps_++] = wtstep_skin[weighttype];
-		} else {
-			int fmtBase = DEC_FLOAT_1;
-			if (options.expandAllWeightsToFloat) {
-				steps_[numSteps_++] = wtstepToFloat[weighttype];
-				fmtBase = DEC_FLOAT_1;
-			} else {
-				steps_[numSteps_++] = wtstep[weighttype];
-				if (weighttype == GE_VTYPE_WEIGHT_8BIT >> GE_VTYPE_WEIGHT_SHIFT) {
-					fmtBase = DEC_U8_1;
-				} else if (weighttype == GE_VTYPE_WEIGHT_16BIT >> GE_VTYPE_WEIGHT_SHIFT) {
-					fmtBase = DEC_U16_1;
-				} else if (weighttype == GE_VTYPE_WEIGHT_FLOAT >> GE_VTYPE_WEIGHT_SHIFT) {
-					fmtBase = DEC_FLOAT_1;
-				}
-			}
-
-			int numWeights = TranslateNumBones(nweights);
-
-			if (numWeights <= 4) {
-				decFmt.w0off = decOff;
-				decFmt.w0fmt = fmtBase + numWeights - 1;
-				decOff += DecFmtSize(decFmt.w0fmt);
-			} else {
-				decFmt.w0off = decOff;
-				decFmt.w0fmt = fmtBase + 3;
-				decOff += DecFmtSize(decFmt.w0fmt);
-				decFmt.w1off = decOff;
-				decFmt.w1fmt = fmtBase + numWeights - 5;
-				decOff += DecFmtSize(decFmt.w1fmt);
-			}
-		}
 	}
 
 	if (tc) {
@@ -1341,7 +1299,9 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 		if (nrmalign[nrm] > biggest)
 			biggest = nrmalign[nrm];
 
-		if (skinInDecode) {
+		if (callerSkins) {
+			decFmt.nrmfmt = DEC_FLOAT_3;
+		} else if (skinInDecode) {
 			steps_[numSteps_++] = morphcount == 1 ? nrmstep_skin[nrm] : nrmstep_morphskin[nrm];
 			// After skinning, we always have three floats.
 			decFmt.nrmfmt = DEC_FLOAT_3;
@@ -1390,7 +1350,7 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 		// We don't set posfmt because it's always DEC_FLOAT_3.
 		if (throughmode) {
 			steps_[numSteps_++] = posstep_through[pos];
-		} else {
+		} else if (!callerSkins) {
 			if (skinInDecode) {
 				steps_[numSteps_++] = morphcount == 1 ? posstep_skin[pos] : posstep_morph_skin[pos];
 			} else {
@@ -1412,7 +1372,7 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 
 	if (reportNoPos) {
 		char temp[256]{};
-		ToString(temp, true);
+		ToString(temp, sizeof(temp), true);
 		ERROR_LOG(Log::G3D, "Vertices without position found (and ignored): (%08x) %s", fmt_, temp);
 	}
 
@@ -1420,21 +1380,46 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 
 	// Only use the handwritten decoders if we have SSE or NEON. Don't want to use these on RISC-V, probably?
 #if PPSSPP_ARCH(ARM_NEON) || PPSSPP_ARCH(SSE2)
-	// See GetVertTypeID
-	uint32_t fmtWithoutSkinFlag = (fmt_ & ~0x04000000);
-	if (fmtWithoutSkinFlag == (GE_VTYPE_TC_8BIT | GE_VTYPE_COL_5551 | GE_VTYPE_POS_16BIT)) {
+	// See GetVertTypeID. The UV generation modes that don't prescale UV convert it the same way with a
+	// scale of 1 and no offset, which the NoPrescale versions pass.
+	const uint32_t vtype = fmt_ & 0x00FFFFFF;
+	const GETexMapMode uvGenMode = VertTypeIDUVGenMode(fmt_);
+	const bool prescale = uvGenMode == GE_TEXMAP_TEXTURE_COORDS || uvGenMode == GE_TEXMAP_UNKNOWN;
+	if (vtype == (GE_VTYPE_TC_8BIT | GE_VTYPE_COL_5551 | GE_VTYPE_POS_16BIT)) {
 		// Can skip looking up in the JIT.
-		jitted_ = &VtxDec_Tu8_C5551_Ps16;
+		jitted_ = prescale ? &VtxDec_Tu8_C5551_Ps16 : &VtxDec_Tu8_C5551_Ps16_NoPrescale;
 		return;
-	} else if (!options.expand8BitNormalsToFloat && fmtWithoutSkinFlag == (GE_VTYPE_TC_16BIT | GE_VTYPE_NRM_8BIT | GE_VTYPE_COL_8888 | GE_VTYPE_POS_FLOAT)) {
-		jitted_ = &VtxDec_Tu16_C8888_Pfloat;
+	} else if (!options.expand8BitNormalsToFloat && vtype == (GE_VTYPE_TC_16BIT | GE_VTYPE_NRM_8BIT | GE_VTYPE_COL_8888 | GE_VTYPE_POS_FLOAT)) {
+		jitted_ = prescale ? &VtxDec_Tu16_C8888_Pfloat : &VtxDec_Tu16_C8888_Pfloat_NoPrescale;
 		return;
+	}
+	// These are slower than the JIT's, but much faster than the steps.
+	if (!jitCache) {
+		if (vtype == (GE_VTYPE_TC_8BIT | GE_VTYPE_COL_565 | GE_VTYPE_NRM_16BIT | GE_VTYPE_POS_FLOAT)) {
+			jitted_ = prescale ? &VtxDec_Tu8_C565_Ns16_Pfloat : &VtxDec_Tu8_C565_Ns16_Pfloat_NoPrescale;
+			return;
+		} else if (!options.expand8BitNormalsToFloat && vtype == (GE_VTYPE_TC_FLOAT | GE_VTYPE_COL_8888 | GE_VTYPE_NRM_8BIT | GE_VTYPE_POS_16BIT)) {
+			jitted_ = prescale ? &VtxDec_Tfloat_C8888_Ns8_Ps16 : &VtxDec_Tfloat_C8888_Ns8_Ps16_NoPrescale;
+			return;
+		} else if (vtype == (GE_VTYPE_TC_16BIT | GE_VTYPE_COL_4444 | GE_VTYPE_POS_16BIT)) {
+			jitted_ = prescale ? &VtxDec_Tu16_C4444_Ps16 : &VtxDec_Tu16_C4444_Ps16_NoPrescale;
+			return;
+		} else if (skinInDecode && vtype == (GE_VTYPE_WEIGHT_FLOAT | GE_VTYPE_TC_8BIT | GE_VTYPE_COL_4444 | GE_VTYPE_NRM_8BIT | GE_VTYPE_POS_FLOAT)) {
+			jitted_ = prescale ? &VtxDec_W1float_Tu8_C4444_Ns8_Pfloat : &VtxDec_W1float_Tu8_C4444_Ns8_Pfloat_NoPrescale;
+			return;
+		}
 	}
 #endif
 
 	// Attempt to JIT as well. But only do that if the main CPU JIT is enabled, in order to aid
 	// debugging attempts - if the main JIT doesn't work, this one won't do any better, probably.
 	if (jitCache) {
+		// Compile doesn't check for space. We can't clear the cache here since other decoders point into it,
+		// so when it's full (only seen with garbage display lists), new decoders use the interpreter.
+		if (jitCache->GetSpaceLeft() < 4096) {
+			WARN_LOG(Log::G3D, "Vertex decoder JIT cache full, using the interpreter for %08x", fmt_);
+			return;
+		}
 		jitted_ = jitCache->Compile(*this, &jittedSize_);
 		if (!jitted_) {
 			WARN_LOG(Log::G3D, "Vertex decoder JIT failed! fmt = %08x (%s)", fmt_, GetString(SHADER_STRING_SHORT_DESC).c_str());
@@ -1549,8 +1534,8 @@ void VertexDecoder::CompareToJit(const u8 *startPtr, u8 *decodedptr, int count, 
 		controlReader.Goto(i);
 		jittedReader.Goto(i);
 		if (!DecodedVertsAreSimilar(controlReader, jittedReader)) {
-			char name[512]{};
-			ToString(name, true);
+			char name[256]{};
+			ToString(name, sizeof(name), true);
 			ERROR_LOG(Log::G3D, "Encountered vertexjit mismatch at %d/%d for %s", i, count, name);
 			if (morphcount > 1) {
 				printf("Morph:\n");
@@ -1604,26 +1589,30 @@ static const char * const idxnames[4] = { "-", "u8", "u16", "?" };
 static const char * const weightnames[4] = { "-", "u8", "u16", "f" };
 static const char * const colnames[8] = { "", "?", "?", "?", "565", "5551", "4444", "8888" };
 
-int VertexDecoder::ToString(char *output, bool spaces) const {
-	char *start = output;
-	output += sprintf(output, "[%08x] ", fmt_);
-	output += sprintf(output, "P: %s ", posnames[pos]);
-	if (nrm)
-		output += sprintf(output, "N: %s ", nrmnames[nrm]);
-	if (col)
-		output += sprintf(output, "C: %s ", colnames[col]);
-	if (tc)
-		output += sprintf(output, "T: %s ", tcnames[tc]);
-	if (weighttype)
-		output += sprintf(output, "W: %s (%ix) ", weightnames[weighttype], nweights);
-	if (idx)
-		output += sprintf(output, "I: %s ", idxnames[idx]);
-	if (morphcount > 1)
-		output += sprintf(output, "Morph: %i ", morphcount);
-	if (throughmode)
-		output += sprintf(output, " (through)");
+// There's a direct ToString function for vertex types in the GPU debugger, GeDescribeVertexType.
 
-	output += sprintf(output, " (%ib)", VertexSize());
+int VertexDecoder::ToString(char *buf, int bufSize, bool spaces) const {
+	StringWriter w(buf, bufSize);
+
+	char *start = buf;
+	w.F("[%08x] ", fmt_);
+	w.F("P: %s ", posnames[pos]);
+	if (nrm)
+		w.F("N: %s ", nrmnames[nrm]);
+	if (col)
+		w.F("C: %s ", colnames[col]);
+	if (tc)
+		w.F("T: %s ", tcnames[tc]);
+	if (weighttype)
+		w.F("W: %s (%ix) ", weightnames[weighttype], nweights);
+	if (idx)
+		w.F("I: %s ", idxnames[idx]);
+	if (morphcount > 1)
+		w.F("Morph: %i ", morphcount);
+	if (throughmode)
+		w.F(" (through)");
+
+	w.F(" (%ib)", VertexSize());
 
 	if (!spaces) {
 		size_t len = strlen(start);
@@ -1634,17 +1623,16 @@ int VertexDecoder::ToString(char *output, bool spaces) const {
 	}
 
 #ifdef _DEBUG
-	output += sprintf(output, " (%llu)", (long long)decodedCount);
+	w.F(" (%llu)", (long long)decodedCount);
 #endif
-
-	return output - start;
+	return (int)w.size();
 }
 
 std::string VertexDecoder::GetString(DebugShaderStringType stringType) const {
 	char buffer[256];
 	switch (stringType) {
 	case SHADER_STRING_SHORT_DESC:
-		ToString(buffer, true);
+		ToString(buffer, sizeof(buffer), true);
 		return std::string(buffer);
 	case SHADER_STRING_SOURCE_CODE:
 		{
@@ -1677,6 +1665,7 @@ std::string VertexDecoder::GetString(DebugShaderStringType stringType) const {
 	}
 }
 
+#ifdef VERTEXDECODER_JIT_BACKEND
 VertexDecoderJitCache::VertexDecoderJitCache()
 #if PPSSPP_ARCH(ARM64)
  : fp(this)
@@ -1699,10 +1688,9 @@ VertexDecoderJitCache::VertexDecoderJitCache()
 }
 
 void VertexDecoderJitCache::Clear() {
-	if (g_Config.iCpuCore == (int)CPUCore::JIT || g_Config.iCpuCore == (int)CPUCore::JIT_IR) {
-		ClearCodeSpace(0);
-	}
+	ClearCodeSpace(0);
 }
+#endif
 
 struct StepFunctionNameEntry {
 	StepFunction func;
@@ -1710,12 +1698,6 @@ struct StepFunctionNameEntry {
 };
 
 static const StepFunctionNameEntry stepFunctionNames[] = {
-	{VertexDecoder::Step_WeightsU8, "WeightsU8"},
-	{VertexDecoder::Step_WeightsU16, "WeightsU16"},
-	{VertexDecoder::Step_WeightsU8ToFloat, "WeightsU8ToFloat"},
-	{VertexDecoder::Step_WeightsU16ToFloat, "WeightsU16ToFloat"},
-	{VertexDecoder::Step_WeightsFloat, "WeightsFloat"},
-
 	{VertexDecoder::Step_WeightsU8Skin, "WeightsU8Skin"},
 	{VertexDecoder::Step_WeightsU16Skin, "WeightsU16Skin"},
 	{VertexDecoder::Step_WeightsFloatSkin, "WeightsFloatSkin"},

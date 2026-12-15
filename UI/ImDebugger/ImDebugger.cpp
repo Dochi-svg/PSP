@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <cstring>
+#include "ppsspp_config.h"
 
 
 #include "ext/imgui/imgui_internal.h"
@@ -7,20 +9,27 @@
 #include "Common/StringUtils.h"
 #include "Common/File/FileUtil.h"
 #include "Common/Data/Format/IniFile.h"
-#include "Common/Data/Text/Parsers.h"
+#include "Common/Data/Text/StringWriter.h"
 #include "Common/Log/LogManager.h"
 #include "Common/TimeUtil.h"
+#include "Common/Data/Text/I18n.h"
+#include "Common/System/NativeApp.h"
+#include "Core/RetroAchievements.h"
 #include "Core/Config.h"
 #include "Core/System.h"
 #include "Core/SaveState.h"
+#include "Core/Screenshot.h"
+#include "Core/WebServer.h"
 #include "Core/Debugger/MemBlockInfo.h"
-#include "Core/RetroAchievements.h"
+#include "Core/Debugger/LineInfo.h"
 #include "Core/Core.h"
 #include "Core/Debugger/DebugInterface.h"
 #include "Core/Debugger/DisassemblyManager.h"
 #include "Core/Debugger/Breakpoints.h"
+#include "Common/Profiler/Profiler.h"
 #include "Core/MIPS/MIPSDebugInterface.h"
 #include "Core/MIPS/MIPSTables.h"
+#include "Core/MIPS/MIPSVFPUUtils.h"
 #include "Core/HW/SimpleAudioDec.h"
 #include "Core/FileSystems/MetaFileSystem.h"
 #include "Core/Debugger/SymbolMap.h"
@@ -44,6 +53,7 @@
 #include "Core/HLE/sceAtrac.h"
 #include "Core/HLE/sceAudio.h"
 #include "Core/HLE/sceAudiocodec.h"
+#include "Core/HLE/sceVideocodec.h"
 #include "Core/HLE/sceMp3.h"
 #include "Core/HLE/AtracCtx.h"
 #include "Core/HLE/sceSas.h"
@@ -57,18 +67,27 @@
 
 // Callstack window
 #include "Core/MIPS/MIPSStackWalk.h"
+#include "Core/Util/PSARUnpack.h"
 
 // GPU things
-#include "GPU/Common/GPUDebugInterface.h"
+#include "GPU/GPUCommon.h"
 #include "GPU/Debugger/Stepping.h"
 
 #include "UI/ImDebugger/ImDebugger.h"
 #include "UI/ImDebugger/ImGe.h"
+#include "UI/ImDebugger/ImProfiler.h"
 #include "UI/AudioCommon.h"
 #include "UI/GameInfoCache.h"
+#include "UI/PauseScreen.h"
 
-extern bool g_TakeScreenshot;
 static ImVec4 g_normalTextColor;
+
+// Phones default to the compact menu, and to a bar left margin to keep the first button clear of rounded screen corners.
+#if PPSSPP_PLATFORM(ANDROID) || PPSSPP_PLATFORM(IOS)
+static constexpr bool kIsMobilePlatform = true;
+#else
+static constexpr bool kIsMobilePlatform = false;
+#endif
 
 void ShowInMemoryViewerMenuItem(uint32_t addr, ImControl &control) {
 	if (ImGui::BeginMenu("Show in memory viewer")) {
@@ -191,7 +210,7 @@ void DrawSchedulerView(ImConfig &cfg) {
 		ImGui::End();
 		return;
 	}
-	s64 ticks = CoreTiming::GetTicks();
+	s64 ticks = CoreTiming::GetTicks(currentMIPS);
 	if (ImGui::BeginChild("event_list", ImVec2(300.0f, 0.0))) {
 		const CoreTiming::Event *event = CoreTiming::GetFirstEvent();
 		while (event) {
@@ -211,6 +230,14 @@ void DrawSchedulerView(ImConfig &cfg) {
 		ImGui::EndChild();
 	}
 	ImGui::End();
+}
+
+static void DescribeGPRValue(const MIPSDebugInterface *mipsDebug, u32 value, char *buffer, size_t bufferSize) {
+	if (Memory::IsValidAddress(value)) {
+		DescribeAddress(mipsDebug, value, buffer, bufferSize);
+	} else {
+		snprintf(buffer, bufferSize, "(value)");
+	}
 }
 
 static void DrawGPRs(ImConfig &config, ImControl &control, const MIPSDebugInterface *mipsDebug, const ImSnapshotState &prev) {
@@ -236,10 +263,11 @@ static void DrawGPRs(ImConfig &config, ImControl &control, const MIPSDebugInterf
 		delete[] buffer;
 	}
 
-	if (ImGui::BeginTable("gpr", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersH)) {
+	if (ImGui::BeginTable("gpr", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersH)) {
 		ImGui::TableSetupColumn("Reg", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed);
-		ImGui::TableSetupColumn("Decimal", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Dec", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Desc", ImGuiTableColumnFlags_WidthStretch);
 
 		ImGui::TableHeadersRow();
 
@@ -261,6 +289,10 @@ static void DrawGPRs(ImConfig &config, ImControl &control, const MIPSDebugInterf
 			if (value >= -1000000 && value <= 1000000) {
 				ImGui::Text("%d", value);
 			}
+			ImGui::TableNextColumn();
+			char temp[256];
+			DescribeGPRValue(mipsDebug, value, temp, sizeof(temp));
+			ImGui::TextUnformatted(temp);
 			if (diff || disabled) {
 				ImGui::PopStyleColor();
 			}
@@ -335,12 +367,68 @@ static void DrawFPRs(ImConfig &config, ImControl &control, const MIPSDebugInterf
 }
 
 static void DrawVFPU(ImConfig &config, ImControl &control, const MIPSDebugInterface *mipsDebug, const ImSnapshotState &prev) {
-	ImGui::SetNextWindowSize(ImVec2(320, 600), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSize(ImVec2(520, 600), ImGuiCond_FirstUseEver);
 	if (!ImGui::Begin("VFPU", &config.vfpuOpen)) {
 		ImGui::End();
 		return;
 	}
-	ImGui::Text("TODO");
+	const bool appearing = ImGui::IsWindowAppearing();
+	if (ImGui::BeginTabBar("vfpuMode")) {
+		for (int i = 0; i < (int)VFPUDisplayMode::COUNT; i++) {
+			// Restore the saved mode when the window appears.
+			ImGuiTabItemFlags flags = (appearing && i == config.vfpuDisplayMode) ? ImGuiTabItemFlags_SetSelected : 0;
+			if (ImGui::BeginTabItem(g_vfpuDisplayModeNames[i], nullptr, flags)) {
+				config.vfpuDisplayMode = i;
+				ImGui::EndTabItem();
+			}
+		}
+		ImGui::EndTabBar();
+	}
+
+	bool noDiff = coreState == CORE_RUNNING_CPU || coreState == CORE_STEPPING_GE;
+	const VFPUDisplayMode mode = (VFPUDisplayMode)config.vfpuDisplayMode;
+
+	// Laid out like the Win32 VFPU window: each column of a matrix is a row vector (Rmnr), each line a
+	// column vector (Cmc0).
+	ImGui::BeginChild("vfpuMatrices");
+	char temp[64];
+	for (int matrix = 0; matrix < 8; matrix++) {
+		ImGui::PushID(matrix);
+		if (ImGui::BeginTable("matrix", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit)) {
+			snprintf(temp, sizeof(temp), "M%d00", matrix);
+			ImGui::TableSetupColumn(temp);
+			for (int column = 0; column < 4; column++) {
+				snprintf(temp, sizeof(temp), "R%d0%d", matrix, column);
+				ImGui::TableSetupColumn(temp, ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("-0000.000000").x);
+			}
+			ImGui::TableHeadersRow();
+
+			for (int row = 0; row < 4; row++) {
+				ImGui::TableNextRow();
+				ImGui::TableNextColumn();
+				ImGui::Text("C%d%d0", matrix, row);
+				for (int column = 0; column < 4; column++) {
+					ImGui::TableNextColumn();
+					int index = column * 32 + row + matrix * 4;
+					u32 value = mipsDebug->GetRegValue(2, index);
+					// NOTE: Using memcmp to avoid NaN problems.
+					bool diff = memcmp(&value, &prev.vpr[voffset[index]], 4) != 0 && !noDiff;
+					if (diff) {
+						ImGui::PushStyleColor(ImGuiCol_Text, ImDebuggerColor_Diff);
+					}
+					FormatVFPUValue(temp, sizeof(temp), value, mode);
+					ImGui::TextUnformatted(temp);
+					if (diff) {
+						ImGui::PopStyleColor();
+					}
+				}
+			}
+			ImGui::EndTable();
+		}
+		ImGui::PopID();
+		ImGui::Spacing();
+	}
+	ImGui::EndChild();
 	ImGui::End();
 }
 
@@ -402,26 +490,32 @@ void DrawThreadView(ImConfig &cfg, ImControl &control) {
 	}
 
 	std::vector<DebugThreadInfo> info = GetThreadsInfo();
-	if (ImGui::BeginTable("threads", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersH)) {
+	if (ImGui::BeginTable("threads", 9, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersH)) {
 		ImGui::TableSetupColumn("Id", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("PC", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("Entry", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("Priority", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed);
-		ImGui::TableSetupColumn("Wait Type", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn("Wait ID", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Wait Type", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Wait ID", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Cur Dir", ImGuiTableColumnFlags_WidthStretch);
 		// .initialStack, .stackSize, etc
 		ImGui::TableHeadersRow();
 
 		for (int i = 0; i < (int)info.size(); i++) {
 			const DebugThreadInfo &thread = info[i];
 			ImGui::TableNextRow();
+			if (thread.isCurrent) {
+				// A green tint, to stand apart from the blue selection.
+				ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(40, 170, 70, 150));
+			}
 			ImGui::PushID(i);
 			ImGui::TableNextColumn();
 			ImGui::Text("%d", thread.id);
 			ImGui::TableNextColumn();
-			if (ImGui::Selectable(thread.name, cfg.selectedThread == i, ImGuiSelectableFlags_AllowDoubleClick | ImGuiSelectableFlags_SpanAllColumns)) {
+			// AllowOverlap keeps the clickable addresses in the other columns working.
+			if (ImGui::Selectable(thread.name, cfg.selectedThread == i, ImGuiSelectableFlags_AllowDoubleClick | ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
 				cfg.selectedThread = i;
 			}
 			if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
@@ -442,9 +536,25 @@ void DrawThreadView(ImConfig &cfg, ImControl &control) {
 			char temp[64];
 			WaitIDToString(thread.waitType, thread.waitID, temp, sizeof(temp));
 			ImGui::TextUnformatted(temp);
+			std::string curDir = pspFileSystem.GetCurrentDirForThread(thread.id);
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted(curDir.empty() ? "N/A" : curDir.c_str());
 			if (ImGui::BeginPopup("threadPopup")) {
 				DebugThreadInfo &thread = info[i];
 				ImGui::Text("Thread: %s", thread.name);
+				if (ImGui::MenuItem("Show callstack")) {
+					cfg.callstackThreadId = thread.id;
+					cfg.selectedCallstackFrame = -1;
+					cfg.callstackOpen = true;
+					ImGui::SetWindowFocus("Callstacks");
+				}
+				if (ImGui::MenuItem("Go to PC")) {
+					control.command = { ImCmd::SHOW_IN_CPU_DISASM, thread.curPC };
+				}
+				if (ImGui::MenuItem("Go to entry")) {
+					control.command = { ImCmd::SHOW_IN_CPU_DISASM, thread.entrypoint };
+				}
+				ImGui::Separator();
 				if (ImGui::MenuItem("Copy entry to clipboard")) {
 					char temp[64];
 					snprintf(temp, sizeof(temp), "%08x", thread.entrypoint);
@@ -457,7 +567,7 @@ void DrawThreadView(ImConfig &cfg, ImControl &control) {
 				}
 				if (ImGui::MenuItem("Kill thread")) {
 					// Dangerous!
-					sceKernelTerminateThread(thread.id);
+					sceKernelTerminateThread(&mipsr4k, thread.id);
 				}
 				if (thread.status == THREADSTATUS_WAIT) {
 					if (ImGui::MenuItem("Force run now")) {
@@ -618,7 +728,7 @@ static void RecurseFileSystem(IFileSystem *fs, std::string path, RequesterToken 
 					std::string fullPath = path + "/" + file.name;
 					int size = file.size;
 					// save dialog
-					System_BrowseForFileSave(token, "Save file", file.name, BrowseFileType::ANY, [fullPath, fs, size](const char *responseString, int) {
+					System_BrowseForFileSave(token, "Save file", file.name, BrowseFileType::ANY, [fullPath, fs, size](std::string_view responseString, int) {
 						int fd = fs->OpenFile(fullPath, FILEACCESS_READ);
 						if (fd >= 0) {
 							std::string data;
@@ -813,6 +923,7 @@ static void DrawInternals(ImConfig &cfg) {
 		{DIRECTORY_EXDATA, "EXDATA"},
 		{DIRECTORY_CUSTOM_SHADERS, "CUSTOM_SHADERS"},
 		{DIRECTORY_CUSTOM_THEMES, "CUSTOM_THEMES"},
+		{DIRECTORY_CUSTOM_OVERLAYS, "CUSTOM_OVERLAYS"},
 	};
 
 	if (ImGui::CollapsingHeader("GetSysDirectory")) {
@@ -824,10 +935,8 @@ static void DrawInternals(ImConfig &cfg) {
 	if (ImGui::CollapsingHeader("Memory")) {
 		ImGui::Text("Base pointer: %p", Memory::base);
 		ImGui::Text("Main memory size: %08x", Memory::g_MemorySize);
-		if (MIPSComp::jit) {
-			const JitBlockCache *bc = MIPSComp::jit->GetBlockCache();
-			ImGui::Text("JIT block cache: %p", bc->GetBlock(0));
-			ImGui::Text("JIT code cache: %p", MIPSComp::jit->GetCodeBase());
+		if (mipsr4k.jit) {
+			ImGui::Text("JIT code cache: %p", mipsr4k.jit->GetCodeBase());
 			ImGui::Text("MIPS state: %p", currentMIPS);
 		}
 		if (ImGui::Button("Copy to clipboard")) {
@@ -858,7 +967,7 @@ static void DrawAdhoc(ImConfig &cfg) {
 	}
 
 	const char *discoverStatusStr = "N/A";
-	switch (netAdhocDiscoverStatus) {
+	switch (NetAdhocDiscover_GetStatus()) {
 	case 0: discoverStatusStr = "NONE"; break;
 	case 1: discoverStatusStr = "IN_PROGRESS"; break;
 	case 2: discoverStatusStr = "COMPLETED"; break;
@@ -1006,34 +1115,35 @@ static void DrawBreakpointsView(MIPSDebugInterface *mipsDebug, ImConfig &cfg) {
 			cfg.selectedBreakpoint = -1;
 		}
 
-		if (ImGui::BeginTable("breakpoints", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersH)) {
-			ImGui::TableSetupColumn("Enabled", ImGuiTableColumnFlags_WidthFixed);
+		if (ImGui::BeginTable("breakpoints", 9, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersH)) {
+			ImGui::TableSetupColumn("Enabled", ImGuiTableColumnFlags_WidthFixed);  // Really means action is to pause
+			ImGui::TableSetupColumn("Log", ImGuiTableColumnFlags_WidthFixed);  // Really means action is to pause
 			ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed);
 			ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed);
 			ImGui::TableSetupColumn("Size/Label", ImGuiTableColumnFlags_WidthFixed);
 			ImGui::TableSetupColumn("OpCode", ImGuiTableColumnFlags_WidthFixed);
 			ImGui::TableSetupColumn("Cond", ImGuiTableColumnFlags_WidthFixed);
-			ImGui::TableSetupColumn("Hits", ImGuiTableColumnFlags_WidthStretch);
+			ImGui::TableSetupColumn("Hits", ImGuiTableColumnFlags_WidthFixed);
+			ImGui::TableSetupColumn("Source", ImGuiTableColumnFlags_WidthStretch);
 			ImGui::TableHeadersRow();
 
 			for (int i = 0; i < (int)bps.size(); i++) {
-				auto &bp = bps[i];
-				bool temp = bp.temporary;
-				if (temp) {
-					continue;
-				}
+				BreakPoint &bp = bps[i];
 
 				ImGui::TableNextRow();
 				ImGui::TableNextColumn();
 				ImGui::PushID(i);
 				// DONE: This clashes with the checkbox!
 				// TODO: Test to make sure this works properly
-				if (ImGui::Selectable("", cfg.selectedBreakpoint == i, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap) && !bp.temporary) {
+				if (ImGui::Selectable("", cfg.selectedBreakpoint == i, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
 					cfg.selectedBreakpoint = i;
 					cfg.selectedMemCheck = -1;
+					cfg.selectedRegBreakpoint = -1;
 				}
 				ImGui::SameLine();
-				ImGui::CheckboxFlags("##enabled", (int *)&bp.result, (int)BREAK_ACTION_PAUSE);
+				ImGui::CheckboxFlags("##enabled", (int *)&bp.action, (int)BREAK_ACTION_PAUSE);
+				ImGui::TableNextColumn();
+				ImGui::CheckboxFlags("##log", (int *)&bp.action, (int)BREAK_ACTION_LOG);
 				ImGui::TableNextColumn();
 				ImGui::TextUnformatted("Exec");
 				ImGui::TableNextColumn();
@@ -1056,6 +1166,9 @@ static void DrawBreakpointsView(MIPSDebugInterface *mipsDebug, ImConfig &cfg) {
 				}
 				ImGui::TableNextColumn();
 				ImGui::Text("-");  // hits not available on exec bps yet
+				ImGui::TableNextColumn();
+				// Empty unless the game shipped an unstripped ELF - see Core/Debugger/LineInfo.h.
+				ImGui::TextUnformatted(g_lineInfo.LookupString(bp.addr).c_str());
 				ImGui::PopID();
 			}
 
@@ -1068,9 +1181,12 @@ static void DrawBreakpointsView(MIPSDebugInterface *mipsDebug, ImConfig &cfg) {
 				if (ImGui::Selectable("##memcheck", cfg.selectedMemCheck == i, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
 					cfg.selectedBreakpoint = -1;
 					cfg.selectedMemCheck = i;
+					cfg.selectedRegBreakpoint = -1;
 				}
 				ImGui::SameLine();
-				ImGui::CheckboxFlags("", (int *)&mc.result, BREAK_ACTION_PAUSE);
+				ImGui::CheckboxFlags("##enabled", (int *)&mc.action, (int)BREAK_ACTION_PAUSE);
+				ImGui::TableNextColumn();
+				ImGui::CheckboxFlags("##log", (int *)&mc.action, (int)BREAK_ACTION_LOG);
 				ImGui::TableNextColumn();
 				ImGui::TextUnformatted(MemCheckConditionToString(mc.cond));
 				ImGui::TableNextColumn();
@@ -1083,6 +1199,45 @@ static void DrawBreakpointsView(MIPSDebugInterface *mipsDebug, ImConfig &cfg) {
 				ImGui::TextUnformatted("-");  // cond
 				ImGui::TableNextColumn();
 				ImGui::Text("%d", mc.numHits);
+				ImGui::TableNextColumn();
+				ImGui::TextUnformatted("-");  // A watched range is data - there's no source line for it.
+				ImGui::PopID();
+			}
+
+			// Finally, list register breakpoints.
+			for (auto &rbp : g_breakpoints.GetRegBreakpoints()) {
+				ImGui::TableNextRow();
+				ImGui::TableNextColumn();
+				ImGui::PushID(&rbp - &g_breakpoints.GetRegBreakpoints()[0] + 20000);
+				if (ImGui::Selectable("##regbp", cfg.selectedRegBreakpoint == &rbp - &g_breakpoints.GetRegBreakpoints()[0], ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
+					cfg.selectedBreakpoint = -1;
+					cfg.selectedMemCheck = -1;
+					cfg.selectedRegBreakpoint = &rbp - &g_breakpoints.GetRegBreakpoints()[0];
+				}
+				ImGui::SameLine();
+				ImGui::CheckboxFlags("##enabled", (int *)&rbp.result, BREAK_ACTION_PAUSE);
+				ImGui::TableNextColumn();
+				// This row used to skip the Log column entirely, which shifted every following cell
+				// one to the left - the register name landed under "Type" and Hits under "Cond".
+				ImGui::CheckboxFlags("##log", (int *)&rbp.result, (int)BREAK_ACTION_LOG);
+				ImGui::TableNextColumn();
+				ImGui::TextUnformatted("Reg");
+				ImGui::TableNextColumn();
+				ImGui::TextUnformatted("-");  // A register breakpoint isn't tied to an address.
+				ImGui::TableNextColumn();
+				ImGui::TextUnformatted(mipsDebug->GetRegName(0, rbp.reg).c_str());  // size/label
+				ImGui::TableNextColumn();
+				ImGui::TextUnformatted("-");  // opcode
+				ImGui::TableNextColumn();
+				if (rbp.hasCond) {
+					ImGui::TextUnformatted(rbp.cond.expressionString.c_str());
+				} else {
+					ImGui::TextUnformatted("-");  // condition
+				}
+				ImGui::TableNextColumn();
+				ImGui::Text("%d", rbp.numHits);
+				ImGui::TableNextColumn();
+				ImGui::TextUnformatted("-");  // No address, so no source line either.
 				ImGui::PopID();
 			}
 
@@ -1096,10 +1251,26 @@ static void DrawBreakpointsView(MIPSDebugInterface *mipsDebug, ImConfig &cfg) {
 			if (ImGui::BeginChild("bp_edit")) {
 				auto &bp = bps[cfg.selectedBreakpoint];
 				ImGui::TextUnformatted("Edit breakpoint");
-				ImGui::CheckboxFlags("Enabled", (int *)&bp.result, (int)BREAK_ACTION_PAUSE);
-				ImGui::InputScalar("Address", ImGuiDataType_U32, &bp.addr, nullptr, nullptr, "%08x", ImGuiInputTextFlags_CharsHexadecimal);
+				// No cache invalidation needed for these two: the JIT emits its call for any address
+				// that has a breakpoint at all, and the action bits are read live in
+				// ExecBreakPoint(). Only the set of addresses affects generated code.
+				ImGui::CheckboxFlags("Enabled", (int *)&bp.action, (int)BREAK_ACTION_PAUSE);
+				ImGui::CheckboxFlags("Log", (int *)&bp.action, (int)BREAK_ACTION_LOG);
+
+				// Moving a breakpoint isn't just an assignment to bp.addr - the compiled code at
+				// both the old and the new address has to be invalidated, and landing on top of an
+				// existing breakpoint has to be refused. Edit a copy and let the manager do it.
+				// Committing on deactivation rather than per keystroke also avoids doing all that
+				// for each of the intermediate addresses you pass through while typing one.
+				u32 addr = bp.addr;
+				ImGui::InputScalar("Address", ImGuiDataType_U32, &addr, nullptr, nullptr, "%08x", ImGuiInputTextFlags_CharsHexadecimal);
+				if (ImGui::IsItemDeactivatedAfterEdit()) {
+					g_breakpoints.ChangeBreakPointAddress(bp.addr, addr);
+				}
 				if (ImGui::Button("Delete")) {
 					g_breakpoints.RemoveBreakPoint(bp.addr);
+					// bp (and bps) are dangling from here on - don't touch them again this frame.
+					cfg.selectedBreakpoint = -1;
 				}
 				ImGui::EndChild();
 			}
@@ -1110,26 +1281,49 @@ static void DrawBreakpointsView(MIPSDebugInterface *mipsDebug, ImConfig &cfg) {
 			if (ImGui::BeginChild("mc_edit")) {
 				auto &mc = mcs[cfg.selectedMemCheck];
 				ImGui::TextUnformatted("Edit memcheck");
+				// Anything that edits mc in place has to end up calling NotifyChangedMemchecks(),
+				// see GetMemCheckRefs(). Note that Selectable() only returns true on the frame it's
+				// actually clicked, unlike BeginCombo(), which is true for every frame the popup
+				// stays open - so set this from the Selectables, not from the combo itself.
+				bool changed = false;
 				if (ImGui::BeginCombo("Condition", MemCheckConditionToString(mc.cond))) {
 					if (ImGui::Selectable("Read", mc.cond == MemCheckCondition::MEMCHECK_READ)) {
 						mc.cond = MemCheckCondition::MEMCHECK_READ;
+						changed = true;
 					}
 					if (ImGui::Selectable("Write", mc.cond == MemCheckCondition::MEMCHECK_WRITE)) {
 						mc.cond = MemCheckCondition::MEMCHECK_WRITE;
+						changed = true;
 					}
 					if (ImGui::Selectable("Read / Write", mc.cond == MemCheckCondition::MEMCHECK_READWRITE)) {
 						mc.cond = MemCheckCondition::MEMCHECK_READWRITE;
+						changed = true;
 					}
 					if (ImGui::Selectable("Write On Change", mc.cond == MemCheckCondition::MEMCHECK_WRITE_ONCHANGE)) {
 						mc.cond = MemCheckCondition::MEMCHECK_WRITE_ONCHANGE;
+						changed = true;
 					}
 					ImGui::EndCombo();
 				}
-				ImGui::CheckboxFlags("Enabled", (int *)&mc.result, (int)BREAK_ACTION_PAUSE);
-				ImGui::InputScalar("Start", ImGuiDataType_U32, &mc.start, NULL, NULL, "%08x", ImGuiInputTextFlags_CharsHexadecimal);
-				ImGui::InputScalar("End", ImGuiDataType_U32, &mc.end, NULL, NULL, "%08x", ImGuiInputTextFlags_CharsHexadecimal);
+				// The cached ranges don't carry the action bits (they're read live in ExecMemCheck),
+				// so toggling this doesn't strictly need a rebuild - but notify anyway rather than
+				// leaving a silent exception to the rule above for the next person to rediscover.
+				if (ImGui::CheckboxFlags("Enabled", (int *)&mc.action, (int)BREAK_ACTION_PAUSE)) {
+					changed = true;
+				}
+				if (ImGui::InputScalar("Start", ImGuiDataType_U32, &mc.start, NULL, NULL, "%08x", ImGuiInputTextFlags_CharsHexadecimal)) {
+					changed = true;
+				}
+				if (ImGui::InputScalar("End", ImGuiDataType_U32, &mc.end, NULL, NULL, "%08x", ImGuiInputTextFlags_CharsHexadecimal)) {
+					changed = true;
+				}
+				if (changed) {
+					g_breakpoints.NotifyChangedMemchecks();
+				}
 				if (ImGui::Button("Delete")) {
-					g_breakpoints.RemoveMemCheck(mcs[cfg.selectedMemCheck].start, mcs[cfg.selectedMemCheck].end);
+					g_breakpoints.RemoveMemCheck(mc.start, mc.end);
+					// mc (and mcs) are dangling from here on - don't touch them again this frame.
+					cfg.selectedMemCheck = -1;
 				}
 				ImGui::EndChild();
 			}
@@ -1224,7 +1418,7 @@ void DrawMediaDecodersView(ImConfig &cfg, ImControl &control) {
 				ImGui::SetNextItemAllowOverlap();
 				char temp[16];
 				snprintf(temp, sizeof(temp), "%d", i);
-				if (ImGui::Selectable(temp, i == cfg.selectedAtracCtx, ImGuiSelectableFlags_SpanAllColumns)) {
+				if (ImGui::Selectable(temp, i == cfg.selectedAtracCtx, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
 					cfg.selectedAtracCtx = i;
 				}
 				ImGui::TableNextColumn();
@@ -1343,11 +1537,11 @@ void DrawMediaDecodersView(ImConfig &cfg, ImControl &control) {
 
 					if (ctx->BufferState() == ATRAC_STATUS_ALL_DATA_LOADED) {
 						if (ImGui::Button("Save to disk...")) {
-							System_BrowseForFileSave(cfg.requesterToken, "Save AT3 file", "song.at3", BrowseFileType::ATRAC3, [=](const std::string &filename, int) {
+							System_BrowseForFileSave(cfg.requesterToken, "Save AT3 file", "song.at3", BrowseFileType::ATRAC3, [&info](std::string_view filename, int) {
 								if (!Memory::IsValidRange(info.buffer, info.bufferByte)) {
 									return;
 								}
-								const u8 *data = Memory::GetPointerRange(info.buffer, info.bufferByte);
+								const u8 *data = Memory::GetPointerRangeOrException(info.buffer, info.bufferByte);
 								if (!data) {
 									return;
 								}
@@ -1471,6 +1665,39 @@ void DrawMediaDecodersView(ImConfig &cfg, ImControl &control) {
 		}
 	}
 
+	std::vector<VideocodecCtxInfo> videoCtxs;
+	VideocodecGetCtxInfo(&videoCtxs);
+	if (ImGui::CollapsingHeaderWithCount("sceVideocodec", (int)videoCtxs.size(), ImGuiTreeNodeFlags_DefaultOpen)) {
+		if (ImGui::BeginTable("videocodecs", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersH)) {
+			ImGui::TableSetupColumn("CtxAddr", ImGuiTableColumnFlags_WidthFixed);
+			ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed);
+			ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed);
+			ImGui::TableSetupColumn("Frames", ImGuiTableColumnFlags_WidthFixed);
+			ImGui::TableSetupColumn("Decoder", ImGuiTableColumnFlags_WidthFixed);
+			ImGui::TableSetupColumn("EDRAM", ImGuiTableColumnFlags_WidthFixed);
+			ImGui::TableSetupColumn("Frame buffers", ImGuiTableColumnFlags_WidthFixed);
+			ImGui::TableHeadersRow();
+			for (const VideocodecCtxInfo &ctx : videoCtxs) {
+				ImGui::TableNextRow();
+				ImGui::TableNextColumn();
+				ImGui::Text("%08x", ctx.ctxAddr);
+				ImGui::TableNextColumn();
+				ImGui::Text("H.264 (%d)", ctx.type);
+				ImGui::TableNextColumn();
+				ImGui::Text("%dx%d", ctx.width, ctx.height);
+				ImGui::TableNextColumn();
+				ImGui::Text("%d", ctx.frameCount);
+				ImGui::TableNextColumn();
+				ImGui::TextUnformatted(ctx.hasDecoder ? "open" : "-");
+				ImGui::TableNextColumn();
+				ImGui::Text("%08x (%d)", ctx.edramToken, ctx.edramSize);
+				ImGui::TableNextColumn();
+				ImGui::Text("%08x (%d)", ctx.frameBuffers, ctx.frameBuffersSize);
+			}
+			ImGui::EndTable();
+		}
+	}
+
 	ImGui::End();
 }
 
@@ -1493,7 +1720,7 @@ void DrawAudioOut(ImConfig &cfg, ImControl &control) {
 		ImGui::Text("Queued (smooth): %0.3f", stats.smoothedQueuedGranules);
 		ImGui::Text("Target: %d", stats.targetQueueSize);
 		ImGui::Text("Max: %d", stats.maxQueuedGranules);
-		ImGui::Text("Computed queue latency: %d ms", (int)(stats.smoothedQueuedGranules * (GranularMixer::GRANULE_SIZE * 1000.0 / 44100.0)));
+		ImGui::Text("Computed queue latency: %d ms", (int)(stats.smoothedQueuedGranules * (GranularMixer::GRANULE_SIZE / 2 * 1000.0 / 44100.0)));
 		ImGui::Text("Fade volume: %0.2f", stats.fadeVolume);
 		ImGui::Text("Looping: %s", BoolStr(stats.looping));
 		ImGui::Text("Under/Over: %d / %d", stats.underruns, stats.overruns);
@@ -1524,46 +1751,76 @@ void DrawAudioChannels(ImConfig &cfg, ImControl &control) {
 
 		ImGui::TableHeadersRow();
 
-		// vaudio / output2 uses channel 8.
-		for (int i = 0; i < PSP_AUDIO_CHANNEL_MAX + 1; i++) {
-			if (!g_audioChans[i].reserved) {
+		static const auto formatName = [](u32 format) {
+			switch (format) {
+			case PSP_AUDIO_FORMAT_STEREO: return "Stereo";
+			case PSP_AUDIO_FORMAT_MONO: return "Mono";
+			default: return "UNK";
+			}
+		};
+		static const auto threadName = [](SceUID threadID) -> const char * {
+			KernelObject *thread = kernelObjects.GetFast<KernelObject>(threadID);
+			return thread ? thread->GetName() : nullptr;
+		};
+
+		for (int i = 0; i < (int)PSP_AUDIO_CHANNEL_MAX; i++) {
+			const AudioChannel &chan = g_audioChans[i];
+			if (!chan.reserved) {
 				continue;
 			}
 			ImGui::TableNextRow();
 			ImGui::TableNextColumn();
 			ImGui::PushID(i);
-			if (i == 8) {
-				ImGui::TextUnformatted("audio2");
-			} else {
-				ImGui::Text("%d", i);
-			}
+			ImGui::Text("%d", i);
 			ImGui::TableNextColumn();
 			ImGui::Checkbox("", &g_audioChans[i].mute);
 			ImGui::TableNextColumn();
 			char id[2]{};
 			id[0] = i + 1;
-			ImClickableValue(id, g_audioChans[i].sampleAddress, control, ImCmd::SHOW_IN_MEMORY_VIEWER);
+			ImClickableValue(id, chan.sampleAddress, control, ImCmd::SHOW_IN_MEMORY_VIEWER);
 			ImGui::TableNextColumn();
-			ImGui::Text("%08x", g_audioChans[i].sampleCount);
+			ImGui::Text("%08x", chan.sampleCount);
 			ImGui::TableNextColumn();
-			ImGui::Text("%d | %d", g_audioChans[i].leftVolume, g_audioChans[i].rightVolume);
+			ImGui::Text("%d | %d", chan.leftVolume, chan.rightVolume);
 			ImGui::TableNextColumn();
-			switch (g_audioChans[i].format) {
-			case PSP_AUDIO_FORMAT_STEREO:
-				ImGui::TextUnformatted("Stereo");
-				break;
-			case PSP_AUDIO_FORMAT_MONO:
-				ImGui::TextUnformatted("Mono");
-				break;
-			default:
-				ImGui::TextUnformatted("UNK: %04x");
-				break;
+			ImGui::TextUnformatted(formatName(chan.format));
+			ImGui::TableNextColumn();
+			// Only one thread can ever be parked on a mixer channel.
+			if (chan.waitingThread != 0) {
+				const char *name = threadName(chan.waitingThread);
+				if (name) {
+					ImGui::TextUnformatted(name);
+				}
+			}
+			ImGui::PopID();
+		}
+
+		// Output2, SRC and Vaudio all mean this one, which holds two buffers rather than one
+		// and can have more than one thread waiting on it.
+		if (g_audioSRC.reserved) {
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			ImGui::PushID("src");
+			ImGui::TextUnformatted("audio2");
+			ImGui::TableNextColumn();
+			ImGui::Checkbox("", &g_audioSRC.mute);
+			ImGui::TableNextColumn();
+			if (g_audioSRC.bufferCount > 0) {
+				ImClickableValue("src", g_audioSRC.buffers[0].address, control, ImCmd::SHOW_IN_MEMORY_VIEWER);
+			} else {
+				ImGui::TextUnformatted("-");
 			}
 			ImGui::TableNextColumn();
-			for (auto t : g_audioChans[i].waitingThreads) {
-				KernelObject *thread = kernelObjects.GetFast<KernelObject>(t.threadID);
-				if (thread) {
-					ImGui::Text("%s: %d", thread->GetName(), t.numSamples);
+			ImGui::Text("%08x (%d queued)", g_audioSRC.sampleCount, g_audioSRC.bufferCount);
+			ImGui::TableNextColumn();
+			ImGui::Text("%d | %d", g_audioSRC.leftVolume, g_audioSRC.rightVolume);
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted(formatName(g_audioSRC.format));
+			ImGui::TableNextColumn();
+			for (SceUID threadID : g_audioSRC.waitingThreads) {
+				const char *name = threadName(threadID);
+				if (name) {
+					ImGui::TextUnformatted(name);
 				}
 			}
 			ImGui::PopID();
@@ -1608,7 +1865,7 @@ void ImLogWindow::Draw(ImConfig &cfg) {
 			for (int line_no = clipper.DisplayStart; line_no < clipper.DisplayEnd; line_no++) {
 				int n = ring.GetCount() - 1 - line_no;
 
-				const std::string_view line = ring.TextAt(n);
+				const std::string line = ring.TextAt(n);
 				const LogLevel level = ring.LevelAt(n);
 				const u32 color = 0xFF000000 | LogManager::GetLevelColor(level);
 				ImGui::PushStyleColor(ImGuiCol_Text, color);
@@ -1695,7 +1952,7 @@ static const char *VoiceTypeToString(VoiceType type) {
 	}
 }
 
-void DrawSasAudio(ImConfig &cfg) {
+static void DrawSasAudio(ImConfig &cfg, ImControl &control) {
 	if (!ImGui::Begin("sasAudio", &cfg.sasAudioOpen)) {
 		ImGui::End();
 		return;
@@ -1709,6 +1966,9 @@ void DrawSasAudio(ImConfig &cfg) {
 	}
 
 	ImGui::Checkbox("Mute", __SasGetGlobalMuteFlag());
+	if (ImGui::SliderInt("Reverb", &g_Config.iReverbVolume, 0, 200)) {
+		g_Config.DoNotSaveSetting(&g_Config.iReverbVolume);
+	}
 	ImGui::SameLine();
 	ImGui::Checkbox("Show all voices", &cfg.sasShowAllVoices);
 
@@ -1755,8 +2015,8 @@ void DrawSasAudio(ImConfig &cfg) {
 			ImGui::TableNextColumn();
 			switch (voice.type) {
 			case VOICETYPE_OFF: ImGui::TextUnformatted("(off)"); break;
-			case VOICETYPE_VAG: ImGui::Text("%08x", voice.vagAddr); break;
-			case VOICETYPE_PCM: ImGui::Text("%08x", voice.pcmAddr); break;
+			case VOICETYPE_VAG: ImClickableValue("vagaddr", voice.vagAddr, control, ImCmd::SHOW_IN_MEMORY_VIEWER); break;
+			case VOICETYPE_PCM: ImClickableValue("pcmaddr", voice.pcmAddr, control, ImCmd::SHOW_IN_MEMORY_VIEWER); break;
 			case VOICETYPE_ATRAC3: ImGui::Text("atrac: %d", voice.atrac3.AtracID()); break;
 			default:
 				ImGui::TextUnformatted("N/A");
@@ -1765,8 +2025,8 @@ void DrawSasAudio(ImConfig &cfg) {
 			ImGui::TableNextColumn();
 			switch (voice.type) {
 			case VOICETYPE_OFF: ImGui::TextUnformatted("(off)"); break;
-			case VOICETYPE_VAG: ImGui::Text("%08x", voice.vagSize); break;
-			case VOICETYPE_PCM: ImGui::Text("%08x", voice.pcmSize); break;
+			case VOICETYPE_VAG: ImGui::Text("%x", voice.vagSize); break;
+			case VOICETYPE_PCM: ImGui::Text("%x", voice.pcmSize); break;
 			case VOICETYPE_ATRAC3: ImGui::Text("atrac: n/a"); break;
 			default:
 				ImGui::TextUnformatted("N/A");
@@ -1791,37 +2051,133 @@ static void DrawCallStacks(const MIPSDebugInterface *debug, ImConfig &config, Im
 	}
 
 	std::vector<DebugThreadInfo> info = GetThreadsInfo();
-	// TODO: Add dropdown for thread choice, so you can check the callstacks of other threads.
-	u32 entry = 0;
-	u32 stackTop = 0;
+	const DebugThreadInfo *shown = nullptr;
+	const DebugThreadInfo *current = nullptr;
 	for (auto &thread : info) {
 		if (thread.isCurrent) {
-			entry = thread.entrypoint;
-			stackTop = thread.initialStack;
-			break;
+			current = &thread;
+		}
+		if (thread.id == config.callstackThreadId) {
+			shown = &thread;
 		}
 	}
+	const bool following = config.callstackThreadId == -1;
+	if (following) {
+		shown = current;
+	}
 
-	if (entry != 0 && ImGui::BeginTable("frames", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersH)) {
+	// Following the current thread is the default, "Current" goes back to that.
+	char preview[96];
+	if (following) {
+		snprintf(preview, sizeof(preview), "Current (%s)", current ? current->name : "none");
+	} else if (shown) {
+		snprintf(preview, sizeof(preview), "%s (%d)", shown->name, shown->id);
+	} else {
+		snprintf(preview, sizeof(preview), "Thread %d (gone)", config.callstackThreadId);
+	}
+	ImGui::SetNextItemWidth(250.0f);
+	if (ImGui::BeginCombo("Thread", preview)) {
+		if (ImGui::Selectable("Current", following)) {
+			config.callstackThreadId = -1;
+			config.selectedCallstackFrame = -1;
+		}
+		for (auto &thread : info) {
+			ImGui::PushID(thread.id);
+			char label[96];
+			snprintf(label, sizeof(label), "%s (%d)%s", thread.name, thread.id, thread.isCurrent ? " - current" : "");
+			if (ImGui::Selectable(label, !following && thread.id == config.callstackThreadId)) {
+				config.callstackThreadId = thread.id;
+				config.selectedCallstackFrame = -1;
+			}
+			ImGui::PopID();
+		}
+		ImGui::EndCombo();
+	}
+	ImGui::SameLine();
+	if (ImGui::Button("Current")) {
+		config.callstackThreadId = -1;
+		config.selectedCallstackFrame = -1;
+	}
+
+	// Other threads' registers are in their saved contexts.
+	const DebugInterface *threadDebug = nullptr;
+	if (shown) {
+		threadDebug = shown->isCurrent ? debug : KernelDebugThread(shown->id);
+	}
+	if (!threadDebug) {
+		ImGui::TextUnformatted(following ? "No current thread" : "Thread not found");
+		ImGui::End();
+		return;
+	}
+
+	const u32 entry = shown->entrypoint;
+	const u32 stackTop = shown->initialStack;
+	std::vector<MIPSStackWalk::StackFrame> frames = MIPSStackWalk::Walk(threadDebug->GetPC(), threadDebug->GetRegValue(0, MIPS_REG_RA), threadDebug->GetRegValue(0, MIPS_REG_SP), entry, stackTop);
+
+	auto describeFrame = [](const MIPSStackWalk::StackFrame &frame) {
+		const std::string entrySym = g_symbolMap->GetLabelString(frame.entry);
+		std::string desc = StringFromFormat("%s entry=%08x pc=%08x sp=%08x size=%d", entrySym.empty() ? "(no symbol)" : entrySym.c_str(), frame.entry, frame.pc, frame.sp, frame.stackSize);
+		const std::string source = g_lineInfo.LookupString(frame.pc);
+		if (!source.empty()) {
+			desc += " " + source;
+		}
+		return desc;
+	};
+
+	if (ImGui::BeginTable("frames", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersH)) {
 		ImGui::TableSetupColumn("Entry", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("EntryAddr", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("CurPC", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("CurOpCode", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("CurSP", ImGuiTableColumnFlags_WidthFixed);
-		ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Source", ImGuiTableColumnFlags_WidthStretch);
 
 		ImGui::TableHeadersRow();
 
-		std::vector<MIPSStackWalk::StackFrame> frames = MIPSStackWalk::Walk(debug->GetPC(), debug->GetRegValue(0, 31), debug->GetRegValue(0, 29), entry, stackTop);
-
-		// TODO: Add context menu and clickability
 		int i = 0;
 		for (auto &frame : frames) {
 			const std::string entrySym = g_symbolMap->GetLabelString(frame.entry);
 			ImGui::PushID(i);
 			ImGui::TableNextRow();
 			ImGui::TableSetColumnIndex(0);
-			ImGui::TextUnformatted(entrySym.c_str());
+			// AllowOverlap keeps the clickable values in the other columns working.
+			const ImGuiSelectableFlags flags = ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick | ImGuiSelectableFlags_AllowOverlap;
+			if (ImGui::Selectable(entrySym.empty() ? "(no symbol)" : entrySym.c_str(), config.selectedCallstackFrame == i, flags)) {
+				config.selectedCallstackFrame = i;
+				if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+					control.command = { ImCmd::SHOW_IN_CPU_DISASM, frame.pc };
+				}
+			}
+			if (ImGui::BeginPopupContextItem("framePopup")) {
+				config.selectedCallstackFrame = i;
+				if (ImGui::MenuItem("Show in disassembly")) {
+					control.command = { ImCmd::SHOW_IN_CPU_DISASM, frame.pc };
+				}
+				if (ImGui::MenuItem("Show function entry in disassembly")) {
+					control.command = { ImCmd::SHOW_IN_CPU_DISASM, frame.entry };
+				}
+				ShowInMemoryViewerMenuItem(frame.sp, control);
+				ImGui::Separator();
+				if (ImGui::MenuItem("Copy")) {
+					System_CopyStringToClipboard(describeFrame(frame));
+				}
+				if (ImGui::MenuItem("Copy PC")) {
+					System_CopyStringToClipboard(StringFromFormat("%08x", frame.pc));
+				}
+				if (!entrySym.empty() && ImGui::MenuItem("Copy function name")) {
+					System_CopyStringToClipboard(entrySym);
+				}
+				if (ImGui::MenuItem("Copy whole callstack")) {
+					std::string text;
+					for (const auto &f : frames) {
+						text += describeFrame(f);
+						text += "\n";
+					}
+					System_CopyStringToClipboard(text);
+				}
+				ImGui::EndPopup();
+			}
 			ImGui::TableSetColumnIndex(1);
 			ImClickableValue("frameentry", frame.entry, control, ImCmd::SHOW_IN_CPU_DISASM);
 			ImGui::TableSetColumnIndex(2);
@@ -1832,6 +2188,9 @@ static void DrawCallStacks(const MIPSDebugInterface *debug, ImConfig &config, Im
 			ImClickableValue("framepc", frame.sp, control, ImCmd::SHOW_IN_MEMORY_VIEWER);
 			ImGui::TableSetColumnIndex(5);
 			ImGui::Text("%d", frame.stackSize);
+			ImGui::TableSetColumnIndex(6);
+			// Empty unless the game shipped an unstripped ELF - see Core/Debugger/LineInfo.h.
+			ImGui::TextUnformatted(g_lineInfo.LookupString(frame.pc).c_str());
 			// TODO: More fields?
 			ImGui::PopID();
 			i++;
@@ -1868,7 +2227,7 @@ static void DrawUtilityModules(ImConfig &cfg, ImControl &control) {
 			ImGui::PushID(i);
 			ImGui::TableNextRow();
 			ImGui::TableNextColumn();
-			if (ImGui::Selectable(info->name, cfg.selectedUtilityModule == i, ImGuiSelectableFlags_SpanAllColumns)) {
+			if (ImGui::Selectable(info->name, cfg.selectedUtilityModule == i, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
 				cfg.selectedUtilityModule = i;
 			}
 			ImGui::TableNextColumn();
@@ -2018,7 +2377,7 @@ static void DrawSymbols(const MIPSDebugInterface *debug, ImConfig &cfg, ImContro
 			ImGui::PushID(i);
 			ImGui::TableNextRow();
 			ImGui::TableNextColumn();
-			if (ImGui::Selectable(module.name.c_str(), cfg.selectedSymbolModule == i, ImGuiSelectableFlags_SpanAllColumns)) {
+			if (ImGui::Selectable(module.name.c_str(), cfg.selectedSymbolModule == i, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
 				cfg.selectedSymbolModule = i;
 			}
 			ImGui::TableNextColumn();
@@ -2182,7 +2541,7 @@ void ImAtracToolWindow::Draw(ImConfig &cfg) {
 	ImGui::InputText("File", atracPath_, sizeof(atracPath_));
 	ImGui::SameLine();
 	if (ImGui::Button("Choose...")) {
-		System_BrowseForFile(cfg.requesterToken, "Choose AT3 file", BrowseFileType::ATRAC3, [this](const std::string &filename, int) {
+		System_BrowseForFile(cfg.requesterToken, "Choose AT3 file", BrowseFileType::ATRAC3, [this](std::string_view filename, int) {
 			truncate_cpy(atracPath_, filename);
 			Load();
 		}, nullptr);
@@ -2205,7 +2564,7 @@ void ImAtracToolWindow::Draw(ImConfig &cfg) {
 	if (data_.size()) {
 		if (ImGui::Button("Dump 64 raw frames")) {
 			std::string firstFrames = data_.substr(track_->dataByteOffset, track_->bytesPerFrame * 64);
-			System_BrowseForFileSave(cfg.requesterToken, "Save .at3raw", "at3.raw", BrowseFileType::ANY, [firstFrames](const std::string &filename, int) {
+			System_BrowseForFileSave(cfg.requesterToken, "Save .at3raw", "at3.raw", BrowseFileType::ANY, [firstFrames](std::string_view filename, int) {
 				FILE *f = File::OpenCFile(Path(filename), "wb");
 				if (f) {
 					fwrite(firstFrames.data(), 1, firstFrames.size(), f);
@@ -2273,7 +2632,7 @@ void DrawHLEModules(ImConfig &config) {
 							break;
 						}
 					}
-					w.F("%s 0x%08x %d %s", func.name, func.ID, strlen(func.argmask), amask.c_str()).endl();
+					w.F("%s 0x%08x %d %s", func.name, func.ID, (int)strlen(func.argmask), amask.c_str()).endl();
 				}
 				System_CopyStringToClipboard(w.as_view());
 				delete[] buffer;
@@ -2309,12 +2668,37 @@ ImDebugger::ImDebugger() {
 }
 
 ImDebugger::~ImDebugger() {
+	UpdateSoftKeyboard(false);
+	SaveConfig();
+}
+
+// Called every frame. The platform is only told about changes.
+void ImDebugger::UpdateSoftKeyboard(bool debuggerVisible) {
+	// Hiding the toggle turns the keyboard off too, otherwise there'd be no way to dismiss it.
+	const bool show = debuggerVisible && cfg_.forceKeyboard && cfg_.showKeyboardToggle;
+	if (show == keyboardShown_ && (!show || cfg_.keyboardPersist == keyboardPersistSent_)) {
+		return;
+	}
+	keyboardShown_ = show;
+	keyboardPersistSent_ = cfg_.keyboardPersist;
+	System_SetSoftKeyboardForced(show, cfg_.keyboardPersist);
+}
+
+void ImDebugger::OnHidden() {
+	cfg_.forceKeyboard = false;  // So the keyboard doesn't pop back up when the debugger is reopened.
+	UpdateSoftKeyboard(false);
+}
+
+void ImDebugger::SaveConfig() {
 	cfg_.SaveConfig(ConfigPath());
 }
 
-void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebug, Draw::DrawContext *draw) {
+void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUCommon *gpuDebug, Draw::DrawContext *draw) {
 	// Snapshot the coreState to avoid inconsistency.
 	const CoreState coreState = ::coreState;
+
+	const bool showDebugger = g_Config.bShowImDebugger && PSP_IsInited();  // This will be separated from showing the IM UI in general.
+	const bool allowSaveStates = !Achievements::HardcoreModeActive() && PSP_IsInited() && (!IsNetworkConnected() || g_Config.bAllowSavestateWhileConnected);
 
 	if (Achievements::HardcoreModeActive()) {
 		ImGui::Begin("RetroAchievements hardcore mode");
@@ -2333,47 +2717,174 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebu
 
 	// Watch the step counters to figure out when to update things.
 
-	if (lastCpuStepCount_ != Core_GetSteppingCounter()) {
-		lastCpuStepCount_ = Core_GetSteppingCounter();
-		snapshot_ = newSnapshot_;  // Compare against the previous snapshot.
-		Snapshot(currentMIPS);
-		disasm_.NotifyStep();
-	}
+	if (showDebugger) {
+		if (lastCpuStepCount_ != Core_GetSteppingCounter()) {
+			lastCpuStepCount_ = Core_GetSteppingCounter();
+			snapshot_ = newSnapshot_;  // Compare against the previous snapshot.
+			Snapshot(currentMIPS);
+			disasm_.NotifyStep();
+		}
 
-	if (lastGpuStepCount_ != GPUStepping::GetSteppingCounter()) {
-		// A GPU step has happened since last time. This means that we should re-center the cursor.
-		// Snapshot();
-		lastGpuStepCount_ = GPUStepping::GetSteppingCounter();
-		SnapshotGPU(gpuDebug);
-		geDebugger_.NotifyStep();
+		if (gpuDebug && lastGpuStepCount_ != GPUStepping::GetSteppingCounter()) {
+			// A GPU step has happened since last time. This means that we should re-center the cursor.
+			// Snapshot();
+			lastGpuStepCount_ = GPUStepping::GetSteppingCounter();
+			SnapshotGPU(gpuDebug);
+			geDebugger_.NotifyStep();
+		}
 	}
 
 	ImControl control{};
 
-	if (ImGui::BeginMainMenuBar()) {
-		if (ImGui::BeginMenu("Debug")) {
-			switch (coreState) {
-			case CoreState::CORE_STEPPING_CPU:
-				if (ImGui::MenuItem("Run")) {
-					Core_Resume();
+	// ---- Menu bar ----
+	// Compact layout (chosen, or on narrow screens): [Break/Run] [Menu] [Close] [status], where "Menu" is one dropdown
+	// holding every menu as a cascading submenu. Otherwise the same menus are side by side.
+	const float em = ImGui::GetFontSize();
+	const bool compactMenu = cfg_.compactMenu || ImGui::GetIO().DisplaySize.x < em * 46.0f;
+	const float rowExtra = compactMenu ? em * 0.2f : 0.0f;  // Slightly taller rows for fingers.
+	const bool hasSoftKeyboard = System_GetPropertyBool(SYSPROP_KEYBOARD_IS_SOFT);
+
+	// The bar's height follows the frame padding. The item spacing is grown to match, so that the menu titles can be
+	// hit anywhere in the bar's height (a selectable reaches half the item spacing beyond its text).
+	const ImGuiStyle &style = ImGui::GetStyle();
+	const ImVec2 framePadding = style.FramePadding;
+	const ImVec2 itemSpacing = style.ItemSpacing;
+	const float barPadY = framePadding.y + ImGui::GetFrameHeight() * ((float)cfg_.barHeight / 100.0f - 1.0f) * 0.5f;
+
+	// Menus get the normal style back.
+	auto beginMenu = [&](const char *label) -> bool {
+		if (!ImGui::BeginMenu(label)) {
+			return false;
+		}
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, framePadding);
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(itemSpacing.x, itemSpacing.y + rowExtra));
+		return true;
+	};
+	auto endMenu = [&]() {
+		ImGui::PopStyleVar(2);  // Must be popped before EndMenu(), the popup window checks the style stack.
+		ImGui::EndMenu();
+	};
+	auto closeDebugger = [&]() {
+		g_Config.bShowImDebugger = false;
+	};
+
+	auto menuFile = [&]() {
+		if (beginMenu("File")) {
+			if (ImGui::MenuItem("Load")) {
+				System_BrowseForFile(reqToken_, "Load", BrowseFileType::SAVE_STATE, [](std::string_view responseString, int) {
+					Path path(responseString);
+					System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, path.ToString());
+				});
+			}
+			if (ImGui::MenuItem("Launch XMB")) {
+				System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, InstalledFirmwareFile("vsh/module/vshmain.prx").ToString());
+			}
+			if (ImGui::MenuItem("Open directory...")) {
+				System_BrowseForFolder(reqToken_, "Load", Path(), [](std::string_view value, int) {
+					System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, value);
+				});
+			}
+			if (System_GetPropertyBool(SYSPROP_HAS_OPEN_DIRECTORY)) {
+				if (ImGui::MenuItem("Open memory stick")) {
+					System_LaunchUrl(LaunchUrlType::LOCAL_FOLDER, g_Config.memStickDirectory.ToString());
 				}
-				break;
-			case CoreState::CORE_RUNNING_CPU:
-				if (ImGui::MenuItem("Break")) {
-					Core_Break(BreakReason::DebugBreak);
+			}
+			// TODO: Add "Open new instance"
+			if (allowSaveStates) {
+				ImGui::Separator();
+				if (ImGui::MenuItem(StringFromFormat("Load state (%d)", g_Config.iCurrentStateSlot).c_str(), "F4")) {
+					SaveState::LoadSlot(SaveState::GetGamePrefix(g_paramSFO), g_Config.iCurrentStateSlot, ShowMessageAfterSaveStateAction);
 				}
-				break;
-			default:
-				break;
+				if (ImGui::MenuItem(StringFromFormat("Save state (%d)", g_Config.iCurrentStateSlot).c_str(), "F2")) {
+					SaveState::SaveSlot(SaveState::GetGamePrefix(g_paramSFO), g_Config.iCurrentStateSlot, ShowMessageAfterSaveStateAction);
+				}
+				if (ImGui::MenuItem("Previous slot")) {
+					SaveState::PrevSlot();
+				}
+				if (ImGui::MenuItem("Next slot", "F3")) {
+					SaveState::NextSlot();
+				}
+				ImGui::Separator();
+				if (ImGui::MenuItem("Load state from file...")) {
+					System_BrowseForFile(reqToken_, "Load", BrowseFileType::SAVE_STATE, [](std::string_view fn, int) {
+						SaveState::Load(Path(fn), -1, ShowMessageAfterSaveStateAction);
+					});
+				}
+				if (ImGui::MenuItem("Save state to file...")) {
+					System_BrowseForFile(reqToken_, "Save", BrowseFileType::SAVE_STATE, [](std::string_view fn, int) {
+						SaveState::Save(Path(fn), -1, ShowMessageAfterSaveStateAction);
+					});
+				}
+			} else {
+				ImGui::BeginDisabled();
+				ImGui::Text("Save states are not available");
+				ImGui::EndDisabled();
 			}
 			ImGui::Separator();
+			if (ImGui::MenuItem("Exit")) {
+				System_ExitApp();
+			}
+			endMenu();
+		}
+	};
+
+	auto menuEmulation = [&]() {
+		if (beginMenu("Emulation")) {
+			if (ImGui::MenuItem("Pause")) {
+				System_PostUIMessage(UIMessage::REQUEST_GAME_PAUSE);
+			}
+			if (ImGui::MenuItem("Stop")) {
+				System_PostUIMessage(UIMessage::REQUEST_GAME_STOP);
+			}
+			if (ImGui::MenuItem("Reset")) {
+				System_PostUIMessage(UIMessage::REQUEST_GAME_RESET);
+			}
+			ImGui::Separator();
+			endMenu();
+		}
+	};
+
+	auto menuView = [&]() {
+		if (beginMenu("View")) {
+			if (PSP_IsInited()) {
+				ImGui::BeginDisabled();  // Can't change this setting while running.
+			}
+			ImGui::MenuItem("Show DevMenu button", nullptr, &g_Config.bShowDeveloperMenu);
+			if (PSP_IsInited()) {
+				ImGui::EndDisabled();
+			}
+			endMenu();
+		}
+	};
+
+	auto menuDebug = [&]() {
+		if (beginMenu("Debug")) {
+			if (PSP_IsInited()) {
+				switch (coreState) {
+				case CoreState::CORE_STEPPING_CPU:
+					if (ImGui::MenuItem("Run")) {
+						Core_Resume();
+					}
+					ImGui::Separator();
+					break;
+				case CoreState::CORE_RUNNING_CPU:
+					if (ImGui::MenuItem("Break")) {
+						Core_Break(BreakReason::DebugBreak);
+					}
+					ImGui::Separator();
+					break;
+				default:
+					break;
+				}
+			}
+			ImGui::MenuItemInverted("Break on load", nullptr, &g_Config.bAutoRun);
 			ImGui::MenuItem("Ignore bad memory accesses", nullptr, &g_Config.bIgnoreBadMemAccess);
 			ImGui::MenuItem("Break on frame timeout", nullptr, &g_Config.bBreakOnFrameTimeout);
-			ImGui::MenuItem("Don't break on start", nullptr, &g_Config.bAutoRun);  // should really invert this bool!
 			ImGui::MenuItem("Fast memory", nullptr, &g_Config.bFastMemory);
+			ImGui::MenuItem("Auto save/load symbols (PSP/SYSTEM/SYMBOLS)", nullptr, &g_Config.bAutoSaveLoadSymbols);
 			ImGui::Separator();
 			if (ImGui::MenuItem("Take screenshot")) {
-				g_TakeScreenshot = true;
+				TakeUserScreenshot();
 			}
 			ImGui::MenuItem("Save screenshot as .png", nullptr, &g_Config.bScreenshotsAsPNG);
 			if (ImGui::MenuItem("Restart graphics")) {
@@ -2384,18 +2895,25 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebu
 					System_CopyStringToClipboard(StringFromFormat("%016llx", (uint64_t)(uintptr_t)Memory::base));
 				}
 			}
-			ImGui::Separator(); 
-			if (ImGui::MenuItem("Close")) {
-				g_Config.bShowImDebugger = false;
+			ImGui::Separator();
+			if (ImGui::MenuItem("Open web debugger")) {
+				OpenWebDebugger();
 			}
-			ImGui::EndMenu();
+			ImGui::Separator();
+			if (ImGui::MenuItem("Close")) {
+				closeDebugger();
+			}
+			endMenu();
 		}
-		if (ImGui::BeginMenu("Core")) {
+	};
+
+	auto menuDebuggerWindows = [&]() {
+		if (beginMenu("Core")) {
 			ImGui::MenuItem("Scheduler", nullptr, &cfg_.schedulerOpen);
 			ImGui::MenuItem("Time", nullptr, &cfg_.timeOpen);
-			ImGui::EndMenu();
+			endMenu();
 		}
-		if (ImGui::BeginMenu("CPU")) {
+		if (beginMenu("CPU")) {
 			ImGui::MenuItem("CPU debugger", nullptr, &cfg_.disasmOpen);
 			ImGui::MenuItem("GPR regs", nullptr, &cfg_.gprOpen);
 			ImGui::MenuItem("FPR regs", nullptr, &cfg_.fprOpen);
@@ -2405,23 +2923,22 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebu
 			ImGui::MenuItem("Breakpoints", nullptr, &cfg_.breakpointsOpen);
 			ImGui::MenuItem("Watch", nullptr, &cfg_.watchOpen);
 			ImGui::MenuItem("JIT viewer", nullptr, &cfg_.jitViewerOpen);
-			ImGui::EndMenu();
+			endMenu();
 		}
-		if (ImGui::BeginMenu("Symbols")) {
+		if (beginMenu("Symbols")) {
 			ImGui::MenuItem("Symbol browser", nullptr, &cfg_.symbolsOpen);
 			ImGui::Separator();
 
 			if (ImGui::MenuItem("Load .ppmap...")) {
-				System_BrowseForFile(reqToken_, "Load PPSSPP symbol map", BrowseFileType::SYMBOL_MAP, [&](const char *responseString, int) {
+				System_BrowseForFile(reqToken_, "Load PPSSPP symbol map", BrowseFileType::SYMBOL_MAP, [](std::string_view responseString, int) {
 					Path path(responseString);
 					if (!g_symbolMap->LoadSymbolMap(path)) {
 						ERROR_LOG(Log::Common, "Failed to load symbol map");
 					}
-					disasm_.DirtySymbolMap();
 				});
 			}
 			if (ImGui::MenuItem("Save .ppmap...")) {
-				System_BrowseForFileSave(reqToken_, "Save PPSSPP symbol map", "symbols.ppmap", BrowseFileType::SYMBOL_MAP, [](const char *responseString, int) {
+				System_BrowseForFileSave(reqToken_, "Save PPSSPP symbol map", "symbols.ppmap", BrowseFileType::SYMBOL_MAP, [](std::string_view responseString, int) {
 					Path path(responseString);
 					if (!g_symbolMap->SaveSymbolMap(path)) {
 						ERROR_LOG(Log::Common, "Failed to save symbol map");
@@ -2429,16 +2946,15 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebu
 				});
 			}
 			if (ImGui::MenuItem("Load No$ .sym...")) {
-				System_BrowseForFile(reqToken_, "Load No$ symbol map", BrowseFileType::SYMBOL_MAP, [&](const char *responseString, int) {
+				System_BrowseForFile(reqToken_, "Load No$ symbol map", BrowseFileType::SYMBOL_MAP_NOCASH, [](std::string_view responseString, int) {
 					Path path(responseString);
 					if (!g_symbolMap->LoadNocashSym(path)) {
 						ERROR_LOG(Log::Common, "Failed to load No$ symbol map");
 					}
-					disasm_.DirtySymbolMap();
 				});
 			}
 			if (ImGui::MenuItem("Save No$ .sym...")) {
-				System_BrowseForFileSave(reqToken_, "Save No$ symbol map", "symbols.sym", BrowseFileType::SYMBOL_MAP, [](const char *responseString, int) {
+				System_BrowseForFileSave(reqToken_, "Save No$ symbol map", "symbols.sym", BrowseFileType::SYMBOL_MAP_NOCASH, [](std::string_view responseString, int) {
 					Path path(responseString);
 					if (!g_symbolMap->SaveNocashSym(path)) {
 						ERROR_LOG(Log::Common, "Failed to save No$ symbol map");
@@ -2449,30 +2965,29 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebu
 			ImGui::MenuItem("Compress .ppmap files", nullptr, &g_Config.bCompressSymbols);
 			if (ImGui::MenuItem("Reset symbol map")) {
 				g_symbolMap->Clear();
-				disasm_.DirtySymbolMap();
 				// NotifyDebuggerMapLoaded();
 			}
-			ImGui::EndMenu();
+			endMenu();
 		}
-		if (ImGui::BeginMenu("Memory")) {
+		if (beginMenu("Memory")) {
 			for (int i = 0; i < 4; i++) {
 				char title[64];
 				snprintf(title, sizeof(title), "Memory %d", i + 1);
 				ImGui::MenuItem(title, nullptr, &cfg_.memViewOpen[i]);
 			}
 			ImGui::MenuItem("Memory Dumper", nullptr, &cfg_.memDumpOpen);
-			ImGui::EndMenu();
+			endMenu();
 		}
-		if (ImGui::BeginMenu("OS HLE")) {
+		if (beginMenu("OS HLE")) {
 			ImGui::MenuItem("HLE module browser", nullptr, &cfg_.hleModulesOpen);
 			ImGui::MenuItem("File System Browser", nullptr, &cfg_.filesystemBrowserOpen);
 			ImGui::MenuItem("Kernel Objects", nullptr, &cfg_.kernelObjectsOpen);
 			ImGui::MenuItem("Threads", nullptr, &cfg_.threadsOpen);
 			ImGui::MenuItem("Modules", nullptr, &cfg_.modulesOpen);
-			ImGui::MenuItem("Utility Modules",nullptr, &cfg_.utilityModulesOpen);
-			ImGui::EndMenu();
+			ImGui::MenuItem("Utility Modules", nullptr, &cfg_.utilityModulesOpen);
+			endMenu();
 		}
-		if (ImGui::BeginMenu("Graphics")) {
+		if (beginMenu("Graphics")) {
 			ImGui::MenuItem("GE Debugger", nullptr, &cfg_.geDebuggerOpen);
 			ImGui::MenuItem("GE State", nullptr, &cfg_.geStateOpen);
 			ImGui::MenuItem("GE Vertices", nullptr, &cfg_.geVertsOpen);
@@ -2481,42 +2996,71 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebu
 			ImGui::MenuItem("Framebuffers", nullptr, &cfg_.framebuffersOpen);
 			ImGui::MenuItem("Pixel Viewer", nullptr, &cfg_.pixelViewerOpen);
 			// More to come here...
-			ImGui::EndMenu();
+			endMenu();
 		}
-		if (ImGui::BeginMenu("Audio/Video")) {
+		if (beginMenu("Audio/Video")) {
 			ImGui::MenuItem("SasAudio mixer", nullptr, &cfg_.sasAudioOpen);
 			ImGui::MenuItem("Raw audio channels", nullptr, &cfg_.audioChannelsOpen);
 			ImGui::MenuItem("AV Decoder contexts", nullptr, &cfg_.mediaDecodersOpen);
 			ImGui::Separator();
 			ImGui::MenuItem("Audio output / buffer", nullptr, &cfg_.audioOutOpen);
-			ImGui::EndMenu();
+			endMenu();
 		}
-		if (ImGui::BeginMenu("Network")) {
+		if (beginMenu("Network")) {
 			ImGui::MenuItem("ApCtl", nullptr, &cfg_.apctlOpen);
 			ImGui::MenuItem("Sockets", nullptr, &cfg_.socketsOpen);
 			ImGui::MenuItem("NP", nullptr, &cfg_.npOpen);
 			ImGui::MenuItem("AdHoc", nullptr, &cfg_.adhocOpen);
-			ImGui::EndMenu();
+			endMenu();
 		}
-		if (ImGui::BeginMenu("Tools")) {
+	};
+
+	auto menuTools = [&]() {
+		if (beginMenu("Tools")) {
 			ImGui::MenuItem("Lua Console", nullptr, &cfg_.luaConsoleOpen);
 			ImGui::MenuItem("Log", nullptr, &cfg_.logOpen);
 			ImGui::MenuItem("Log channels", nullptr, &cfg_.logConfigOpen);
 			ImGui::MenuItem("Debug stats", nullptr, &cfg_.debugStatsOpen);
 			ImGui::Separator();
-			ImGui::MenuItem("ParamSFO viewer", nullptr, &cfg_.paramSFOOpen);
+			if (PSP_IsInited()) {
+				ImGui::MenuItem("ParamSFO viewer", nullptr, &cfg_.paramSFOOpen);
+			}
 			ImGui::MenuItem("Struct viewer", nullptr, &cfg_.structViewerOpen);
 			ImGui::MenuItem("Atrac Tool", nullptr, &cfg_.atracToolOpen);
-			ImGui::EndMenu();
+			endMenu();
 		}
-		if (ImGui::BeginMenu("Misc")) {
+	};
+
+	auto menuMisc = [&]() {
+		if (beginMenu("Misc")) {
 			ImGui::MenuItem("PPSSPP Internals", nullptr, &cfg_.internalsOpen);
+#ifdef USE_PROFILER
+			ImGui::MenuItem("CPU profiler", nullptr, &cfg_.cpuProfilerOpen);
+			ImGui::MenuItem("Frame profile", nullptr, &cfg_.frameProfileOpen);
+#endif
 			ImGui::MenuItem("Dear ImGui Demo", nullptr, &cfg_.demoOpen);
 			ImGui::MenuItem("Dear ImGui Style editor", nullptr, &cfg_.styleEditorOpen);
-			ImGui::EndMenu();
+			ImGui::Separator();
+			ImGui::MenuItem("Quick scroll bar", nullptr, &cfg_.quickScrollEnabled);
+			if (hasSoftKeyboard) {
+				ImGui::MenuItem("Show keyboard toggle", nullptr, &cfg_.showKeyboardToggle);
+				ImGui::MenuItem("Keep keyboard after switching apps", nullptr, &cfg_.keyboardPersist);
+			}
+			ImGui::MenuItem("Compact menu", nullptr, &cfg_.compactMenu);
+			ImGui::SetNextItemWidth(em * 10.0f);
+			ImGui::SliderInt("Bar left margin", &cfg_.barLeftMargin, 0, 600, "%d%%");  // Percent of the text height.
+			ImGui::SetNextItemWidth(em * 10.0f);
+			ImGui::SliderInt("Bar height", &cfg_.barHeight, 100, 250, "%d%%");
+			endMenu();
 		}
-		if (ImGui::MenuItem("Close")) {
-			g_Config.bShowImDebugger = false;
+	};
+
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(framePadding.x, barPadY));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(itemSpacing.x, barPadY * 2.0f));
+	if (ImGui::BeginMainMenuBar()) {
+		// Keep the first button clear of rounded screen corners / camera cutouts.
+		if (cfg_.barLeftMargin > 0) {
+			ImGui::SetCursorPosX(ImGui::GetCursorPosX() + em * (float)cfg_.barLeftMargin / 100.0f);
 		}
 		switch (coreState) {
 		case CoreState::CORE_STEPPING_CPU:
@@ -2532,8 +3076,59 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebu
 		default:
 			break;
 		}
+
+		if (compactMenu) {
+			if (beginMenu("Menu")) {
+				menuFile();
+				menuEmulation();
+				menuView();
+				menuDebug();
+				if (showDebugger) {
+					menuDebuggerWindows();
+				}
+				menuTools();
+				menuMisc();
+				endMenu();
+			}
+		} else {
+			menuFile();
+			menuEmulation();
+			menuView();
+			menuDebug();
+			if (showDebugger) {
+				menuDebuggerWindows();
+			}
+			menuTools();
+			menuMisc();
+		}
+
+		if (ImGui::MenuItem("Close")) {
+			closeDebugger();
+		}
+
+		// Core state indicator.
+		ImGui::AlignTextToFramePadding();
+		switch (coreState) {
+		case CoreState::CORE_RUNNING_CPU:
+			ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.30f, 1.0f), "Running");
+			break;
+		case CoreState::CORE_STEPPING_CPU:
+			ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.20f, 1.0f), "Stepping");
+			break;
+		default:
+			break;
+		}
+
+		// Soft keyboard toggle (like the keyboard button in Winlator).
+		if (hasSoftKeyboard && cfg_.showKeyboardToggle) {
+			ImGui::MenuItem(cfg_.forceKeyboard ? "Hide Keyboard" : "Show Keyboard", nullptr, &cfg_.forceKeyboard);
+		}
+
 		ImGui::EndMainMenuBar();
 	}
+	ImGui::PopStyleVar(2);
+
+	UpdateSoftKeyboard(true);
 
 	if (cfg_.demoOpen) {
 		ImGui::ShowDemoWindow(&cfg_.demoOpen);
@@ -2543,84 +3138,158 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebu
 		ImGui::ShowStyleEditor();
 	}
 
-	if (cfg_.disasmOpen) {
-		disasm_.Draw(mipsDebug, cfg_, control, coreState);
-	}
+	if (PSP_IsInited()) {
+		if (cfg_.disasmOpen) {
+			disasm_.Draw(mipsDebug, cfg_, control, coreState);
+		}
 
-	if (cfg_.gprOpen) {
-		DrawGPRs(cfg_, control, mipsDebug, snapshot_);
-	}
+		if (cfg_.gprOpen) {
+			DrawGPRs(cfg_, control, mipsDebug, snapshot_);
+		}
 
-	if (cfg_.fprOpen) {
-		DrawFPRs(cfg_, control, mipsDebug, snapshot_);
-	}
+		if (cfg_.fprOpen) {
+			DrawFPRs(cfg_, control, mipsDebug, snapshot_);
+		}
 
-	if (cfg_.vfpuOpen) {
-		DrawVFPU(cfg_, control, mipsDebug, snapshot_);
-	}
+		if (cfg_.vfpuOpen) {
+			DrawVFPU(cfg_, control, mipsDebug, snapshot_);
+		}
 
-	if (cfg_.breakpointsOpen) {
-		DrawBreakpointsView(mipsDebug, cfg_);
-	}
+		if (cfg_.breakpointsOpen) {
+			DrawBreakpointsView(mipsDebug, cfg_);
+		}
 
-	if (cfg_.filesystemBrowserOpen) {
-		DrawFilesystemBrowser(cfg_);
-	}
+		if (cfg_.filesystemBrowserOpen) {
+			DrawFilesystemBrowser(cfg_);
+		}
 
-	if (cfg_.audioChannelsOpen) {
-		DrawAudioChannels(cfg_, control);
-	}
+		if (cfg_.audioChannelsOpen) {
+			DrawAudioChannels(cfg_, control);
+		}
 
-	if (cfg_.audioOutOpen) {
-		DrawAudioOut(cfg_, control);
-	}
+		if (cfg_.audioOutOpen) {
+			DrawAudioOut(cfg_, control);
+		}
 
-	if (cfg_.sasAudioOpen) {
-		DrawSasAudio(cfg_);
-	}
+		if (cfg_.sasAudioOpen) {
+			DrawSasAudio(cfg_, control);
+		}
 
-	if (cfg_.kernelObjectsOpen) {
-		DrawKernelObjects(cfg_);
-	}
+		if (cfg_.kernelObjectsOpen) {
+			DrawKernelObjects(cfg_);
+		}
 
-	if (cfg_.threadsOpen) {
-		DrawThreadView(cfg_, control);
-	}
+		if (cfg_.threadsOpen) {
+			DrawThreadView(cfg_, control);
+		}
 
-	if (cfg_.callstackOpen) {
-		DrawCallStacks(mipsDebug, cfg_, control);
-	}
+		if (cfg_.callstackOpen) {
+			DrawCallStacks(mipsDebug, cfg_, control);
+		}
 
-	if (cfg_.modulesOpen) {
-		DrawModules(mipsDebug, cfg_, control);
-	}
+		if (cfg_.modulesOpen) {
+			DrawModules(mipsDebug, cfg_, control);
+		}
 
-	if (cfg_.symbolsOpen) {
-		DrawSymbols(mipsDebug, cfg_, control);
-	}
+		if (cfg_.symbolsOpen) {
+			DrawSymbols(mipsDebug, cfg_, control);
+		}
 
-	if (cfg_.utilityModulesOpen) {
-		DrawUtilityModules(cfg_, control);
-	}
+		if (cfg_.utilityModulesOpen) {
+			DrawUtilityModules(cfg_, control);
+		}
 
-	if (cfg_.mediaDecodersOpen) {
-		DrawMediaDecodersView(cfg_, control);
-	}
+		if (cfg_.mediaDecodersOpen) {
+			DrawMediaDecodersView(cfg_, control);
+		}
 
-	if (cfg_.hleModulesOpen) {
-		DrawHLEModules(cfg_);
-	}
+		if (cfg_.hleModulesOpen) {
+			DrawHLEModules(cfg_);
+		}
 
-	if (cfg_.atracToolOpen) {
-		atracToolWindow_.Draw(cfg_);
-	}
+		if (cfg_.atracToolOpen) {
+			atracToolWindow_.Draw(cfg_);
+		}
 
-	if (cfg_.framebuffersOpen) {
-		DrawFramebuffersWindow(cfg_, gpuDebug->GetFramebufferManagerCommon());
-	}
+		if (gpuDebug) {
+			if (cfg_.framebuffersOpen) {
+				DrawFramebuffersWindow(cfg_, gpuDebug->GetFramebufferManagerCommon());
+			}
 
-	if (cfg_.texturesOpen) {
-		DrawTexturesWindow(cfg_, gpuDebug->GetTextureCacheCommon());
+			if (cfg_.texturesOpen) {
+				DrawTexturesWindow(cfg_, gpuDebug->GetTextureCacheCommon());
+			}
+		}
+
+		if (cfg_.jitViewerOpen) {
+			jitViewer_.Draw(cfg_, control);
+		}
+
+		if (cfg_.displayOpen) {
+			DrawDisplayWindow(cfg_, gpuDebug->GetFramebufferManagerCommon());
+		}
+
+		if (cfg_.debugStatsOpen) {
+			DrawDebugStatsWindow(cfg_);
+		}
+
+		if (cfg_.paramSFOOpen) {
+			DrawParamSFO(cfg_, control);
+		}
+
+		if (cfg_.geDebuggerOpen) {
+			geDebugger_.Draw(cfg_, control, gpuDebug, draw);
+		}
+
+		if (cfg_.geStateOpen) {
+			geStateWindow_.Draw(cfg_, control, gpuDebug);
+		}
+
+		if (cfg_.geVertsOpen) {
+			DrawImGeVertsWindow(cfg_, control, gpuDebug);
+		}
+
+		if (cfg_.schedulerOpen) {
+			DrawSchedulerView(cfg_);
+		}
+
+		if (cfg_.timeOpen) {
+			DrawTimeView(cfg_);
+		}
+
+		if (cfg_.pixelViewerOpen) {
+			pixelViewer_.Draw(cfg_, control, gpuDebug, draw);
+		}
+
+		if (cfg_.memDumpOpen) {
+			memDumpWindow_.Draw(cfg_, mipsDebug);
+		}
+
+		if (cfg_.watchOpen) {
+			watchWindow_.Draw(cfg_, control, mipsDebug);
+		}
+
+		for (int i = 0; i < 4; i++) {
+			if (cfg_.memViewOpen[i]) {
+				mem_[i].Draw(mipsDebug, cfg_, control, i);
+			}
+		}
+
+		if (cfg_.socketsOpen) {
+			DrawSockets(cfg_);
+		}
+
+		if (cfg_.npOpen) {
+			DrawNp(cfg_);
+		}
+
+		if (cfg_.adhocOpen) {
+			DrawAdhoc(cfg_);
+		}
+
+		if (cfg_.apctlOpen) {
+			DrawApctl(cfg_);
+		}
 	}
 
 	if (cfg_.logConfigOpen) {
@@ -2631,82 +3300,20 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebu
 		logWindow_.Draw(cfg_);
 	}
 
-	if (cfg_.jitViewerOpen) {
-		jitViewer_.Draw(cfg_, control);
-	}
-
-	if (cfg_.displayOpen) {
-		DrawDisplayWindow(cfg_, gpuDebug->GetFramebufferManagerCommon());
-	}
-
-	if (cfg_.debugStatsOpen) {
-		DrawDebugStatsWindow(cfg_);
-	}
-
 	if (cfg_.structViewerOpen) {
 		structViewer_.Draw(cfg_, control, mipsDebug);
 	}
 
-	if (cfg_.paramSFOOpen) {
-		DrawParamSFO(cfg_, control);
-	}
-
-	if (cfg_.geDebuggerOpen) {
-		geDebugger_.Draw(cfg_, control, gpuDebug, draw);
-	}
-
-	if (cfg_.geStateOpen) {
-		geStateWindow_.Draw(cfg_, control, gpuDebug);
-	}
-
-	if (cfg_.geVertsOpen) {
-		DrawImGeVertsWindow(cfg_, control, gpuDebug);
-	}
-
-	if (cfg_.schedulerOpen) {
-		DrawSchedulerView(cfg_);
-	}
-
-	if (cfg_.timeOpen) {
-		DrawTimeView(cfg_);
-	}
-
-	if (cfg_.pixelViewerOpen) {
-		pixelViewer_.Draw(cfg_, control, gpuDebug, draw);
-	}
-
-	if (cfg_.memDumpOpen) {
-		memDumpWindow_.Draw(cfg_, mipsDebug);
-	}
-
-	if (cfg_.watchOpen) {
-		watchWindow_.Draw(cfg_, control, mipsDebug);
-	}
-
-	for (int i = 0; i < 4; i++) {
-		if (cfg_.memViewOpen[i]) {
-			mem_[i].Draw(mipsDebug, cfg_, control, i);
-		}
-	}
-
-	if (cfg_.socketsOpen) {
-		DrawSockets(cfg_);
-	}
-
-	if (cfg_.npOpen) {
-		DrawNp(cfg_);
-	}
-
-	if (cfg_.adhocOpen) {
-		DrawAdhoc(cfg_);
-	}
-
-	if (cfg_.apctlOpen) {
-		DrawApctl(cfg_);
-	}
-
 	if (cfg_.internalsOpen) {
 		DrawInternals(cfg_);
+	}
+
+	if (cfg_.cpuProfilerOpen) {
+		DrawCpuProfiler(cfg_);
+	}
+
+	if (cfg_.frameProfileOpen) {
+		DrawFrameProfile(cfg_);
 	}
 
 	if (externalCommand_.cmd != ImCmd::NONE) {
@@ -2735,6 +3342,12 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebu
 		ImGui::SetWindowFocus(ImMemWindow::Title(index));
 		break;
 	}
+	case ImCmd::SHOW_IN_BREAKPOINTS:
+	{
+		cfg_.breakpointsOpen = true;
+		ImGui::SetWindowFocus("Breakpoints");
+		break;
+	}
 	case ImCmd::SHOW_IN_MEMORY_DUMPER:
 	{
 		cfg_.memDumpOpen = true;
@@ -2753,6 +3366,176 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebu
 	if (cfg_.luaConsoleOpen) {
 		luaConsole_.Draw(cfg_);
 	}
+
+	if (cfg_.quickScrollEnabled) {
+		DrawQuickScroll();
+	}
+}
+
+// ---- Quick scroll strip ----
+
+// The window to scroll, or the nearest parent that actually has something to scroll.
+static ImGuiWindow *FindScrollableWindow(ImGuiWindow *window) {
+	while (window) {
+		if (window->ScrollMax.y > 0.0f) {
+			return window;
+		}
+		window = window->ParentWindow;
+	}
+	return nullptr;
+}
+
+void ImDebugger::DrawQuickScroll() {
+	ImGuiContext &g = *ImGui::GetCurrentContext();
+	ImGuiIO &io = ImGui::GetIO();
+
+	// Remember the last real debugger window the user touched. Tapping the strip moves focus to the strip itself,
+	// so we keep the previous target instead of following focus. Menus, popups and the strip itself are skipped
+	// (their names start with "##").
+	ImGuiWindow *nav = g.NavWindow;
+	if (nav && nav->RootWindow && nav->RootWindow->Name[0] != '#' &&
+		!(nav->RootWindow->Flags & (ImGuiWindowFlags_Popup | ImGuiWindowFlags_Tooltip))) {
+		quickScrollTarget_ = nav->ID;
+	}
+
+	ImGuiWindow *target = quickScrollTarget_ ? ImGui::FindWindowByID(quickScrollTarget_) : nullptr;
+	if (target && !target->WasActive) {
+		target = nullptr;  // Window was closed.
+	}
+	const char *targetName = target ? target->RootWindow->Name : nullptr;
+
+	// The CPU disassembly and the memory viewers are custom drawn (not ImGui scrolling). Top/End go through their
+	// own goto APIs, the other buttons send key presses that those views already handle for hardware keyboards.
+	const bool isDisasm = targetName && !strcmp(targetName, disasm_.Title());
+	int memIndex = -1;
+	for (int i = 0; targetName && i < 4; i++) {
+		if (!strcmp(targetName, ImMemWindow::Title(i))) {
+			memIndex = i;
+			break;
+		}
+	}
+	const bool isCustomView = isDisasm || memIndex >= 0;
+	ImGuiWindow *scrollWin = (target && !isCustomView) ? FindScrollableWindow(target) : nullptr;
+	const bool canScroll = target != nullptr;                       // Page/line buttons: scroll, or send keys.
+	const bool canJump = isDisasm || memIndex >= 0 || scrollWin;    // Top/End need a known range.
+
+	const float em = ImGui::GetFontSize();
+	const float margin = ImGui::GetStyle().ItemSpacing.x;
+	const float gap = em * 0.15f;
+	const float avail = io.DisplaySize.y - ImGui::GetFrameHeight() * 2.0f;
+	const float btnH = ImClamp(avail / 14.0f, em * 1.15f, em * 1.4f);  // Thin buttons.
+	const ImVec2 btnSize(em * 3.0f, btnH);
+
+	ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - margin, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(1.0f, 0.5f));
+	ImGui::SetNextWindowBgAlpha(0.7f);
+	const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+		ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings |
+		ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(gap * 2.0f, gap * 2.0f));
+	if (ImGui::Begin("##QuickScroll", nullptr, flags)) {
+		// Keep the strip above the debugger windows, even after the user clicks one of them.
+		ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, gap));
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(gap, 0.0f));
+
+		if (cfg_.quickScrollCollapsed) {
+			if (ImGui::Button("<", ImVec2(em * 1.4f, btnH * 2.0f))) {
+				cfg_.quickScrollCollapsed = false;
+			}
+		} else {
+			if (ImGui::Button(">", ImVec2(btnSize.x, btnH))) {
+				cfg_.quickScrollCollapsed = true;
+			}
+
+			if (!canScroll) {
+				ImGui::BeginDisabled();
+			}
+
+			const float lineH = ImGui::GetTextLineHeightWithSpacing();
+			const float pageY = scrollWin ? ImMax(lineH, scrollWin->InnerRect.GetHeight() - lineH * 2.0f) : 0.0f;
+
+			const u32 ramStart = 0x08000000;
+			const u32 ramEnd = 0x08000000 + (u32)Memory::g_MemorySize - 4;
+
+			auto scrollBy = [&](float dy) {
+				// Build on any pending target so held buttons accumulate.
+				const float base = scrollWin->ScrollTarget.y < FLT_MAX ? scrollWin->ScrollTarget.y : scrollWin->Scroll.y;
+				ImGui::SetScrollY(scrollWin, ImClamp(base + dy, 0.0f, scrollWin->ScrollMax.y));
+			};
+			// Custom views: act like the user pressed the key. Up/Down then move the highlighted line and only scroll
+			// the view when the highlight leaves the screen.
+			auto tapKey = [&](ImGuiKey key) {
+				if (isDisasm) {
+					disasm_.View().followPC_ = false;  // Otherwise it would snap straight back to PC while stepping.
+				}
+				ImGui::FocusWindow(target);  // Give the keypress back to the view the user was looking at.
+				io.AddKeyEvent(key, true);
+				io.AddKeyEvent(key, false);
+			};
+
+			if (!canJump) {
+				ImGui::BeginDisabled();
+			}
+			if (ImGui::Button("Top", btnSize)) {
+				if (isDisasm) {
+					disasm_.View().followPC_ = false;
+					disasm_.View().gotoAddr(ramStart);
+				} else if (memIndex >= 0) {
+					mem_[memIndex].GotoAddr(ramStart);
+				} else if (scrollWin) {
+					ImGui::SetScrollY(scrollWin, 0.0f);
+				}
+			}
+			if (!canJump) {
+				ImGui::EndDisabled();
+			}
+
+			ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);  // Hold to keep scrolling.
+			if (ImGui::Button("PgUp", btnSize)) {
+				if (scrollWin) scrollBy(-pageY); else tapKey(ImGuiKey_PageUp);
+			}
+			if (ImGui::Button("Up", btnSize)) {
+				if (scrollWin) scrollBy(-lineH * 3.0f); else tapKey(ImGuiKey_UpArrow);
+			}
+			if (ImGui::Button("Down", btnSize)) {
+				if (scrollWin) scrollBy(lineH * 3.0f); else tapKey(ImGuiKey_DownArrow);
+			}
+			if (ImGui::Button("PgDn", btnSize)) {
+				if (scrollWin) scrollBy(pageY); else tapKey(ImGuiKey_PageDown);
+			}
+			ImGui::PopItemFlag();
+
+			if (!canJump) {
+				ImGui::BeginDisabled();
+			}
+			if (ImGui::Button("End", btnSize)) {
+				if (isDisasm) {
+					disasm_.View().followPC_ = false;
+					disasm_.View().gotoAddr(ramEnd);
+				} else if (memIndex >= 0) {
+					mem_[memIndex].GotoAddr(ramEnd & ~0xFu);
+				} else if (scrollWin) {
+					ImGui::SetScrollY(scrollWin, scrollWin->ScrollMax.y);
+				}
+			}
+			if (!canJump) {
+				ImGui::EndDisabled();
+			}
+
+			if (!canScroll) {
+				ImGui::EndDisabled();
+			}
+
+			// Show which window the buttons act on.
+			ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + btnSize.x);
+			ImGui::TextDisabled("%s", targetName ? targetName : "(tap a window)");
+			ImGui::PopTextWrapPos();
+		}
+		ImGui::PopStyleVar(2);  // FramePadding, ItemSpacing - before End().
+	}
+	ImGui::End();
+	ImGui::PopStyleVar();  // WindowPadding
 }
 
 void ImDebugger::Snapshot(MIPSState *mips) {
@@ -2766,7 +3549,7 @@ void ImDebugger::Snapshot(MIPSState *mips) {
 	pixelViewer_.Snapshot();
 }
 
-void ImDebugger::SnapshotGPU(GPUDebugInterface *gpuDebug) {
+void ImDebugger::SnapshotGPU(GPUCommon *gpuDebug) {
 	pixelViewer_.Snapshot();
 }
 
@@ -2824,6 +3607,7 @@ void ImConfig::SyncConfig(IniFile *ini, bool save) {
 	sync.Sync("gprOpen", &gprOpen, false);
 	sync.Sync("fprOpen", &fprOpen, false);
 	sync.Sync("vfpuOpen", &vfpuOpen, false);
+	sync.Sync("vfpuDisplayMode", &vfpuDisplayMode, 0);
 	sync.Sync("threadsOpen", &threadsOpen, false);
 	sync.Sync("callstackOpen", &callstackOpen, false);
 	sync.Sync("breakpointsOpen", &breakpointsOpen, false);
@@ -2862,6 +3646,8 @@ void ImConfig::SyncConfig(IniFile *ini, bool save) {
 	sync.Sync("paramSFOOpen", &paramSFOOpen, false);
 	sync.Sync("atracToolOpen", &atracToolOpen, false);
 	sync.Sync("jitViewerOpen", &jitViewerOpen, false);
+	sync.Sync("cpuProfilerOpen", &cpuProfilerOpen, false);
+	sync.Sync("frameProfileOpen", &frameProfileOpen, false);
 	for (int i = 0; i < 4; i++) {
 		char name[64];
 		snprintf(name, sizeof(name), "memory%dOpen", i + 1);
@@ -2871,4 +3657,16 @@ void ImConfig::SyncConfig(IniFile *ini, bool save) {
 	sync.SetSection(ini->GetOrCreateSection("Settings"));
 	sync.Sync("displayLatched", &displayLatched, false);
 	sync.Sync("realtimePixelPreview", &realtimePixelPreview, false);
+#if defined(MOBILE_DEVICE)
+	sync.Sync("quickScrollEnabled", &quickScrollEnabled, true);
+#else
+	sync.Sync("quickScrollEnabled", &quickScrollEnabled, false);
+#endif
+	sync.Sync("quickScrollCollapsed", &quickScrollCollapsed, false);
+	sync.Sync("forceKeyboard", &forceKeyboard, false);
+	sync.Sync("showKeyboardToggle", &showKeyboardToggle, true);
+	sync.Sync("keyboardPersist", &keyboardPersist, true);
+	sync.Sync("compactMenu", &compactMenu, kIsMobilePlatform);
+	sync.Sync("barLeftMargin", &barLeftMargin, kIsMobilePlatform ? 200 : 0);
+	sync.Sync("barHeight", &barHeight, kIsMobilePlatform ? 166 : 100);
 }

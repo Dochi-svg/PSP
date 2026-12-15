@@ -11,11 +11,13 @@
 #include "ext/xxhash.h"
 #include "Common/StringUtils.h"
 #include "Common/File/FileUtil.h"
-#include "Core/Config.h"
 #include "Core/MemMap.h"
+#include "Core/MIPS/MIPS.h"
 #include "Core/Reporting.h"
 #include "Core/RetroAchievements.h"
 #include "Common/System/Display.h"
+#include "Common/System/System.h"
+#include "Core/Debugger/Breakpoints.h"
 
 #include "Core/System.h"
 #include "UI/ImDebugger/ImDebugger.h"
@@ -352,6 +354,7 @@ void ImMemView::EditMemory(int newNibble) {
 		out = (og & 0x0F) | (newNibble << 4);
 	}
 	Memory::WriteUnchecked_U8((u8)out, curAddress_);
+	currentMIPS->InvalidateICacheRangeDeferred(curAddress_ & ~3, 4);
 	ScrollCursor(1, GotoMode::RESET);
 }
 
@@ -363,8 +366,10 @@ void ImMemView::CopyToByteClipboard() {
 }
 
 void ImMemView::PasteFromByteClipboard() {
-	if (editableMemory_)
+	if (editableMemory_) {
 		Memory::MemcpyUnchecked(curAddress_, byteClipboard_.data(), (u32)byteClipboard_.size());
+		currentMIPS->InvalidateICacheRangeDeferred(curAddress_, (u32)byteClipboard_.size());
+	}
 }
 
 void ImMemView::toggleEditableMemory(bool toggle) {
@@ -386,6 +391,7 @@ void ImMemView::onChar(int c) {
 
 	if (asciiSelected_) {
 		Memory::WriteUnchecked_U8((u8)c, curAddress_);
+		currentMIPS->InvalidateICacheRangeDeferred(curAddress_ & ~3, 4);
 		ScrollCursor(1, GotoMode::RESET);
 	} else {
 		c = tolower(c);
@@ -401,6 +407,7 @@ void ImMemView::onChar(int c) {
 			oldValue &= ~(0xF << shiftAmount);
 			u8 newValue = oldValue | (inputValue << shiftAmount);
 			Memory::WriteUnchecked_U8(newValue, curAddress_);
+			currentMIPS->InvalidateICacheRangeDeferred(curAddress_ & ~3, 4);
 			ScrollCursor(1, GotoMode::RESET);
 		}
 	}
@@ -516,7 +523,7 @@ void ImMemView::PopupMenu() {
 
 		if (ImGui::MenuItem("Copy value (float32)")) {
 			char temp[64];
-			snprintf(temp, sizeof(temp), "%f", Memory::IsValidAddress(curAddress_) ? Memory::Read_Float(curAddress_) : NAN);
+			snprintf(temp, sizeof(temp), "%f", Memory::IsValid4AlignedAddress(curAddress_) ? Memory::ReadUnchecked_Float(curAddress_) : NAN);
 			System_CopyStringToClipboard(temp);
 		}
 		/*
@@ -585,6 +592,33 @@ void ImMemView::onMouseMove(float x, float y, int button) {
 	if (button & 1) {
 		GotoPoint(x, y, GotoModeFromModifiers(button == 2));
 	}
+}
+
+// Everything the block list knows about a block, in a form worth pasting into a bug report.
+// Deliberately more than the status bar shows - the whole reason to copy it is to keep it.
+static std::string DescribeMemBlockInfo(const MemBlockInfo &info) {
+	std::string flags;
+	auto addFlag = [&flags, &info](MemBlockFlags flag, const char *name) {
+		if ((uint32_t)(info.flags & flag) == 0)
+			return;
+		if (!flags.empty())
+			flags += "|";
+		flags += name;
+	};
+	addFlag(MemBlockFlags::ALLOC, "ALLOC");
+	addFlag(MemBlockFlags::FREE, "FREE");
+	addFlag(MemBlockFlags::SUB_ALLOC, "SUB_ALLOC");
+	addFlag(MemBlockFlags::SUB_FREE, "SUB_FREE");
+	addFlag(MemBlockFlags::WRITE, "WRITE");
+	addFlag(MemBlockFlags::READ, "READ");
+	addFlag(MemBlockFlags::TEXTURE, "TEXTURE");
+	if (flags.empty())
+		flags = "none";
+
+	return StringFromFormat(
+		"%s\n%08x-%08x (%d bytes)\nPC: %08x\nTicks: %lld\nFlags: %s\nAllocated: %s\n",
+		info.tag.c_str(), info.start, info.start + info.size, (int)info.size, info.pc,
+		(long long)info.ticks, flags.c_str(), info.allocated ? "yes" : "no");
 }
 
 void ImMemView::updateStatusBarText() {
@@ -780,7 +814,7 @@ bool ImMemView::ParseSearchString(const char* query, MemorySearchType mode) {
 			}
 		}break;
 		case BYTE_SEQ:{
-			char* s = strdup(query);
+			const char *s = query;
 			size_t len = strlen(s);
 			for (size_t index = 0; index < len; ) {
 				if (isspace(s[index])) {
@@ -800,7 +834,6 @@ bool ImMemView::ParseSearchString(const char* query, MemorySearchType mode) {
 				}
 				memSearch_.data.push_back(value);
 			}
-			free(s);
 		}
 			break;
 		default:
@@ -1141,6 +1174,20 @@ void ImMemWindow::Draw(MIPSDebugInterface *mipsDebug, ImConfig &cfg, ImControl &
 					cfg.selectedMemoryBlock = iter.start;
 					GotoAddr(iter.start);
 				}
+				if (ImGui::BeginPopupContextItem("blockinfo")) {
+					ImGui::TextUnformatted(iter.tag.c_str());
+					ImGui::Separator();
+					if (ImGui::MenuItem("Copy info to clipboard")) {
+						System_CopyStringToClipboard(DescribeMemBlockInfo(iter));
+					}
+					if (ImGui::MenuItem("Add memory breakpoint")) {
+						// Covers the whole block rather than a single address - the point of doing
+						// this from the block list is to catch anything touching the allocation.
+						g_breakpoints.AddMemCheck(iter.start, iter.start + iter.size, MEMCHECK_READWRITE, BREAK_ACTION_PAUSE | BREAK_ACTION_LOG);
+						control.command = { ImCmd::SHOW_IN_BREAKPOINTS };
+					}
+					ImGui::EndPopup();
+				}
 				ImGui::PopID();
 			}
 			const u32 end = start + len;
@@ -1171,8 +1218,10 @@ void ImMemWindow::Draw(MIPSDebugInterface *mipsDebug, ImConfig &cfg, ImControl &
 
 	StatusBar(memView_.StatusMessage());
 
+	// These are single letters, so only take them when this window has focus, or they'd be stolen from the game.
+	const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
 	ImGui::End();
-	if (!ImGui::GetIO().WantTextInput) {
+	if (focused && !ImGui::GetIO().WantTextInput) {
 		ProcessKeyboardShortcuts();
 	}
 }

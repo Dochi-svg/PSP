@@ -21,26 +21,27 @@
 #include "Common/UI/Context.h"
 #include "Common/UI/ViewGroup.h"
 #include "Common/UI/IconCache.h"
+#include "Common/UI/Notice.h"
 #include "Common/UI/ScrollView.h"
+#include "Common/UI/ScreenManager.h"
 #include "Common/Render/DrawBuffer.h"
 
 #include "Common/Log.h"
 #include "Common/Data/Text/I18n.h"
 #include "Common/Data/Format/JSONReader.h"
 #include "Common/StringUtils.h"
-#include "Common/Render/ManagedTexture.h"
 #include "Common/Net/NetBuffer.h"
 #include "Core/Config.h"
 #include "Core/System.h"
 #include "Core/Util/GameManager.h"
+#include "Core/Util/PathUtil.h"
 #include "UI/EmuScreen.h"
 #include "UI/Store.h"
 
-const char *storeBaseUrlHttp = "http://store.ppsspp.org/";
-const char *storeBaseUrlHttps = "https://store.ppsspp.org/";
-
 static std::string StoreBaseUrl() {
-	return System_GetPropertyBool(SYSPROP_SUPPORTS_HTTPS) ? storeBaseUrlHttps : storeBaseUrlHttp;
+	const char *scheme = System_GetPropertyBool(SYSPROP_SUPPORTS_HTTPS) ? "https://" : "http://";
+	const char *host = g_Config.bDevStore ? "dev-store.ppsspp.org/" : "store.ppsspp.org/";
+	return std::string(scheme) + host;
 }
 
 // baseUrl is assumed to have a trailing slash, and not contain any subdirectories.
@@ -59,12 +60,12 @@ std::string ResolveUrl(const std::string &baseUrl, const std::string &url) {
 
 class HttpImageFileView : public UI::View {
 public:
-	HttpImageFileView(http::RequestManager *requestManager, const std::string &path, UI::ImageSizeMode sizeMode = UI::IS_DEFAULT, bool useIconCache = true, UI::LayoutParams *layoutParams = nullptr)
-		: UI::View(layoutParams), path_(path), sizeMode_(sizeMode), requestManager_(requestManager), useIconCache_(useIconCache) {
+	HttpImageFileView(const std::string &path, UI::ImageSizeMode sizeMode = UI::IS_DEFAULT, UI::LayoutParams *layoutParams = nullptr)
+		: UI::View(layoutParams), path_(path), sizeMode_(sizeMode) {
 
-		if (useIconCache && g_iconCache.MarkPending(path_)) {
+		if (g_iconCache.MarkPending(path_)) {
 			const char *acceptMime = "image/png, image/jpeg, image/*; q=0.9, */*; q=0.8";
-			requestManager_->StartDownload(path_, Path(), http::RequestFlags::ProgressBar | http::RequestFlags::ProgressBarDelayed, acceptMime, "", [](http::Request &download) {
+			g_DownloadManager.StartDownload(path_, Path(), http::RequestFlags::ProgressBar | http::RequestFlags::ProgressBarDelayed, acceptMime, "", [](http::Request &download) {
 				// Can't touch 'this' in this function! Don't use captures!
 				std::string path = download.url();
 				if (download.ResultCode() == 200) {
@@ -82,17 +83,10 @@ public:
 		}
 	}
 
-	~HttpImageFileView() {
-		if (download_) {
-			download_->Cancel();
-		}
-	}
-
 	void GetContentDimensions(const UIContext &dc, float &w, float &h) const override;
 	void Draw(UIContext &dc) override;
 	std::string DescribeText() const override { return ""; }
 
-	void SetFilename(const std::string &filename);
 	void SetColor(uint32_t color) { color_ = color; }
 	void SetFixedSize(float fixW, float fixH) { fixedSizeW_ = fixW; fixedSizeH_ = fixH; }
 	void SetCanBeFocused(bool can) { canFocus_ = can; }
@@ -103,16 +97,9 @@ public:
 
 private:
 	bool canFocus_ = false;
-	bool useIconCache_ = false;
-	std::string path_;  // or cache key
+	std::string path_;  // Also the icon cache key.
 	uint32_t color_ = 0xFFFFFFFF;
 	UI::ImageSizeMode sizeMode_;
-	http::RequestManager *requestManager_;
-	std::shared_ptr<http::Request> download_;
-
-	std::string textureData_;
-	Draw::AutoRef<Draw::Texture> texture_;
-	bool textureFailed_ = false;
 	float fixedSizeW_ = 0.0f;
 	float fixedSizeH_ = 0.0f;
 };
@@ -125,79 +112,27 @@ void HttpImageFileView::GetContentDimensions(const UIContext &dc, float &w, floa
 		break;
 	case UI::IS_DEFAULT:
 	default:
-		if (useIconCache_) {
-			int width, height;
-			if (g_iconCache.GetDimensions(path_, &width, &height)) {
-				w = width;
-				h = height;
-			} else {
-				w = 16;
-				h = 16;
-			}
+	{
+		int width, height;
+		if (g_iconCache.GetDimensions(path_, &width, &height)) {
+			w = width;
+			h = height;
 		} else {
-			if (texture_) {
-				float texw = (float)texture_->Width();
-				float texh = (float)texture_->Height();
-				w = texw;
-				h = texh;
-			} else {
-				w = 16;
-				h = 16;
-			}
+			w = 16;
+			h = 16;
 		}
 		break;
 	}
-}
-
-void HttpImageFileView::SetFilename(const std::string &filename) {
-	if (!useIconCache_ && path_ != filename) {
-		textureFailed_ = false;
-		path_ = filename;
-		if (texture_) {
-			texture_.reset(nullptr);
-		}
 	}
 }
 
 void HttpImageFileView::Draw(UIContext &dc) {
-	using namespace Draw;
-
-	if (!useIconCache_) {
-		if (!texture_ && !textureFailed_ && !path_.empty() && !download_) {
-			const char *acceptMime = "image/png, image/jpeg, image/*; q=0.9, */*; q=0.8";
-			requestManager_->StartDownload(path_, Path(), http::RequestFlags::Default, acceptMime, "", [this](http::Request &download) {
-				if (download.IsCancelled()) {
-					// We were probably destroyed. Can't touch "this" (heh).
-					return;
-				}
-				if (download.ResultCode() == 200) {
-					download.buffer().TakeAll(&textureData_);
-				} else {
-					textureFailed_ = true;
-				}
-			});
-		}
-
-		if (!textureData_.empty()) {
-			texture_ = CreateTextureFromFileData(dc.GetDrawContext(), (const uint8_t *)(textureData_.data()), textureData_.size(), ImageFileType::DETECT, false, "store_icon");
-			if (!texture_)
-				textureFailed_ = true;
-			textureData_.clear();
-			download_.reset();
-		}
-	}
-
 	if (HasFocus()) {
 		dc.FillRect(dc.GetTheme().itemFocusedStyle.background, bounds_.Expand(3));
 	}
 
 	// TODO: involve sizemode
-	Draw::Texture *texture = nullptr;
-	if (useIconCache_) {
-		texture = g_iconCache.BindIconTexture(&dc, path_);
-	} else {
-		texture = texture_;
-	}
+	Draw::Texture *texture = g_iconCache.BindIconTexture(&dc, path_);
 
 	if (texture) {
 		float tw = texture->Width();
@@ -275,6 +210,7 @@ private:
 	UI::Button *launchButton_ = nullptr;
 	UI::Button *cancelButton_ = nullptr;
 	bool wasInstalled_ = false;
+	GameManagerState lastState_ = GameManagerState::IDLE;
 };
 
 void ProductView::CreateViews() {
@@ -282,7 +218,7 @@ void ProductView::CreateViews() {
 	Clear();
 
 	if (!entry_.iconURL.empty()) {
-		Add(new HttpImageFileView(&g_DownloadManager, ResolveUrl(StoreBaseUrl(), entry_.iconURL), IS_FIXED))->SetFixedSize(144, 88);
+		Add(new HttpImageFileView(ResolveUrl(StoreBaseUrl(), entry_.iconURL), IS_FIXED))->SetFixedSize(144, 88);
 	}
 	Add(new TextView(entry_.name))->SetBig(true);
 	Add(new TextView(entry_.author));
@@ -294,24 +230,24 @@ void ProductView::CreateViews() {
 	if (!wasInstalled_) {
 		launchButton_ = nullptr;
 		LinearLayout *progressDisplay = new LinearLayout(ORIENT_HORIZONTAL);
-		installButton_ = progressDisplay->Add(new Button(st->T("Install")));
+		installButton_ = progressDisplay->Add(new Button(st->T("Install"), ImageID("I_DOWNLOAD")));
 		installButton_->OnClick.Handle(this, &ProductView::OnInstall);
 		uninstallButton_ = nullptr;
 
 		Add(progressDisplay);
 	} else {
 		installButton_ = nullptr;
-		launchButton_ = new Button(st->T("Launch Game"));
+		launchButton_ = new Button(st->T("Launch Game"), ImageID("I_PLAY"));
 		launchButton_->OnClick.Handle(this, &ProductView::OnLaunchClick);
 		Add(launchButton_);
-		uninstallButton_ = new Button(st->T("Uninstall"));
+		uninstallButton_ = new Button(st->T("Uninstall"), ImageID("I_TRASHCAN"));
 		Add(uninstallButton_)->OnClick.Add([=](UI::EventParams &e) {
 			g_GameManager.UninstallGameOnThread(entry_.file);
 		});
 		// Add(new TextView(st->T("Installed")));  // Not really needed
 	}
 
-	cancelButton_ = Add(new Button(di->T("Cancel")));
+	cancelButton_ = Add(new Button(di->T("Cancel"), ImageID("I_CANCEL")));
 	cancelButton_->OnClick.Handle(this, &ProductView::OnCancel);
 	cancelButton_->SetVisibility(isDownloading ? V_VISIBLE : V_GONE);
 
@@ -328,13 +264,14 @@ void ProductView::CreateViews() {
 	Add(new TextView(StringFromFormat("%s: %.2f %s", st->T_cstr("Size"), size, st->T_cstr("MB"))));
 
 	if (!entry_.license.empty()) {
-		LinearLayout *horiz = Add(new LinearLayout(ORIENT_HORIZONTAL));
-		horiz->Add(new TextView(StringFromFormat("%s: %s", st->T_cstr("License"), entry_.license.c_str()), new LinearLayoutParams(0.0, Gravity::G_VCENTER)));
-		horiz->Add(new Button(di->T("More info"), new LinearLayoutParams(0.0, Gravity::G_VCENTER)))->OnClick.Add([this](UI::EventParams) {
+		Add(new TextView(StringFromFormat("%s: %s", st->T_cstr("License"), entry_.license.c_str()), new LinearLayoutParams(0.0, Gravity::G_VCENTER)));
+		Button *infoButton = Add(new Button(di->T("More info"), ImageID("I_INFO"), new LinearLayoutParams(0.0, Gravity::G_VCENTER)));
+		infoButton->OnClick.Add([this](UI::EventParams) {
 			std::string url = StringFromFormat("https://www.ppsspp.org/docs/reference/homebrew-store-distribution/#%s", entry_.file.c_str());
 			System_LaunchUrl(LaunchUrlType::BROWSER_URL, url.c_str());
 		});
 	}
+
 	if (!entry_.websiteURL.empty()) {
 		// Display in a few different ways depending on the URL
 		size_t slashes = std::count(entry_.websiteURL.begin(), entry_.websiteURL.end(), '/');
@@ -351,15 +288,22 @@ void ProductView::CreateViews() {
 			// Fall back
 			buttonText = st->T("Website");
 		}
-		Add(new Button(buttonText))->OnClick.Add([this](UI::EventParams) {
+		Button *linkButton = Add(new Button(buttonText));
+		linkButton->OnClick.Add([this](UI::EventParams) {
 			System_LaunchUrl(LaunchUrlType::BROWSER_URL, entry_.websiteURL.c_str());
 		});
 	}
+	SetRoundCorners();
 }
 
 void ProductView::Update() {
-	if (wasInstalled_ != IsGameInstalled()) {
-		CreateViews();
+	// Installing or uninstalling is the only thing that changes it, so don't hit the disk every frame.
+	const GameManagerState state = g_GameManager.GetState();
+	if (state != lastState_) {
+		lastState_ = state;
+		if (state == GameManagerState::IDLE && wasInstalled_ != IsGameInstalled()) {
+			CreateViews();
+		}
 	}
 	if (installButton_) {
 		installButton_->SetEnabled(g_GameManager.GetState() == GameManagerState::IDLE);
@@ -419,7 +363,12 @@ void ProductView::OnLaunchClick(UI::EventParams &e) {
 
 StoreScreen::StoreScreen() : UISimpleBaseDialogScreen(Path(), SimpleDialogFlags::Default) {
 	lang_ = g_Config.sLanguageIni;
+	StartListingDownload();
+}
+
+void StoreScreen::StartListingDownload() {
 	loading_ = true;
+	connectionError_ = false;
 
 	std::string indexPath = StoreBaseUrl() + "index.json";
 	const char *acceptMime = "application/json, */*; q=0.8";
@@ -427,14 +376,17 @@ StoreScreen::StoreScreen() : UISimpleBaseDialogScreen(Path(), SimpleDialogFlags:
 }
 
 StoreScreen::~StoreScreen() {
-	g_DownloadManager.CancelAll();
+	if (listing_) {
+		listing_->Cancel();
+	}
+	if (image_) {
+		image_->Cancel();
+	}
 }
 
 // Handle async download tasks
 void StoreScreen::update() {
 	UIBaseDialogScreen::update();
-
-	g_DownloadManager.Update();
 
 	if (listing_.get() && listing_->Done()) {
 		resultCode_ = listing_->ResultCode();
@@ -495,6 +447,14 @@ void StoreScreen::ParseListing(const std::string &json) {
 			const char *file = game.getStringOr("file", nullptr);
 			if (!file)
 				continue;
+			// entry_.file gets joined onto DIRECTORY_GAME verbatim in OnLaunchClick()
+			// (Path::operator/ does no ".." normalization); on platforms/builds where
+			// the store index isn't fetched over HTTPS, a MITM'd or compromised
+			// response could otherwise point "launch" at an arbitrary host path.
+			// It's also uninstalled (deleted recursively) by name, so "." or "/" would be the
+			// whole GAME directory.
+			if (HasParentDirComponent(file) || !IsSafePathComponent(file))
+				continue;
 			e.file = file;
 			entries_.push_back(e);
 		}
@@ -515,6 +475,7 @@ void StoreScreen::CreateDialogViews(UI::ViewGroup *parent) {
 	if (connectionError_ || loading_) {
 		auto st = GetI18NCategory(I18NCat::STORE);
 		content = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, FILL_PARENT, 1.0f));
+
 		content->Add(new TextView(loading_ ? std::string(st->T("Loading...")) : StringFromFormat("%s: %d", st->T_cstr("Connection Error"), resultCode_)));
 		if (!loading_) {
 			content->Add(new Button(di->T("Retry")))->OnClick.Handle(this, &StoreScreen::OnRetry);
@@ -524,19 +485,20 @@ void StoreScreen::CreateDialogViews(UI::ViewGroup *parent) {
 		productPanel_ = nullptr;
 	} else {
 		content = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, FILL_PARENT, 1.0f));
-		ScrollView *leftScroll = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(WRAP_CONTENT, FILL_PARENT, 0.4f));
+		ScrollView *leftScroll = content->Add(new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(WRAP_CONTENT, FILL_PARENT, 0.4f)));
 		leftScroll->SetTag("StoreMainList");
-		content->Add(leftScroll);
-		scrollItemView_ = new LinearLayoutList(ORIENT_VERTICAL, new LayoutParams(FILL_PARENT, WRAP_CONTENT));
-		leftScroll->Add(scrollItemView_);
+
+		ChoiceGroup *scrollItemList = leftScroll->Add(new ChoiceGroup());
+		scrollItemView_ = scrollItemList;
+		scrollItemList->SetPadding(Margins(12, 0, 0, 0));
 
 		for (size_t i = 0; i < entries_.size(); i++) {
-			scrollItemView_->Add(new ProductItemView(entries_[i]))->OnClick.Handle(this, &StoreScreen::OnGameSelected);
+			scrollItemList->Add(new ProductItemView(entries_[i]))->OnClick.Handle(this, &StoreScreen::OnGameSelected);
 		}
 
 		// TODO: Similar apps, etc etc
 		productPanel_ = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(0.5f));
-		leftScroll->SetTag("StoreMainProduct");
+		productPanel_->SetTag("StoreMainProduct");
 		content->Add(productPanel_);
 
 		ProductItemView *selectedItem = GetSelectedItem();
@@ -550,13 +512,17 @@ void StoreScreen::CreateDialogViews(UI::ViewGroup *parent) {
 			lastSelectedName_.clear();
 		}
 	}
+	if (g_Config.bDevStore) {
+		parent->Add(new NoticeView(NoticeLevel::WARN, "Developer store", ""));
+	}
 	parent->Add(content);
 }
 
 ProductItemView *StoreScreen::GetSelectedItem() {
 	for (int i = 0; i < scrollItemView_->GetNumSubviews(); ++i) {
-		ProductItemView *item = static_cast<ProductItemView *>(scrollItemView_->GetViewByIndex(i));
+		ProductItemView *item = dynamic_cast<ProductItemView *>(scrollItemView_->GetViewByIndex(i));
 		if (!item) {
+			ERROR_LOG(Log::UI, "StoreScreen: Scroll item is not a ProductItemView");
 			continue;
 		}
 		if (item->GetEntry().name == lastSelectedName_)
@@ -588,6 +554,7 @@ void StoreScreen::OnGameLaunch(UI::EventParams &e) {
 }
 
 void StoreScreen::OnRetry(UI::EventParams &e) {
+	StartListingDownload();
 	RecreateViews();
 }
 

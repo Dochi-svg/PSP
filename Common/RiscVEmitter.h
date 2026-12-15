@@ -226,6 +226,17 @@ public:
 		QuickCallFunction((const u8 *)func, scratchreg);
 	}
 
+	void QuickCallFunctionR(const u8 *func, RiscVReg arg, RiscVReg scratchreg = R_RA) {
+		if (arg != RiscVReg::X10) {  // A0
+			MV(RiscVReg::X10, arg);
+		}
+		QuickJAL(scratchreg, R_RA, func);
+	}
+	template <typename T>
+	void QuickCallFunctionR(T *func, RiscVReg arg, RiscVReg scratchreg = R_RA) {
+		static_assert(std::is_function<T>::value, "QuickCallFunction without function");
+		QuickCallFunctionR((const u8 *)func, arg, scratchreg);
+	}
 	void LUI(RiscVReg rd, s32 simm32);
 	void AUIPC(RiscVReg rd, s32 simm32);
 
@@ -424,9 +435,7 @@ public:
 	// Additional floating point (Zfa.)
 	bool CanFLI(int bits, double v) const;
 	bool CanFLI(int bits, uint32_t pattern) const;
-	bool CanFLI(int bits, float v) const {
-		return CanFLI(bits, (double)v);
-	}
+	bool CanFLI(int bits, float v) const;
 	void FLI(int bits, RiscVReg rd, double v);
 	void FLI(int bits, RiscVReg rd, uint32_t pattern);
 	void FLI(int bits, RiscVReg rd, float v) {
@@ -1121,7 +1130,7 @@ protected:
 
 class RiscVCodeBlock : public CodeBlock<RiscVEmitter> {
 private:
-	void PoisonMemory(int offset) override;
+	void PoisonMemory(int offset, int end) override;
 };
 
 };

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,17 +32,20 @@ private:
 	struct MountPoint {
 		std::string prefix;
 		std::shared_ptr<IFileSystem> system;
+		// Optional subdirectory inside the filesystem to treat as the root for this mount.
+		// Example: mounting "ms0:" with subDir "/PSP/GAME" will map "ms0:/file"
+		// to the underlying filesystem path "/PSP/GAME/file".
+		std::string subDir;
 
 		bool operator == (const MountPoint &other) const {
-			return prefix == other.prefix && system == other.system;
+			return prefix == other.prefix && system == other.system && subDir == other.subDir;
 		}
 	};
 
 	// The order of this vector is meaningful - lookups are always a linear search from the start.
 	std::vector<MountPoint> fileSystems;
 
-	typedef std::map<int, std::string> currentDir_t;
-	currentDir_t currentDir;
+	std::map<int, std::string> currentDir;
 
 	std::string startingDirectory;
 	mutable std::recursive_mutex lock;  // must be recursive. TODO: fix that
@@ -59,9 +63,14 @@ public:
 		Reset();
 	}
 
-	// Will replace the existing mount if already exists.
-	void Mount(std::string_view prefix, std::shared_ptr<IFileSystem> system);
+	// Opens of files that aren't on the disc, and reads and seeks on handles whose file was dropped
+	// when a savestate loaded. With the real disc these are rare, so they tell when a game booted
+	// from a state alone has missed data it needed.
+	int FailedDiscReads() const { return failedDiscReads_; }
+	void ResetFailedDiscReads() { failedDiscReads_ = 0; }
 
+	// Will replace the existing mount if already exists. Mount with an optional sub-directory inside the filesystem to treat as the root.
+	void Mount(std::string_view prefix, std::shared_ptr<IFileSystem> system, std::string_view subDir = std::string_view());
 	void UnmountAll();
 	void Unmount(std::string_view prefix);
 
@@ -81,6 +90,8 @@ public:
 
 	void ThreadEnded(int threadID);
 	void Shutdown();
+
+	std::string GetCurrentDirForThread(int threadID) const;
 
 	u32 GetNewHandle() override {
 		u32 res = current++;
@@ -107,7 +118,7 @@ public:
 		return error;
 	}
 
-	std::string NormalizePrefix(std::string_view prefix) const;
+	std::string_view NormalizePrefix(std::string_view prefix) const;
 
 	std::vector<PSPFileInfo> GetDirListing(std::string_view path, bool *exists = nullptr) override;
 	int      OpenFile(std::string filename, FileAccess access, const char *devicename = nullptr) override;
@@ -116,7 +127,7 @@ public:
 	size_t   ReadFile(u32 handle, u8 *pointer, s64 size, int &usec) override;
 	size_t   WriteFile(u32 handle, const u8 *pointer, s64 size) override;
 	size_t   WriteFile(u32 handle, const u8 *pointer, s64 size, int &usec) override;
-	size_t   SeekFile(u32 handle, s32 position, FileMove type) override;
+	size_t   SeekFile(u32 handle, s64 position, FileMove type) override;
 	PSPFileInfo GetFileInfo(std::string filename) override;
 	PSPFileInfo GetFileInfoByHandle(u32 handle) override;
 	bool     OwnsHandle(u32 handle) override { return false; }
@@ -129,14 +140,17 @@ public:
 	bool MkDir(const std::string &dirname) override;
 	bool RmDir(const std::string &dirname) override;
 	int  RenameFile(const std::string &from, const std::string &to) override;
+	int  MoveFileToPath(const std::string &from, const std::string &to) override;
 	bool RemoveFile(const std::string &filename) override;
+	bool SetFileWritable(const std::string &filename, bool writable) override;
 	int  Ioctl(u32 handle, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 outlen, int &usec) override;
 	PSPDevType DevType(u32 handle) override;
 	FileSystemFlags Flags() const override { return FileSystemFlags::NONE; }
 	u64  FreeDiskSpace(const std::string &path) override;
 
 	// Convenience helper - returns < 0 on failure.
-	int ReadEntireFile(const std::string &filename, std::vector<u8> &data, bool quiet = false);
+	// Fails (without allocating) if the file is larger than maxSize.
+	int ReadEntireFile(const std::string &filename, std::vector<u8> &data, bool quiet = false, size_t maxSize = (size_t)-1);
 
 	void SetStartingDirectory(std::string_view dir) {
 		std::lock_guard<std::recursive_mutex> guard(lock);
@@ -150,5 +164,8 @@ public:
 	void Describe(char *buf, size_t size) const override { snprintf(buf, size, "Meta"); }
 
 private:
+	std::atomic<int> failedDiscReads_{};
+
+	void DoStatePositionalMounts(PointerWrap &p);
 	int64_t RecursiveSize(std::string_view dirPath);
 };

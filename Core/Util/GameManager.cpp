@@ -20,9 +20,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
-#include <string>
 #include <set>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <thread>
 #ifdef SHARED_LIBZIP
 #include <zip.h>
@@ -51,6 +52,8 @@
 #include "Core/System.h"
 #include "Core/FileSystems/ISOFileSystem.h"
 #include "Core/Util/GameManager.h"
+#include "Core/Util/PathUtil.h"
+#include "Core/Util/PkgUnpack.h"
 #include "Core/Util/RecentFiles.h"
 #include "Common/Data/Text/I18n.h"
 
@@ -176,6 +179,9 @@ void GameManager::Update() {
 }
 
 bool ZipCanExtractWithoutOverwrite(struct zip *z, const Path &destination, int stripChars, int maxOkFiles) {
+	if (stripChars < 0) {
+		return false;
+	}
 	int numFiles = zip_get_num_files(z);
 	if (numFiles > maxOkFiles && maxOkFiles >= 0) {
 		// Ignore the check, just assume we can't.
@@ -183,11 +189,23 @@ bool ZipCanExtractWithoutOverwrite(struct zip *z, const Path &destination, int s
 	}
 	for (int i = 0; i < numFiles; i++) {
 		const char *fn = zip_get_name(z, i, 0);
-		if (endsWith(fn, "/")) {
+		if (!fn) {
+			// zip_get_name() returns NULL on a corrupted central directory entry.
+			continue;
+		}
+		std::string_view zippedName(fn);
+		if (zippedName.size() <= (size_t)stripChars) {
+			continue;
+		}
+		std::string_view outputName = zippedName.substr(stripChars);
+		if (outputName.back() == '/') {
 			// we don't care about directory overwrites, that's fine.
 			continue;
 		}
-		Path p = destination / fn;
+		if (HasParentDirComponent(zippedName) || HasParentDirComponent(outputName)) {
+			return false;
+		}
+		Path p = destination / outputName;
 		if (File::Exists(p)) {
 			INFO_LOG(Log::HLE, "Extract zip check: %s exists, can't extract without overwrite", p.ToVisualString().c_str());
 			return false;
@@ -198,15 +216,35 @@ bool ZipCanExtractWithoutOverwrite(struct zip *z, const Path &destination, int s
 
 static std::string ZipReadFileByIndex(struct zip *z, int file_index) {
 	struct zip_stat zstat;
-	zip_stat_index(z, file_index, 0, &zstat);
+	zip_stat_init(&zstat);
+	if (zip_stat_index(z, file_index, 0, &zstat) != 0) {
+		return {};
+	}
 	std::string buffer;
 	buffer.resize(zstat.size);
 	zip_file *zf = zip_fopen_index(z, file_index, 0);
+	if (!zf) {
+		return {};
+	}
 	if (zip_fread(zf, &buffer[0], buffer.size()) != (zip_int64_t)zstat.size) {
+		zip_fclose(zf);
 		return {};
 	}
 	zip_fclose(zf);
 	return buffer;
+}
+
+// Where a PS1 disc's files go: a folder of their own, named after the cue sheet or .ccd, when there's
+// more than one.
+static Path PS1DiscInstallDir(const Path &destDir, const std::vector<std::string> &files) {
+	if (files.size() <= 1) {
+		return destDir;
+	}
+	const Path first(files[0]);
+	const std::string name = first.GetFilename();
+	const Path dir = destDir / name.substr(0, name.size() - first.GetFileExtension().size());
+	File::CreateFullPath(dir);
+	return dir;
 }
 
 // Parameters need to be by value, since this is a thread func.
@@ -226,7 +264,6 @@ void GameManager::InstallZipContents(ZipFileTask task) {
 
 	auto st = GetI18NCategory(I18NCat::STORE);
 	auto di = GetI18NCategory(I18NCat::DIALOG);
-	auto sy = GetI18NCategory(I18NCat::SYSTEM);
 
 	std::string urlExtension = task.url.GetFileExtension();
 	// Examine the URL to guess out what we're installing.
@@ -247,8 +284,8 @@ void GameManager::InstallZipContents(ZipFileTask task) {
 
 		if (!success) {
 			ERROR_LOG(Log::HLE, "Raw ISO install failed");
-			// This shouldn't normally happen at all (only when putting ISOs in a store, which is not a normal use case), so skipping the translation string
-			SetInstallError("Failed to install raw ISO");
+			// This shouldn't normally happen at all (only when putting ISOs in a store, which is not a normal use case).
+			SetInstallError(I18NCat::INSTALLZIP, "Installation failed");
 		}
 		if (task.deleteAfter) {
 			File::Delete(task.fileName);
@@ -263,75 +300,87 @@ void GameManager::InstallZipContents(ZipFileTask task) {
 	if (task.zipFileInfo && task.zipFileInfo->archiveType == ArchiveType::SevenZ) {
 		Path destPath = task.destination;
 		g_OSD.SetProgressBar("install", di->T("Installing..."), 0.0f, 0.0f, 0.0f, 0.1f);
-		Path fn(task.zipFileInfo->isoFilename);
-		Path destFile = destPath / fn.GetFilename();
+		// An ISO, or a PS1 disc's files.
+		std::vector<std::string> names;
+		if (task.zipFileInfo->contents == ZipFileContents::PSX_DISC) {
+			names = task.zipFileInfo->discFiles;
+			destPath = PS1DiscInstallDir(destPath, names);
+		} else {
+			names.push_back(task.zipFileInfo->isoFilename);
+		}
 		const size_t blockSize = 1024 * 128;
 
 		SevenZipFileReader *reader = SevenZipFileReader::Create(task.fileName, "", true);
-		VFSFileReference *vfsRef = nullptr;
-		VFSOpenFile *vfsFile = nullptr;
-		FILE *f = nullptr;
-		bool success = false;
+		bool success = reader != nullptr;
 		bool writeFailed = false;
 		bool readFailed = false;
-		size_t totalSize = 0;
-		size_t bytesCopied = 0;
+		std::vector<Path> destFiles;
+		for (size_t n = 0; n < names.size() && success; n++) {
+			const std::string &name = names[n];
+			const Path destFile = destPath / Path(name).GetFilename();
+			VFSFileReference *vfsRef = reader->GetFile(name);
+			VFSOpenFile *vfsFile = nullptr;
+			FILE *f = nullptr;
+			size_t totalSize = 0;
+			size_t bytesCopied = 0;
+			success = false;
 
-		if (reader) {
-			vfsRef = reader->GetFile(task.zipFileInfo->isoFilename);
-		}
-		if (vfsRef) {
-			vfsFile = reader->OpenFileForRead(vfsRef, &totalSize);
-		}
-		if (vfsFile) {
-			f = File::OpenCFile(destFile, "wb");
-		}
-
-		if (f) {
-			std::vector<u8> buffer(blockSize);
-			while (bytesCopied < totalSize) {
-				size_t readSize = std::min(blockSize, totalSize - bytesCopied);
-				size_t bytesRead = reader->Read(vfsFile, buffer.data(), readSize);
-				if (bytesRead == 0) {
-					ERROR_LOG(Log::HLE, "Failed to stream extract 7z ISO '%s'", task.zipFileInfo->isoFilename.c_str());
-					readFailed = true;
-					break;
-				}
-
-				size_t written = fwrite(buffer.data(), 1, bytesRead, f);
-				if (written != bytesRead) {
-					ERROR_LOG(Log::HLE, "Wrote %d bytes out of %d - Disk full?", (int)written, (int)bytesRead);
-					writeFailed = true;
-					break;
-				}
-
-				bytesCopied += bytesRead;
-				installProgress_ = totalSize > 0 ? (float)bytesCopied / (float)totalSize : 1.0f;
-				g_OSD.SetProgressBar("install", di->T("Installing..."), 0.0f, 1.0f, installProgress_, 0.1f);
+			if (vfsRef) {
+				vfsFile = reader->OpenFileForRead(vfsRef, &totalSize);
+			}
+			if (vfsFile) {
+				f = File::OpenCFile(destFile, "wb");
 			}
 
-			success = bytesCopied == totalSize;
-			fclose(f);
-			f = nullptr;
-		}
+			if (f) {
+				destFiles.push_back(destFile);
+				std::vector<u8> buffer(blockSize);
+				while (bytesCopied < totalSize) {
+					size_t readSize = std::min(blockSize, totalSize - bytesCopied);
+					size_t bytesRead = reader->Read(vfsFile, buffer.data(), readSize);
+					if (bytesRead == 0) {
+						ERROR_LOG(Log::HLE, "Failed to stream extract 7z file '%s'", name.c_str());
+						readFailed = true;
+						break;
+					}
 
-		if (vfsFile) {
-			reader->CloseFile(vfsFile);
-		}
-		if (vfsRef) {
-			reader->ReleaseFile(vfsRef);
+					size_t written = fwrite(buffer.data(), 1, bytesRead, f);
+					if (written != bytesRead) {
+						ERROR_LOG(Log::HLE, "Wrote %d bytes out of %d - Disk full?", (int)written, (int)bytesRead);
+						writeFailed = true;
+						break;
+					}
+
+					bytesCopied += bytesRead;
+					const float fileProgress = totalSize > 0 ? (float)bytesCopied / (float)totalSize : 1.0f;
+					installProgress_ = ((float)n + fileProgress) / (float)names.size();
+					g_OSD.SetProgressBar("install", di->T("Installing..."), 0.0f, 1.0f, installProgress_, 0.1f);
+				}
+
+				success = bytesCopied == totalSize;
+				fclose(f);
+				f = nullptr;
+			}
+
+			if (vfsFile) {
+				reader->CloseFile(vfsFile);
+			}
+			if (vfsRef) {
+				reader->ReleaseFile(vfsRef);
+			}
 		}
 		delete reader;
 
 		if (!success) {
-			File::Delete(destFile);
+			for (const Path &destFile : destFiles) {
+				File::Delete(destFile);
+			}
 			if (writeFailed) {
-				SetInstallError(sy->T("Storage full"));
+				SetInstallError(I18NCat::SYSTEM, "Storage full");
 			} else if (readFailed) {
-				auto iz = GetI18NCategory(I18NCat::INSTALLZIP);
-				SetInstallError(iz->T("Zip archive corrupt"));
+				SetInstallError(I18NCat::INSTALLZIP, "Zip archive corrupt");
 			} else {
-				SetInstallError(sy->T("Unable to open zip file"));
+				SetInstallError(I18NCat::SYSTEM, "Unable to open zip file");
 			}
 		}
 
@@ -349,7 +398,7 @@ void GameManager::InstallZipContents(ZipFileTask task) {
 	ZipContainer z = ZipOpenPath(task.fileName);
 	if (!z) {
 		g_OSD.RemoveProgressBar("install", false, 1.5f);
-		SetInstallError(sy->T("Unable to open zip file"));
+		SetInstallError(I18NCat::SYSTEM, "Unable to open zip file");
 		installProgress_ = 1.0f;
 		InstallDone();
 		return;
@@ -381,6 +430,12 @@ void GameManager::InstallZipContents(ZipFileTask task) {
 		success = InstallZippedISO(z, zipInfo.isoFileIndex, task.destination);
 		break;
 	}
+	case ZipFileContents::PSX_DISC:
+	{
+		INFO_LOG(Log::HLE, "Installing PS1 disc '%s' into '%s'", task.fileName.c_str(), task.destination.c_str());
+		success = InstallZippedPS1Disc(z, zipInfo.discFiles, task.destination);
+		break;
+	}
 	case ZipFileContents::TEXTURE_PACK:
 	{
 		Path dest;
@@ -401,7 +456,11 @@ void GameManager::InstallZipContents(ZipFileTask task) {
 	case ZipFileContents::SAVE_DATA:
 	{
 		Path pspSaveData = GetSysDirectory(DIRECTORY_SAVEDATA);
-		success = ExtractZipContents(z, pspSaveData, zipInfo, false);
+		if (zipInfo.saveDataInRoot) {
+			success = ExtractZipContents(z, pspSaveData / zipInfo.savedataDir, zipInfo, true);
+		} else {
+			success = ExtractZipContents(z, pspSaveData, zipInfo, false);
+		}
 		break;
 	}
 	case ZipFileContents::SAVE_STATES:
@@ -418,7 +477,7 @@ void GameManager::InstallZipContents(ZipFileTask task) {
 	}
 	default:
 		ERROR_LOG(Log::HLE, "File not a PSP game, no EBOOT.PBP found.");
-		SetInstallError(sy->T("Not a PSP game"));
+		SetInstallError(I18NCat::SYSTEM, "Not a PSP game");
 		break;
 	}
 
@@ -442,19 +501,22 @@ void GameManager::InstallZipContents(ZipFileTask task) {
 }
 
 bool GameManager::DetectTexturePackDest(struct zip *z, int iniIndex, Path &dest) {
-	auto iz = GetI18NCategory(I18NCat::INSTALLZIP);
 
 	struct zip_stat zstat;
-	zip_stat_index(z, iniIndex, 0, &zstat);
+	zip_stat_init(&zstat);
+	if (zip_stat_index(z, iniIndex, 0, &zstat) != 0) {
+		SetInstallError(I18NCat::INSTALLZIP, "Zip archive corrupt");
+		return false;
+	}
 
 	if (zstat.size >= 32 * 1024 * 1024) {
-		SetInstallError(iz->T("Texture pack doesn't support install"));
+		SetInstallError(I18NCat::INSTALLZIP, "Texture pack doesn't support install");
 		return false;
 	}
 
 	std::string buffer = ZipReadFileByIndex(z, iniIndex);
 	if (buffer.empty()) {
-		SetInstallError(iz->T("Zip archive corrupt"));
+		SetInstallError(I18NCat::INSTALLZIP, "Zip archive corrupt");
 		return false;
 	}
 
@@ -464,7 +526,7 @@ bool GameManager::DetectTexturePackDest(struct zip *z, int iniIndex, Path &dest)
 
 	auto games = ini.GetOrCreateSection("games")->ToMap();
 	if (games.empty()) {
-		SetInstallError(iz->T("Texture pack doesn't support install"));
+		SetInstallError(I18NCat::INSTALLZIP, "Texture pack doesn't support install");
 		return false;
 	}
 
@@ -479,16 +541,29 @@ bool GameManager::DetectTexturePackDest(struct zip *z, int iniIndex, Path &dest)
 			}
 		}
 	}
+	// The ID comes from the archive and becomes a directory name.
+	if (!IsSafePathComponent(gameID)) {
+		SetInstallError(I18NCat::INSTALLZIP, "Texture pack doesn't support install");
+		return false;
+	}
 
 	Path pspTextures = GetSysDirectory(DIRECTORY_TEXTURES);
 	dest = pspTextures / gameID;
 	return true;
 }
 
-void GameManager::SetInstallError(std::string_view err) {
+void GameManager::SetInstallError(I18NCat cat, const char *key) {
 	installProgress_ = 0.0f;
-	installError_ = err;
+	installErrorCat_ = cat;
+	installErrorKey_ = key;
 	InstallDone();
+}
+
+std::string GameManager::GetInstallError() const {
+	if (!installErrorKey_) {
+		return "";
+	}
+	return std::string(T(installErrorCat_, installErrorKey_));
 }
 
 std::string GameManager::GetGameID(const Path &path) const {
@@ -533,6 +608,7 @@ std::string GameManager::GetPBPGameID(FileLoader *loader) const {
 }
 
 std::string GameManager::GetISOGameID(FileLoader *loader) const {
+	static constexpr s64 MAX_PARAM_SFO_SIZE = 1024 * 1024;
 	SequentialHandleAllocator handles;
 	std::string errorString;
 	std::shared_ptr<BlockDevice> bd(ConstructBlockDevice(loader, &errorString));
@@ -550,10 +626,16 @@ std::string GameManager::GetISOGameID(FileLoader *loader) const {
 	if (handle < 0) {
 		return "";
 	}
+	if (info.size < 0 || info.size > MAX_PARAM_SFO_SIZE) {
+		WARN_LOG(Log::Loader, "Ignoring implausibly large PARAM.SFO (%lld bytes)", (long long)info.size);
+		umd.CloseFile(handle);
+		return "";
+	}
 
 	std::string sfoData;
-	sfoData.resize(info.size);
-	umd.ReadFile(handle, (u8 *)&sfoData[0], info.size);
+	sfoData.resize((size_t)info.size);
+	if (info.size > 0)
+		umd.ReadFile(handle, (u8 *)sfoData.data(), info.size);
 	umd.CloseFile(handle);
 
 	ParamSFOData sfo;
@@ -561,9 +643,13 @@ std::string GameManager::GetISOGameID(FileLoader *loader) const {
 	return sfo.GetValueString("DISC_ID");
 }
 
-bool GameManager::ExtractFile(struct zip *z, int file_index, const Path &outFilename, size_t *bytesCopied, size_t allBytes) {
+bool GameManager::ExtractFile(struct zip *z, int file_index, const Path &outFilename, int64_t *bytesCopied, int64_t allBytes, int64_t maxTotalSize) {
 	struct zip_stat zstat;
-	zip_stat_index(z, file_index, 0, &zstat);
+	zip_stat_init(&zstat);
+	if (zip_stat_index(z, file_index, 0, &zstat) != 0) {
+		ERROR_LOG(Log::HLE, "Failed to stat file by index (%d) (%s)", file_index, outFilename.c_str());
+		return false;
+	}
 	size_t size = zstat.size;
 	zip_file *zf = zip_fopen_index(z, file_index, 0);
 	if (!zf) {
@@ -582,6 +668,16 @@ bool GameManager::ExtractFile(struct zip *z, int file_index, const Path &outFile
 		u8 *buffer = new u8[blockSize];
 		while (pos < size) {
 			size_t readSize = std::min(blockSize, size - pos);
+			// Stop before the total would exceed the limit (zip bomb), even
+			// if the declared sizes in the archive were inaccurate.
+			if (*bytesCopied > maxTotalSize || (int64_t)readSize > maxTotalSize - *bytesCopied) {
+				ERROR_LOG(Log::HLE, "Bailing: zip contents too large, limit %d", (int)maxTotalSize);
+				delete[] buffer;
+				fclose(f);
+				zip_fclose(zf);
+				File::Delete(outFilename);
+				return false;
+			}
 			zip_int64_t retval = zip_fread(zf, buffer, readSize);
 			if (retval < 0 || (size_t)retval < readSize) {
 				ERROR_LOG(Log::HLE, "Failed to read %d bytes from zip (%d) - archive corrupt?", (int)readSize, (int)retval);
@@ -624,13 +720,26 @@ bool GameManager::ExtractFile(struct zip *z, int file_index, const Path &outFile
 }
 
 // Doesn't care what it is, just extracts the whole ZIP to the requested location.
-bool GameManager::ExtractZipContents(struct zip *z, const Path &dest, const ZipFileInfo &info, bool allowRoot) {
-	size_t allBytes = 0;
-	size_t bytesCopied = 0;
+bool GameManager::ExtractZipContents(struct zip *z, const Path &dest, const ZipFileInfo &info, bool allowRoot, int64_t maxTotalSize) {
+	if (info.stripChars < 0) {
+		return false;
+	}
+	int64_t allBytes = 0;
+	int64_t bytesCopied = 0;
 
-	auto sy = GetI18NCategory(I18NCat::SYSTEM);
 
+	// Reject parent-directory ("..") components both before and after removing
+	// the archive's common prefix. Either form could escape the destination.
 	auto fileAllowed = [&](const char *fn) {
+		std::string_view zippedName(fn);
+		if (zippedName.size() < (size_t)info.stripChars) {
+			return false;
+		}
+		std::string_view outputName = zippedName.substr(info.stripChars);
+		if (HasParentDirComponent(zippedName) || HasParentDirComponent(outputName)) {
+			INFO_LOG(Log::HLE, "Skipping file %s due to parent directory component", fn);
+			return false;
+		}
 		if (!allowRoot && strchr(fn, '/') == 0) {
 			INFO_LOG(Log::HLE, "Skipping file %s in root of zip (allowRoot == false)", fn);
 			return false;
@@ -651,20 +760,31 @@ bool GameManager::ExtractZipContents(struct zip *z, const Path &dest, const ZipF
 
 	// Create all the directories first in one pass
 	std::set<Path> createdDirs;
+	std::vector<Path> createdFiles;
 	for (int i = 0; i < info.numFiles; i++) {
 		// Let's count the directories as the first 10%.
 		const char *fn = zip_get_name(z, i, 0);
-		std::string zippedName = fn;
-		if (zippedName.length() < (size_t)info.stripChars) {
+		if (!fn) {
+			// zip_get_name() returns NULL on a corrupted central directory entry.
 			continue;
 		}
+		// Skip entries that we'd reject when writing, so we don't create
+		// directories for them either (e.g. ones with parent dir components).
+		if (!fileAllowed(fn)) {
+			continue;
+		}
+		std::string zippedName = fn;
 		Path outFilename = dest / zippedName.substr(info.stripChars);
 
 		bool isDir = zippedName.empty() || zippedName.back() == '/';
-		if (!isDir && zippedName.find('/') != std::string::npos) {
-			outFilename = dest / zippedName.substr(info.stripChars, zippedName.rfind('/') - info.stripChars);
-		} else if (!isDir) {
-			outFilename = dest;
+		if (!isDir) {
+			// stripChars can reach past the last slash (save states strip their whole directory).
+			size_t lastSlash = zippedName.rfind('/');
+			if (lastSlash != std::string::npos && lastSlash > (size_t)info.stripChars) {
+				outFilename = dest / zippedName.substr(info.stripChars, lastSlash - info.stripChars);
+			} else {
+				outFilename = dest;
+			}
 		}
 
 		Path outPath(outFilename);
@@ -675,7 +795,14 @@ bool GameManager::ExtractZipContents(struct zip *z, const Path &dest, const ZipF
 		if (!isDir && fileAllowed(fn)) {
 			struct zip_stat zstat;
 			if (zip_stat_index(z, i, 0, &zstat) >= 0) {
-				allBytes += zstat.size;
+				// Guard against zip bombs: the total declared size must not
+				// exceed the limit. Check before adding to avoid overflow.
+				if ((int64_t)zstat.size > maxTotalSize || allBytes > maxTotalSize - (int64_t)zstat.size) {
+					ERROR_LOG(Log::HLE, "Bailing: zip contents too large (%d bytes), limit %d", (int)allBytes, (int)maxTotalSize);
+					SetInstallError(I18NCat::SYSTEM, "Too large");
+					goto bail;
+				}
+				allBytes += (int64_t)zstat.size;
 			}
 		}
 		g_OSD.SetProgressBar("install", di->T("Installing..."), 0.0f, info.numFiles, (i + 1) * 0.1f, 0.1f);
@@ -684,9 +811,12 @@ bool GameManager::ExtractZipContents(struct zip *z, const Path &dest, const ZipF
 	INFO_LOG(Log::HLE, "Created %d directories", (int)createdDirs.size());
 
 	// Now, loop through again in a second pass, writing files.
-	std::vector<Path> createdFiles;
 	for (int i = 0; i < info.numFiles; i++) {
 		const char *fn = zip_get_name(z, i, 0);
+		if (!fn) {
+			// zip_get_name() returns NULL on a corrupted central directory entry.
+			continue;
+		}
 		// Note that we do NOT write files that are not in a directory, to avoid random
 		// README files etc. (unless allowRoot is true.)
 		if (fileAllowed(fn) && strlen(fn) > (size_t)info.stripChars) {
@@ -697,7 +827,7 @@ bool GameManager::ExtractZipContents(struct zip *z, const Path &dest, const ZipF
 			if (isDir)
 				continue;
 
-			if (!ExtractFile(z, i, outFilename, &bytesCopied, allBytes)) {
+			if (!ExtractFile(z, i, outFilename, &bytesCopied, allBytes, maxTotalSize)) {
 				ERROR_LOG(Log::HLE, "Bailing: Failed to extract file: %s -> %s", zippedName.c_str(), outFilename.c_str());
 				goto bail;
 			} else {
@@ -719,7 +849,7 @@ bail:
 	for (auto const &iter : createdDirs) {
 		File::DeleteDir(iter);
 	}
-	SetInstallError(sy->T("Storage full"));
+	SetInstallError(I18NCat::SYSTEM, "Storage full");
 	return false;
 }
 
@@ -727,7 +857,6 @@ bool GameManager::InstallMemstickZip(const Path &zipfile, const Path &dest, cons
 	size_t allBytes = 0;
 	size_t bytesCopied = 0;
 
-	auto sy = GetI18NCategory(I18NCat::SYSTEM);
 
 	// Not using File::Copy() so we can report progress.
 	FILE *inf = File::OpenCFile(zipfile, "rb");
@@ -737,7 +866,7 @@ bool GameManager::InstallMemstickZip(const Path &zipfile, const Path &dest, cons
 	allBytes = (size_t)File::GetFileSize(inf);
 	FILE *outf = File::OpenCFile(dest, "wb");
 	if (!outf) {
-		SetInstallError(sy->T("Storage full"));
+		SetInstallError(I18NCat::SYSTEM, "Storage full");
 		fclose(inf);
 		return false;
 	}
@@ -764,7 +893,7 @@ bool GameManager::InstallMemstickZip(const Path &zipfile, const Path &dest, cons
 	if (bytesCopied < allBytes) {
 		File::Delete(dest);
 		g_OSD.RemoveProgressBar("install", false, 0.5f);
-		SetInstallError(sy->T("Storage full"));
+		SetInstallError(I18NCat::SYSTEM, "Storage full");
 		return false;
 	}
 
@@ -777,8 +906,14 @@ bool GameManager::InstallMemstickZip(const Path &zipfile, const Path &dest, cons
 
 bool GameManager::InstallZippedISO(struct zip *z, int isoFileIndex, const Path &destDir) {
 	// Let's place the output file in the currently selected Games directory.
-	std::string fn = zip_get_name(z, isoFileIndex, 0);
-	size_t nameOffset = fn.rfind('/');
+	const char *fnPtr = zip_get_name(z, isoFileIndex, 0);
+	if (!fnPtr) {
+		// zip_get_name() returns NULL on a corrupted central directory entry.
+		return false;
+	}
+	std::string fn = fnPtr;
+	// Zips made on Windows can use either separator.
+	size_t nameOffset = fn.find_last_of("/\\");
 	if (nameOffset == std::string::npos) {
 		nameOffset = 0;
 	} else {
@@ -786,6 +921,7 @@ bool GameManager::InstallZippedISO(struct zip *z, int isoFileIndex, const Path &
 	}
 	size_t allBytes = 1;
 	struct zip_stat zstat;
+	zip_stat_init(&zstat);
 	if (zip_stat_index(z, isoFileIndex, 0, &zstat) >= 0) {
 		allBytes += zstat.size;
 	}
@@ -799,13 +935,20 @@ bool GameManager::InstallZippedISO(struct zip *z, int isoFileIndex, const Path &
 		name = name.substr(2);
 	}
 
+	// The name is used as a filename in the destination, so mustn't be able to point outside it.
+	if (!IsSafePathComponent(name)) {
+		ERROR_LOG(Log::IO, "Bad ISO filename in zip: '%s'", fn.c_str());
+		SetInstallError(I18NCat::INSTALLZIP, "Zip archive corrupt");
+		return false;
+	}
+
 	Path outputISOFilename = destDir;
 	if (outputISOFilename.empty()) {
 		outputISOFilename = Path(g_Config.currentDirectory);
 	}
 	outputISOFilename = outputISOFilename / name;
 
-	size_t bytesCopied = 0;
+	int64_t bytesCopied = 0;
 	bool success = false;
 	auto di = GetI18NCategory(I18NCat::DIALOG);
 	g_OSD.SetProgressBar("install", di->T("Installing..."), 0.0f, 0.0f, 0.0f, 0.1f);
@@ -817,8 +960,51 @@ bool GameManager::InstallZippedISO(struct zip *z, int isoFileIndex, const Path &
 
 	installProgress_ = 1.0f;
 	InstallDone();
-	ResetInstallError();
-	return true;
+	if (success) {
+		ResetInstallError();
+	} else {
+		SetInstallError(I18NCat::INSTALLZIP, "Installation failed");
+	}
+	return success;
+}
+
+bool GameManager::InstallZippedPS1Disc(struct zip *z, const std::vector<std::string> &files, const Path &destDir) {
+	Path dir = destDir.empty() ? Path(g_Config.currentDirectory) : destDir;
+	dir = PS1DiscInstallDir(dir, files);
+
+	int64_t allBytes = 1;
+	std::vector<zip_int64_t> indices;
+	for (const std::string &file : files) {
+		const zip_int64_t index = zip_name_locate(z, file.c_str(), 0);
+		zip_stat_t zstat;
+		zip_stat_init(&zstat);
+		if (index < 0 || zip_stat_index(z, index, 0, &zstat) < 0) {
+			SetInstallError(I18NCat::INSTALLZIP, "Zip archive corrupt");
+			return false;
+		}
+		allBytes += zstat.size;
+		indices.push_back(index);
+	}
+
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+	g_OSD.SetProgressBar("install", di->T("Installing..."), 0.0f, 0.0f, 0.0f, 0.1f);
+	int64_t bytesCopied = 0;
+	bool success = true;
+	std::vector<Path> written;
+	for (size_t i = 0; i < files.size() && success; i++) {
+		const Path outFile = dir / Path(files[i]).GetFilename();
+		success = ExtractFile(z, (int)indices[i], outFile, &bytesCopied, allBytes);
+		written.push_back(outFile);
+	}
+	if (!success) {
+		for (const Path &file : written) {
+			File::Delete(file);
+		}
+	} else {
+		INFO_LOG(Log::IO, "Unzipped PS1 disc to '%s'", dir.c_str());
+	}
+	// The caller finishes the install.
+	return success;
 }
 
 bool GameManager::InstallZipOnThread(ZipFileTask task) {
@@ -828,6 +1014,69 @@ bool GameManager::InstallZipOnThread(ZipFileTask task) {
 
 	installThread_ = std::thread([this, task]() {
 		InstallZipContents(task);
+	});
+	return true;
+}
+
+// Installing a game update from a .pkg. Unlike a zip there's nothing to guess about - the
+// package says which disc it patches, and that decides the destination folder.
+void GameManager::InstallPkgContents(Path pkgPath, bool deleteAfter) {
+	SetCurrentThreadName("InstallPkgContents");
+
+	AndroidJNIThreadContext context;  // Destructor detaches.
+
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+
+	g_OSD.SetProgressBar("install", di->T("Installing..."), 0.0f, 1.0f, 0.0f, 0.1f);
+
+	bool success = false;
+	std::string error;
+	std::unique_ptr<FileLoader> loader(ConstructFileLoader(pkgPath));
+	PkgReader reader;
+	if (!loader || !reader.Open(loader.get(), &error)) {
+		ERROR_LOG(Log::HLE, "PKG install failed: %s", error.c_str());
+		SetInstallError(I18NCat::INSTALLZIP, "This PKG file isn't a PSP game update");
+	} else if (!reader.Info().isGameUpdate) {
+		SetInstallError(I18NCat::INSTALLZIP, "This PKG file isn't a PSP game update");
+	} else {
+		const Path destination = GetSysDirectory(DIRECTORY_GAME) / reader.Info().discId;
+		success = InstallPkg(reader, destination, [this](float progress) {
+			installProgress_ = progress;
+			auto di = GetI18NCategory(I18NCat::DIALOG);
+			g_OSD.SetProgressBar("install", di->T("Installing..."), 0.0f, 1.0f, installProgress_, 0.1f);
+		}, &error);
+		if (!success) {
+			ERROR_LOG(Log::HLE, "PKG install failed: %s", error.c_str());
+			SetInstallError(I18NCat::INSTALLZIP, "Failed to install the game update");
+		}
+	}
+
+	// Close the package before anything tries to delete it.
+	loader.reset();
+
+	if (deleteAfter && success) {
+		if (System_GetPropertyBool(SYSPROP_HAS_TRASH_BIN)) {
+			System_MoveToTrash(pkgPath);
+		} else {
+			File::Delete(pkgPath);
+		}
+	}
+
+	g_OSD.RemoveProgressBar("install", success, 0.5f);
+	installProgress_ = 1.0f;
+	InstallDone();
+	if (success) {
+		ResetInstallError();
+	}
+}
+
+bool GameManager::InstallPkgOnThread(const Path &pkgPath, bool deleteAfter) {
+	if (InstallInProgress() || installDonePending_) {
+		return false;
+	}
+
+	installThread_ = std::thread([this, pkgPath, deleteAfter]() {
+		InstallPkgContents(pkgPath, deleteAfter);
 	});
 	return true;
 }
@@ -848,7 +1097,7 @@ bool GameManager::UninstallGameOnThread(const std::string &name) {
 
 void GameManager::ResetInstallError() {
 	if (!InstallInProgress()) {
-		installError_.clear();
+		installErrorKey_ = nullptr;
 	}
 }
 

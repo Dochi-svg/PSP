@@ -39,6 +39,38 @@ struct WebSocketClientInfo {
 	std::string name;
 	std::string version;
 	std::map<std::string, bool> disallowed;
+	// Whether to send a "deferred" event for requests that only finish later. Off by default,
+	// and it has to stay that way: an extra message would break a client that correlates purely
+	// by ticket, or one that waits for the bare event name a resume or a button press answers
+	// with. See client.config.set.
+	bool acknowledgeDeferred = false;
+};
+
+// Sent, if the client asked for it, when a handler accepted a request but arranged to finish it
+// later - a resume, a step, a button held for some frames. Deliberately not named after the
+// request: the event that reports the actual outcome uses that name, and for input.buttons.press
+// it carries the same ticket too, so anything less distinct would be impossible to tell apart.
+struct DebuggerDeferredEvent {
+	DebuggerDeferredEvent(const char *n, const JsonGet data) : name(n) {
+		const JsonNode *value = data ? data.get("ticket") : nullptr;
+		if (value)
+			ticketRaw = json_stringify(value);
+	}
+
+	const char *name;
+	std::string ticketRaw;
+
+	operator std::string() const {
+		JsonWriter j;
+		j.begin();
+		j.writeString("event", "deferred");
+		j.writeString("for", name);
+		if (!ticketRaw.empty()) {
+			j.writeRaw("ticket", ticketRaw);
+		}
+		j.end();
+		return j.str();
+	}
 };
 
 struct DebuggerErrorEvent {
@@ -94,6 +126,9 @@ struct DebuggerRequest {
 
 	bool HasParam(const char *name, bool ignoreNull = false);
 	bool ParamU32(const char *name, uint32_t *out, bool allowFloatBits = false, DebuggerParamType type = DebuggerParamType::REQUIRED);
+	// For quantities that don't fit in 32 bits, like emulated microseconds - JSON numbers are
+	// doubles anyway, which is exact well past any plausible session length.
+	bool ParamF64(const char *name, double *out, DebuggerParamType type = DebuggerParamType::REQUIRED);
 	bool ParamBool(const char *name, bool *out, DebuggerParamType type = DebuggerParamType::REQUIRED);
 	bool ParamString(const char *name, std::string *out, DebuggerParamType type = DebuggerParamType::REQUIRED);
 
@@ -101,11 +136,22 @@ struct DebuggerRequest {
 	void Flush();
 	bool Finish();
 
+	// For a handler that answers later with a message carrying the request's ticket, rather than
+	// a ticketless broadcast. That message is then the request's one reply, so no deferred event
+	// is sent for it.
+	void ReplyLater() {
+		replyLater_ = true;
+	}
+	bool RepliesLater() const {
+		return replyLater_;
+	}
+
 private:
 	JsonWriter writer_;
 	bool responseBegun_ = false;
 	bool responseSent_ = false;
 	bool responsePartial_ = false;
+	bool replyLater_ = false;
 };
 
 class DebuggerSubscriber {

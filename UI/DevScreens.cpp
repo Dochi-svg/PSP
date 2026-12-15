@@ -33,6 +33,7 @@
 #include "Common/Audio/AudioBackend.h"
 
 #include "Common/File/AndroidStorage.h"
+#include "Common/File/DirListing.h"
 #include "Common/Data/Text/I18n.h"
 #include "Common/Data/Text/Parsers.h"
 #include "Common/Data/Encoding/Utf8.h"
@@ -43,6 +44,8 @@
 #include "Common/UI/ViewGroup.h"
 #include "Common/UI/UI.h"
 #include "Common/UI/IconCache.h"
+#include "Common/UI/ScreenManager.h"
+#include "Common/Render/DrawBuffer.h"
 #include "Common/Render/Text/draw_text.h"
 #include "Common/Profiler/Profiler.h"
 
@@ -50,6 +53,7 @@
 #include "Common/CPUDetect.h"
 #include "Common/StringUtils.h"
 #include "Common/GPU/ShaderWriter.h"
+#include "Common/VR/PPSSPPVR.h"
 
 #include "Core/WebServer.h"
 #include "Core/MemMap.h"
@@ -57,6 +61,7 @@
 #include "Core/ConfigValues.h"
 #include "Core/System.h"
 #include "Core/Reporting.h"
+#include "Core/RetroAchievements.h"
 #include "Core/CoreParameter.h"
 #include "Core/HLE/sceKernel.h"  // GPI/GPO
 #include "Core/MIPS/MIPSTables.h"
@@ -66,14 +71,19 @@
 #include "GPU/Debugger/Record.h"
 #include "GPU/GPUCommon.h"
 #include "GPU/GPUState.h"
+
+// These two are for pipeline analysis, maybe should move elsewhere.
+#include "GPU/Vulkan/PipelineManagerVulkan.h"
+#include "GPU/Vulkan/GPU_Vulkan.h"
 #include "UI/BaseScreens.h"
 #include "UI/DevScreens.h"
 #include "UI/MainScreen.h"
 #include "UI/EmuScreen.h"
 #include "UI/OnScreenDisplay.h"
 #include "UI/ControlMappingScreen.h"
-#include "UI/DeveloperToolsScreen.h"
+#include "UI/GameSettingsScreen.h"
 #include "UI/JitCompareScreen.h"
+#include "UI/ShareFiles.h"
 #include "android/jni/app-android.h"
 
 
@@ -91,37 +101,152 @@ static const char *g_debugOverlayList[] = {
 	"Debug stats",
 	"Draw Frametimes Graph",
 	"Frame timing",
-#ifdef USE_PROFILER
 	"Frame profile",
-#endif
 	"Control Debug",
 	"Audio Debug",
 	"GPU Profile",
 	"GPU Allocator Viewer",
 	"Framebuffer list",
+	"JIT stats",
 };
 
 void AddOverlayList(UI::ViewGroup *items, ScreenManager *screenManager) {
 	using namespace UI;
 	auto dev = GetI18NCategory(I18NCat::DEVELOPER);
-	int numOverlays = ARRAY_SIZE(g_debugOverlayList);
+	static_assert(ARRAY_SIZE(g_debugOverlayList) == (int)DebugOverlay::JIT_STATS + 1, "g_debugOverlayList must match DebugOverlay");
+	PopupMultiChoice *choice = items->Add(new PopupMultiChoice((int *)&g_Config.iDebugOverlay, dev->T("Debug overlay"), g_debugOverlayList, 0, ARRAY_SIZE(g_debugOverlayList), I18NCat::DEVELOPER, screenManager));
 	if (!(g_Config.iGPUBackend == (int)GPUBackend::VULKAN || g_Config.iGPUBackend == (int)GPUBackend::OPENGL)) {
-		numOverlays -= 2;  // skip the last 2.
+		choice->HideChoice((int)DebugOverlay::GPU_PROFILE);
+		choice->HideChoice((int)DebugOverlay::GPU_ALLOCATOR);
 	}
-	items->Add(new PopupMultiChoice((int *)&g_Config.iDebugOverlay, dev->T("Debug overlay"), g_debugOverlayList, 0, numOverlays, I18NCat::DEVELOPER, screenManager));
+}
+
+// Zipped, so apps that only take known file types accept it. The zip import recognizes it too.
+static void ShareFrameDump(const Path &dumpPath) {
+	std::string name = dumpPath.GetFilename();
+	if (endsWithNoCase(name, ".ppdmp")) {
+		name.resize(name.size() - strlen(".ppdmp"));
+	}
+	if (!ShareFilesAsZip(name, { { dumpPath, "" } })) {
+		auto sy = GetI18NCategory(I18NCat::SYSTEM);
+		g_OSD.Show(OSDType::MESSAGE_ERROR, sy->T("Failed"));
+	}
+}
+
+static bool CopyFileContents(const Path &src, const Path &dest) {
+	FILE *in = File::OpenCFile(src, "rb");
+	if (!in) {
+		return false;
+	}
+	// Content URIs can be written but not created this way, so this works on a document the picker made.
+	FILE *out = File::OpenCFile(dest, "wb");
+	if (!out) {
+		fclose(in);
+		return false;
+	}
+	bool success = true;
+	char buffer[65536];
+	size_t count;
+	while ((count = fread(buffer, 1, sizeof(buffer), in)) > 0) {
+		if (fwrite(buffer, 1, count, out) != count) {
+			success = false;
+			break;
+		}
+	}
+	if (ferror(in)) {
+		success = false;
+	}
+	fclose(in);
+	if (fclose(out) != 0) {
+		success = false;
+	}
+	return success;
+}
+
+static bool CanSaveFileAs() {
+#if PPSSPP_PLATFORM(ANDROID)
+	return System_GetPropertyBool(SYSPROP_HAS_FILE_BROWSER);
+#else
+	return false;
+#endif
+}
+
+// Where a dump can't be shown in its folder: share it, save it somewhere the user picks, or neither.
+class FrameDumpPopupScreen : public UI::PopupScreen {
+public:
+	FrameDumpPopupScreen(const Path &dumpPath) : PopupScreen(dumpPath.GetFilename()), dumpPath_(dumpPath) {}
+	const char *tag() const override { return "FrameDumpPopup"; }
+
+protected:
+	bool ShowButtons() const override { return false; }
+	void CreatePopupContents(UI::ViewGroup *parent) override {
+		using namespace UI;
+		auto di = GetI18NCategory(I18NCat::DIALOG);
+		auto pa = GetI18NCategory(I18NCat::PAUSE);
+		if (CanShareFiles()) {
+			parent->Add(new Choice(di->T("Share"), ImageID("I_SHARE")))->OnClick.Add([this](UI::EventParams &e) {
+				ShareFrameDump(dumpPath_);
+				TriggerFinish(DR_OK);
+			});
+		}
+		if (CanSaveFileAs()) {
+			parent->Add(new Choice(di->T("Save"), ImageID("I_FILE_SAVE")))->OnClick.Add([this, di](UI::EventParams &e) {
+				// Stays open until the picker answers, since the answer is dropped once the screen is gone.
+				System_BrowseForFileSave(GetRequesterToken(), di->T("Save"), dumpPath_.GetFilename(), BrowseFileType::ANY, [this](std::string_view value, int) {
+					auto sy = GetI18NCategory(I18NCat::SYSTEM);
+					const Path dest(value);
+					if (CopyFileContents(dumpPath_, dest)) {
+						// A picked document's URI ends in an ID, so ask for its name.
+						File::FileInfo info;
+						std::string name = dumpPath_.GetFilename();
+						if (File::GetFileInfo(dest, &info) && !info.name.empty()) {
+							name = info.name;
+						}
+						g_OSD.Show(OSDType::MESSAGE_SUCCESS, name);
+					} else {
+						g_OSD.Show(OSDType::MESSAGE_ERROR, sy->T("Failed"));
+					}
+					TriggerFinish(DR_OK);
+				});
+			});
+		}
+		parent->Add(new Choice(pa->T("Continue")))->OnClick.Add([this](UI::EventParams &e) {
+			TriggerFinish(DR_CANCEL);
+		});
+	}
+
+private:
+	Path dumpPath_;
+};
+
+extern ScreenManager *g_screenManager;
+
+void OnFrameDumpCreated(const Path &dumpPath, bool openNow) {
+	NOTICE_LOG(Log::System, "Frame dump created at '%s'", dumpPath.c_str());
+	std::function<void()> open;
+	if (System_GetPropertyBool(SYSPROP_CAN_SHOW_FILE)) {
+		open = [dumpPath]() { System_ShowFileInFolder(dumpPath); };
+	} else if (CanShareFiles() || CanSaveFileAs()) {
+		open = [dumpPath]() { g_screenManager->push(new FrameDumpPopupScreen(dumpPath)); };
+	}
+	g_OSD.Show(OSDType::MESSAGE_SUCCESS, GetFriendlyPath(dumpPath), 7.0f, "framedump");
+	if (!open) {
+		return;
+	}
+	if (openNow) {
+		// The recorder calls back on the emulation thread.
+		System_RunOnMainThread(open);
+	} else {
+		g_OSD.SetClickCallback("framedump", open);
+	}
 }
 
 void SaveFrameDump() {
-	if (!gpuDebug) {
+	if (!gpu) {
 		return;
 	}
-	gpuDebug->GetRecorder()->RecordNextFrame([](const Path &dumpPath) {
-		NOTICE_LOG(Log::System, "Frame dump created at '%s'", dumpPath.c_str());
-		if (System_GetPropertyBool(SYSPROP_CAN_SHOW_FILE)) {
-			System_ShowFileInFolder(dumpPath);
-		} else {
-			g_OSD.Show(OSDType::MESSAGE_SUCCESS, GetFriendlyPath(dumpPath), 7.0f);
-		}
+	gpu->GetRecorder()->RecordNextFrame([](const Path &dumpPath) {
+		OnFrameDumpCreated(dumpPath, true);
 	});
 }
 
@@ -145,12 +270,18 @@ void DevMenuScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		screenManager()->push(new LogConfigScreen());
 	});
 
-	items->Add(new Choice(dev->T("Debugger")))->OnClick.Add([](UI::EventParams &e) {
+	if (PSP_CoreParameter().fileType != IdentifiedFileType::PPSSPP_GE_DUMP) {
+		items->Add(new Choice(dev->T("Create frame dump")))->OnClick.Add([](UI::EventParams &e) {
+			SaveFrameDump();
+		});
+	}
+
+	items->Add(new Choice(dev->T("Debugger"), ImageID("I_DEBUGGER")))->OnClick.Add([](UI::EventParams &e) {
 		g_Config.bShowImDebugger = !g_Config.bShowImDebugger;
 	});
 
 	if (WebServerRunning(WebServerFlags::DEBUGGER)) {
-		items->Add(new Choice(dev->T("Remote debugger")))->OnClick.Add([](UI::EventParams &e) {
+		items->Add(new Choice(dev->T("Remote debugger"), ImageID("I_NETWORK")))->OnClick.Add([](UI::EventParams &e) {
 			int port = g_Config.iRemoteISOPort;  // Also used for serving a local remote debugger.
 			if (g_Config.bRemoteDebuggerLocal) {
 				// TODO: Need to modify this URL to add /cpu when we upgrade to the latest version of the web debugger.
@@ -163,15 +294,31 @@ void DevMenuScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		});
 	}
 
-	items->Add(new Choice(sy->T("Developer Tools")))->OnClick.Handle(this, &DevMenuScreen::OnDeveloperTools);
+	items->Add(new Choice(sy->T("Developer Tools")))->OnClick.Add([this](UI::EventParams &e) {
+		UpdateUIState(UISTATE_PAUSEMENU);
+		GameSettingsScreen *settings = new GameSettingsScreen(gamePath_);
+		settings->OpenDeveloperTools();
+		screenManager()->push(settings);
+	});
 
 	// Debug overlay
 	AddOverlayList(items, screenManager());
 
-	items->Add(new Choice(dev->T("Jit Compare")))->OnClick.Handle(this, &DevMenuScreen::OnJitCompare);
-	items->Add(new Choice(dev->T("Shader Viewer")))->OnClick.Handle(this, &DevMenuScreen::OnShaderView);
+	items->Add(new Choice(dev->T("Jit Compare")))->OnClick.Add([this](UI::EventParams &e) {
+		UpdateUIState(UISTATE_PAUSEMENU);
+		screenManager()->push(new JitCompareScreen());
+	});
+	items->Add(new Choice(dev->T("Shader Viewer")))->OnClick.Add([this](UI::EventParams &e) {
+		UpdateUIState(UISTATE_PAUSEMENU);
+		if (gpu)  // Avoid crashing if chosen while the game is being loaded.
+			screenManager()->push(new ShaderListScreen());
+	});
 
 	items->Add(new Choice(dev->T("Toggle Freeze")))->OnClick.Add([](UI::EventParams &e) {
+		// Freezing restores a savestate every frame, so it's not allowed in hardcore mode.
+		if (Achievements::WarnUserIfHardcoreModeActive(false)) {
+			return;
+		}
 		if (PSP_CoreParameter().frozen) {
 			PSP_CoreParameter().frozen = false;
 		} else {
@@ -179,17 +326,13 @@ void DevMenuScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		}
 	});
 
-	items->Add(new Choice(dev->T("Reset limited logging")))->OnClick.Handle(this, &DevMenuScreen::OnResetLimitedLogging);
-
-	items->Add(new Choice(dev->T("GPI/GPO switches/LEDs")))->OnClick.Add([=](UI::EventParams &e) {
-		screenManager()->push(new GPIGPOScreen(dev->T("GPI/GPO switches/LEDs")));
+	items->Add(new Choice(dev->T("Reset limited logging")))->OnClick.Add([](UI::EventParams &e) {
+		Reporting::ResetCounts();
 	});
 
-	if (PSP_CoreParameter().fileType != IdentifiedFileType::PPSSPP_GE_DUMP) {
-		items->Add(new Choice(dev->T("Create frame dump")))->OnClick.Add([](UI::EventParams &e) {
-			SaveFrameDump();
-		});
-	}
+	items->Add(new Choice(dev->T("GPI/GPO switches/LEDs")))->OnClick.Add([this, dev](UI::EventParams &e) {
+		screenManager()->push(new GPIGPOScreen(dev->T("GPI/GPO switches/LEDs")));
+	});
 
 	// This one is not very useful these days, and only really on desktop. Hide it on other platforms.
 	if (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_DESKTOP) {
@@ -198,30 +341,32 @@ void DevMenuScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		});
 	}
 
+	items->Add(new Choice(dev->T("Compatibility flags")))->OnClick.Add([this](UI::EventParams &e) {
+		auto dev = GetI18NCategory(I18NCat::DEVELOPER);
+		auto di = GetI18NCategory(I18NCat::DIALOG);
+		std::string activeFlags = PSP_CoreParameter().compat.GetActiveFlagsString();
+		std::string compatText = join(di->T("Enabled"), "\n");
+		compatText += activeFlags.empty() ? "None" : activeFlags;
+		compatText += "\n\n";
+		std::string ignored = g_Config.sIgnoreCompatSettings;
+		compatText += join(di->T("Ignored"), ":");
+		if (ignored.empty()) {
+			compatText += " None";
+		} else {
+			compatText += "\n" + ignored;
+		}
+		compatText += "\n\n";
+		compatText += "Loaded files: ";
+		for (const auto &file : PSP_CoreParameter().compat.filesLoaded()) {
+			compatText += "\n" + file;
+		}
+		screenManager()->push(new MessagePopupScreen(dev->T("Compatibility flags"), compatText, di->T("OK"), ""));
+	});
+
 	scroll->Add(items);
 	parent->Add(scroll);
 
 	g_logManager.EnableOutput(LogOutput::RingBuffer);
-}
-
-void DevMenuScreen::OnResetLimitedLogging(UI::EventParams &e) {
-	Reporting::ResetCounts();
-}
-
-void DevMenuScreen::OnDeveloperTools(UI::EventParams &e) {
-	UpdateUIState(UISTATE_PAUSEMENU);
-	screenManager()->push(new DeveloperToolsScreen(gamePath_));
-}
-
-void DevMenuScreen::OnJitCompare(UI::EventParams &e) {
-	UpdateUIState(UISTATE_PAUSEMENU);
-	screenManager()->push(new JitCompareScreen());
-}
-
-void DevMenuScreen::OnShaderView(UI::EventParams &e) {
-	UpdateUIState(UISTATE_PAUSEMENU);
-	if (gpu)  // Avoid crashing if chosen while the game is being loaded.
-		screenManager()->push(new ShaderListScreen());
 }
 
 void DevMenuScreen::dialogFinished(const Screen *dialog, DialogResult result) {
@@ -285,7 +430,7 @@ std::string_view LogConfigScreen::GetTitle() const {
 	return dev->T("Logging Channels");
 }
 
-void LogConfigScreen::CreateSettingsViews(UI::ViewGroup *parent) {
+void LogConfigScreen::CreateSettingsViews(UI::ViewGroup *parent, bool inPopup) {
 	using namespace UI;
 
 	auto di = GetI18NCategory(I18NCat::DIALOG);
@@ -425,16 +570,16 @@ void JitDebugScreen::CreateViews() {
 	vert->SetSpacing(0);
 
 	LinearLayout *topbar = new LinearLayout(ORIENT_HORIZONTAL);
-	topbar->Add(new Choice(ImageID("I_NAVIGATE_BACK")))->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
+	topbar->Add(new Choice(ImageID("I_CHEVRON_LEFT")))->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
 	topbar->Add(new Choice(di->T("Disable All")))->OnClick.Handle(this, &JitDebugScreen::OnDisableAll);
 	topbar->Add(new Choice(di->T("Enable All")))->OnClick.Handle(this, &JitDebugScreen::OnEnableAll);
 
 	vert->Add(topbar);
-	vert->Add(new ItemHeader(dev->T("Disabled JIT functionality")));
+	ChoiceGroup *disabledFlags = vert->Add(new ChoiceGroupList())->Add(new ChoiceGroup(dev->T("Disabled JIT functionality")));
 
 	for (auto flag : jitDisableFlags) {
 		// Do not add translation of these.
-		vert->Add(new BitCheckBox(&g_Config.uJitDisableFlags, (uint32_t)flag.flag, flag.name));
+		disabledFlags->Add(new BitCheckBox(&g_Config.uJitDisableFlags, (uint32_t)flag.flag, flag.name));
 	}
 }
 
@@ -460,10 +605,9 @@ int ShaderListScreen::ListShaders(DebugShaderType shaderType, UI::LinearLayout *
 	return count;
 }
 
-struct { DebugShaderType type; const char *name; } shaderTypes[] = {
+static constexpr struct { DebugShaderType type; const char *name; } shaderTypes[] = {
 	{ SHADER_TYPE_VERTEX, "Vertex" },
 	{ SHADER_TYPE_FRAGMENT, "Fragment" },
-	{ SHADER_TYPE_GEOMETRY, "Geometry" },
 	{ SHADER_TYPE_VERTEXLOADER, "VertexLoader" },
 	{ SHADER_TYPE_PIPELINE, "Pipeline" },
 	{ SHADER_TYPE_TEXTURE, "Texture" },
@@ -476,11 +620,71 @@ void ShaderListScreen::CreateTabs() {
 	for (size_t i = 0; i < ARRAY_SIZE(shaderTypes); i++) {
 		int count = (int)gpu->DebugGetShaderIDs(shaderTypes[i].type).size();
 		AddTab(shaderTypes[i].name, StringFromFormat("%s (%d)", shaderTypes[i].name, count), [this, i](UI::LinearLayout *tabContent) {
+			if (g_Config.iGPUBackend == (int)GPUBackend::VULKAN && shaderTypes[i].type == SHADER_TYPE_PIPELINE) {
+				CollapsibleSection *pipelineAnalysisSection = tabContent->Add(new CollapsibleSection("Pipeline Analysis"));
+				AddPipelineAnalysis(pipelineAnalysisSection);
+				pipelineAnalysisSection->SetOpen(false);
+			}
+
 			LinearLayout *shaderList = new LinearLayoutList(ORIENT_VERTICAL, new LayoutParams(FILL_PARENT, WRAP_CONTENT));
 			int count = ListShaders(shaderTypes[i].type, shaderList);
 			tabContent->Add(shaderList);
 		});
 	}
+}
+
+const bool IsSameExceptForShaders(const VulkanPipelineKey &a, const VulkanPipelineKey &b) {
+	return a.useHWTransform == b.useHWTransform && a.raster == b.raster && a.vtxFmtId == b.vtxFmtId;
+}
+
+const bool IsSameExceptForVertexFormat(const VulkanPipelineKey &a, const VulkanPipelineKey &b) {
+	return a.useHWTransform == b.useHWTransform && a.raster == b.raster && a.vid == b.vid && a.fid == b.fid;
+}
+
+void ShaderListScreen::AddPipelineAnalysis(UI::LinearLayout *tabContent) {
+#if !PPSSPP_PLATFORM(UWP)
+	GPU_Vulkan *vgpu = dynamic_cast<GPU_Vulkan *>(gpu);
+	const PipelineManagerVulkan *pipelineManager = vgpu->GetPipelineManager();
+	// Collect all pipeline keys in a vector.
+	std::vector<VulkanPipelineKey> keys;
+	pipelineManager->GetPipelines().Iterate([&keys](const VulkanPipelineKey &key, VulkanPipeline *pipeline) {
+		keys.push_back(key);
+	});
+
+	using namespace UI;
+
+	// Now, see if there are two pipelines that are identical except for the shader IDs. If so, we may be able to
+	// merge them by making the shaders a bit more "uber".
+	for (size_t i = 0; i < keys.size(); i++) {
+		std::string toBeMerged;
+		for (size_t j = i + 1; j < keys.size(); j++) {
+			const VulkanPipelineKey &keyA = keys[i];
+			const VulkanPipelineKey &keyB = keys[j];
+			if (IsSameExceptForShaders(keyA, keyB)) {
+				// Found a pair of pipelines that are identical except for the shaders.
+				if (keyA.vid != keyB.vid) {
+					toBeMerged += "VShader: " + keyA.vid.Description(false) + " vs " + keyB.vid.Description(false) + "\n";
+				}
+				if (keyA.fid != keyB.fid) {
+					toBeMerged += "FShader: " + keyA.fid.Description(false) + " vs " + keyB.fid.Description(false) + "\n";
+				}
+			}
+			if (IsSameExceptForVertexFormat(keyA, keyB)) {
+				if (keyA.vtxFmtId != 0 && keyB.vtxFmtId != 0 && keyA.vtxFmtId != keyB.vtxFmtId) {
+					DecVtxFormat fmtA;
+					DecVtxFormat fmtB;
+					fmtA.InitializeFromID(keyA.vtxFmtId);
+					fmtB.InitializeFromID(keyB.vtxFmtId);
+					toBeMerged += "VertexFmt: " + fmtA.ToString() + " vs " + fmtB.ToString() + "\n";
+				}
+			}
+		}
+		if (!toBeMerged.empty()) {
+			tabContent->Add(new UI::TextView(keys[i].GetDescription(SHADER_STRING_SHORT_DESC), FLAG_DYNAMIC_ASCII, true));
+			tabContent->Add(new UI::TextView(toBeMerged, FLAG_DYNAMIC_ASCII, true));
+		}
+	}
+#endif
 }
 
 void ShaderListScreen::OnShaderClick(UI::EventParams &e) {
@@ -494,14 +698,18 @@ void ShaderViewScreen::CreateViews() {
 	using namespace UI;
 
 	auto di = GetI18NCategory(I18NCat::DIALOG);
+	auto dev = GetI18NCategory(I18NCat::DEVELOPER);
 
 	LinearLayout *layout = new LinearLayout(ORIENT_VERTICAL);
 	root_ = layout;
 
 	LinearLayout *topbar = new LinearLayout(ORIENT_HORIZONTAL);
-	topbar->Add(new Choice(ImageID("I_NAVIGATE_BACK"), new LinearLayoutParams()))->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
+	topbar->Add(new Choice(ImageID("I_CHEVRON_LEFT"), new LinearLayoutParams()))->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
 	topbar->Add(new Choice(ImageID("I_FILE_COPY"), new LinearLayoutParams()))->OnClick.Add([this](UI::EventParams &e) {
 		System_CopyStringToClipboard(gpu->DebugGetShaderString(id_, type_, SHADER_STRING_SHORT_DESC));
+	});
+	topbar->Add(new Choice(dev->T("Copy source code"), ImageID("I_FILE_COPY"), new LinearLayoutParams()))->OnClick.Add([this](UI::EventParams &e) {
+		System_CopyStringToClipboard(gpu->DebugGetShaderString(id_, type_, SHADER_STRING_SOURCE_CODE));
 	});
 	topbar->Add(new TextView(gpu->DebugGetShaderString(id_, type_, SHADER_STRING_SHORT_DESC), FLAG_DYNAMIC_ASCII | FLAG_WRAP_TEXT, false));
 	layout->Add(topbar);
@@ -535,7 +743,12 @@ bool ShaderViewScreen::key(const KeyInput &ki) {
 const std::string framedumpsBaseUrl = "http://framedump.ppsspp.org/repro/";
 
 FrameDumpTestScreen::~FrameDumpTestScreen() {
-	g_DownloadManager.CancelAll();
+	if (listing_) {
+		listing_->Cancel();
+	}
+	if (dumpDownload_) {
+		dumpDownload_->Cancel();
+	}
 }
 
 void FrameDumpTestScreen::CreateTabs() {
@@ -544,31 +757,28 @@ void FrameDumpTestScreen::CreateTabs() {
 	auto di = GetI18NCategory(I18NCat::DIALOG);
 	auto dev = GetI18NCategory(I18NCat::DEVELOPER);
 
-	AddTab("General", dev->T("Dumps"), [this](UI::LinearLayout *parent) {
-		parent->Add(new ItemHeader("GE Frame Dumps"));
+	AddTab("General", di->T("Dumps"), [this](UI::LinearLayout *parent) {
+		ChoiceGroup *dumps = parent->Add(new ChoiceGroupList())->Add(new ChoiceGroup("GE Frame Dumps"));
 
 		for (auto &file : files_) {
 			std::string url = framedumpsBaseUrl + file;
-			Choice *c = parent->Add(new Choice(file));
+			Choice *c = dumps->Add(new Choice(file));
 			c->SetTag(url);
-			c->OnClick.Handle<FrameDumpTestScreen>(this, &FrameDumpTestScreen::OnLoadDump);
+			c->OnClick.Add([this, url = Path(url)](UI::EventParams &e) {
+				INFO_LOG(Log::Common, "Trying to launch '%s'", url.c_str());
+				// Our disc streaming functionality detects the URL and takes over and handles loading framedumps well,
+				// except for some reason the game ID.
+				// TODO: Fix that since it can be important for compat settings.
+				screenManager()->switchScreen(new EmuScreen(url));
+			});
 		}
 	});
 
 	EnsureTabs();
 }
 
-void FrameDumpTestScreen::OnLoadDump(UI::EventParams &params) {
-	Path url = Path(params.v->Tag());
-	INFO_LOG(Log::Common, "Trying to launch '%s'", url.c_str());
-	// Our disc streaming functionality detects the URL and takes over and handles loading framedumps well,
-	// except for some reason the game ID.
-	// TODO: Fix that since it can be important for compat settings.
-	screenManager()->switchScreen(new EmuScreen(url));
-}
-
 void FrameDumpTestScreen::update() {
-	UIScreen::update();
+	UITabbedBaseDialogScreen::update();
 
 	if (!listing_) {
 		const char *acceptMime = "text/html, */*; q=0.8";
@@ -605,7 +815,7 @@ void FrameDumpTestScreen::update() {
 	}
 }
 
-void TouchTestScreen::touch(const TouchInput &touch) {
+bool TouchTestScreen::touch(const TouchInput &touch) {
 	UIBaseDialogScreen::touch(touch);
 	if (touch.flags & TouchInputFlags::DOWN) {
 		bool found = false;
@@ -654,6 +864,7 @@ void TouchTestScreen::touch(const TouchInput &touch) {
 			WARN_LOG(Log::System, "Touch release without touch down");
 		}
 	}
+	return true;
 }
 
 // TODO: Move this screen out into its own file.
@@ -671,7 +882,7 @@ void TouchTestScreen::CreateViews() {
 	root_->Add(theTwo);
 
 #if !PPSSPP_PLATFORM(UWP)
-	static const char *renderingBackend[] = { "OpenGL", "(n/a)", "Direct3D 11", "Vulkan" };
+	static const char *renderingBackend[] = { "OpenGL", "(n/a)", "Direct3D 11", "Vulkan", "Metal" };
 	PopupMultiChoice *renderingBackendChoice = root_->Add(new PopupMultiChoice(&g_Config.iGPUBackend, gr->T("Backend"), renderingBackend, (int)GPUBackend::OPENGL, ARRAY_SIZE(renderingBackend), I18NCat::GRAPHICS, screenManager()));
 	renderingBackendChoice->OnChoice.Handle(this, &TouchTestScreen::OnRenderingBackend);
 
@@ -682,6 +893,8 @@ void TouchTestScreen::CreateViews() {
 		renderingBackendChoice->HideChoice((int)GPUBackend::DIRECT3D11);
 	if (!g_Config.IsBackendEnabled(GPUBackend::VULKAN))
 		renderingBackendChoice->HideChoice((int)GPUBackend::VULKAN);
+	if (!g_Config.IsBackendEnabled(GPUBackend::METAL))
+		renderingBackendChoice->HideChoice((int)GPUBackend::METAL);
 #endif
 
 #if PPSSPP_PLATFORM(ANDROID)
@@ -706,17 +919,17 @@ void TouchTestScreen::UpdateLogView() {
 }
 
 bool TouchTestScreen::key(const KeyInput &key) {
-	UIScreen::key(key);
+	UIBaseDialogScreen::key(key);
 	char buf[512];
 	snprintf(buf, sizeof(buf), "%s (%d) Device ID: %d [%s%s%s%s%s%s%s%s]", KeyMap::GetKeyName(key.keyCode).c_str(), key.keyCode, key.deviceId,
 		(key.flags & KeyInputFlags::IS_REPEAT) ? "REP " : "",
 		(key.flags & KeyInputFlags::UP) ? "UP " : "",
 		(key.flags & KeyInputFlags::DOWN) ? "DOWN " : "",
 		(key.flags & KeyInputFlags::CHAR) ? "CHAR " : "",
-		(key.flags & KeyInputFlags::MOD_CTRL) ? "CTRL " : "",
-		(key.flags & KeyInputFlags::MOD_SHIFT) ? "SHIFT " : "",
-		(key.flags & KeyInputFlags::MOD_ALT) ? "ALT " : "",
-		(key.flags & KeyInputFlags::MOD_META) ? "META " : "");
+		(key.flags & KeyInputFlags::ModCtrl) ? "CTRL " : "",
+		(key.flags & KeyInputFlags::ModShift) ? "SHIFT " : "",
+		(key.flags & KeyInputFlags::ModAlt) ? "ALT " : "",
+		(key.flags & KeyInputFlags::ModMeta) ? "META " : "");
 	keyEventLog_.push_back(buf);
 	UpdateLogView();
 	return true;
@@ -738,6 +951,8 @@ void TouchTestScreen::axis(const AxisInput &axis) {
 	}
 	UpdateLogView();
 }
+
+#undef DrawText
 
 void TouchTestScreen::DrawForeground(UIContext &dc) {
 	Bounds bounds = GetLayoutBounds(dc);
@@ -761,7 +976,7 @@ void TouchTestScreen::DrawForeground(UIContext &dc) {
 		if (touches_[i].id != -1) {
 			dc.Draw()->Circle(touches_[i].x, touches_[i].y, 100.0, 3.0, 80, 0.0f, 0xFFFFFFFF, 1.0);
 			snprintf(buffer, sizeof(buffer), "%0.1fx%0.1f", touches_[i].x, touches_[i].y);
-			dc.DrawText(buffer, touches_[i].x, touches_[i].y + (touches_[i].y > g_display.dp_yres - 100.0f ? -135.0f : 95.0f), 0xFFFFFFFF, ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
+			dc.DrawText(dc.GetTheme().uiFont, buffer, touches_[i].x, touches_[i].y + (touches_[i].y > g_display.dp_yres - 100.0f ? -135.0f : 95.0f), 0xFFFFFFFF, ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
 		}
 	}
 
@@ -782,7 +997,7 @@ void TouchTestScreen::DrawForeground(UIContext &dc) {
 		extra_debug);
 
 	// On Android, also add joystick debug data.
-	dc.DrawTextShadow(buffer, bounds.centerX(), bounds.y + 20.0f, 0xFFFFFFFF, FLAG_DYNAMIC_ASCII);
+	dc.DrawTextShadow(dc.GetTheme().uiFont, buffer, bounds.centerX(), bounds.y + 20.0f, 0xFFFFFFFF, FLAG_DYNAMIC_ASCII);
 	dc.Flush();
 }
 
@@ -807,9 +1022,180 @@ void TouchTestScreen::OnImmersiveModeChange(UI::EventParams &e) {
 
 void TouchTestScreen::OnRenderingBackend(UI::EventParams &e) {
 	g_Config.Save("GameSettingsScreen::RenderingBackend");
-	System_RestartApp("--touchscreentest");
+	System_RestartApp("--start-screen=touchscreentest");
 }
 
 void TouchTestScreen::OnRecreateActivity(UI::EventParams &e) {
 	RecreateActivity();
+}
+
+static const float kPi = 3.14159265f;
+
+static uint32_t RGB8(int r, int g, int b) {
+	return 0xFF000000 | (b << 16) | (g << 8) | r;
+}
+
+static uint32_t Gray8(int v) {
+	return RGB8(v, v, v);
+}
+
+// Fully saturated, full value. HSV is piecewise linear between multiples of 60 degrees, so a wheel
+// with vertices on those angles interpolates to what a texture would show.
+static uint32_t HueColor(float degrees) {
+	float h = fmodf(degrees, 360.0f) / 60.0f;
+	int sector = (int)h;
+	float f = h - sector;
+	float r = 0.0f, g = 0.0f, b = 0.0f;
+	switch (sector) {
+	case 0: r = 1.0f; g = f; break;
+	case 1: r = 1.0f - f; g = 1.0f; break;
+	case 2: g = 1.0f; b = f; break;
+	case 3: g = 1.0f - f; b = 1.0f; break;
+	case 4: r = f; b = 1.0f; break;
+	default: r = 1.0f; b = 1.0f - f; break;
+	}
+	return RGB8((int)(r * 255.0f + 0.5f), (int)(g * 255.0f + 0.5f), (int)(b * 255.0f + 0.5f));
+}
+
+class ColorTestView : public UI::View {
+public:
+	ColorTestView(UI::LayoutParams *layoutParams) : UI::View(layoutParams) {}
+	void Draw(UIContext &dc) override;
+	std::string DescribeText() const override { return std::string(T(I18NCat::DEVELOPER, "Color test")); }
+
+private:
+	struct Label {
+		std::string text;
+		float x;
+		float y;
+		uint32_t color;
+	};
+
+	static void HRamp(DrawBuffer *draw, float x, float y, float w, float h, uint32_t left, uint32_t right);
+	static void Steps(DrawBuffer *draw, std::vector<Label> &labels, float x, float y, float w, float h, int first, int step, int count);
+	static void Wheel(DrawBuffer *draw, float cx, float cy, float radius, uint32_t center);
+	static void GammaCheck(DrawBuffer *draw, std::vector<Label> &labels, float x, float y, float w, float h);
+};
+
+void ColorTestView::HRamp(DrawBuffer *draw, float x, float y, float w, float h, uint32_t left, uint32_t right) {
+	draw->V(x, y, left, 0.0f, 0.0f);
+	draw->V(x + w, y, right, 1.0f, 0.0f);
+	draw->V(x + w, y + h, right, 1.0f, 1.0f);
+	draw->V(x, y, left, 0.0f, 0.0f);
+	draw->V(x + w, y + h, right, 1.0f, 1.0f);
+	draw->V(x, y + h, left, 0.0f, 1.0f);
+}
+
+void ColorTestView::Steps(DrawBuffer *draw, std::vector<Label> &labels, float x, float y, float w, float h, int first, int step, int count) {
+	const float stepW = w / count;
+	for (int i = 0; i < count; i++) {
+		const int v = std::min(first + i * step, 255);
+		draw->Rect(x + i * stepW, y, stepW, h, Gray8(v));
+		labels.push_back({ StringFromFormat("%d", v), x + (i + 0.5f) * stepW, y + h * 0.5f, v < 128 ? 0xFFFFFFFF : 0xFF000000 });
+	}
+}
+
+void ColorTestView::Wheel(DrawBuffer *draw, float cx, float cy, float radius, uint32_t center) {
+	// A multiple of 6, so the 60 degree corners are vertices.
+	const int segments = 360;
+	for (int i = 0; i < segments; i++) {
+		const float a1 = i * (360.0f / segments);
+		const float a2 = (i + 1) * (360.0f / segments);
+		const float r1 = a1 * kPi / 180.0f;
+		const float r2 = a2 * kPi / 180.0f;
+		draw->V(cx, cy, center, 0.0f, 0.0f);
+		draw->V(cx + cosf(r1) * radius, cy - sinf(r1) * radius, HueColor(a1), 0.0f, 0.0f);
+		draw->V(cx + cosf(r2) * radius, cy - sinf(r2) * radius, HueColor(a2), 0.0f, 0.0f);
+	}
+}
+
+// Alternating black and white pixel rows average to 50% light. Blurred (by squinting, or resampling
+// like a VR compositor's), they match 188 when averaged in linear light, 128 when averaged as encoded.
+void ColorTestView::GammaCheck(DrawBuffer *draw, std::vector<Label> &labels, float x, float y, float w, float h) {
+	// The height of a pixel in UI coordinates. Not pixel_in_dps_y, which is the inverse.
+	const float px = (float)g_display.dp_yres / (float)g_display.pixel_yres;
+	const int firstRow = (int)ceilf(y / px);
+	const int lastRow = (int)floorf((y + h) / px);
+	for (int row = firstRow; row < lastRow; row++) {
+		draw->Rect(x, row * px, w, px, (row & 1) ? 0xFFFFFFFF : 0xFF000000);
+	}
+	const float patchW = w * 0.3f;
+	const float patchH = h * 0.5f;
+	const float patchY = y + (h - patchH) * 0.5f;
+	const int values[2] = { 128, 188 };
+	for (int i = 0; i < 2; i++) {
+		const float patchX = x + w * (i == 0 ? 0.15f : 0.55f);
+		draw->Rect(patchX, patchY, patchW, patchH, Gray8(values[i]));
+		labels.push_back({ StringFromFormat("%d", values[i]), patchX + patchW * 0.5f, patchY + patchH * 0.5f, values[i] < 160 ? 0xFFFFFFFF : 0xFF000000 });
+	}
+}
+
+void ColorTestView::Draw(UIContext &dc) {
+	using namespace UI;
+	const float margin = 8.0f;
+	const float x = bounds_.x + margin;
+	const float w = bounds_.w - margin * 2.0f;
+	const float headerH = 30.0f;
+	float y = bounds_.y + headerH;
+	const float h = bounds_.y2() - y - margin;
+
+	std::vector<Label> labels;
+	DrawBuffer *draw = dc.Draw();
+	dc.Flush();
+	dc.BeginNoTex();
+	draw->Rect(bounds_.x, bounds_.y, bounds_.w, bounds_.h, 0xFF000000);
+
+	// Smooth ramps.
+	const float rampH = h * 0.07f;
+	const uint32_t rampColors[4] = { RGB8(255, 0, 0), RGB8(0, 255, 0), RGB8(0, 0, 255), RGB8(255, 255, 255) };
+	for (uint32_t color : rampColors) {
+		HRamp(draw, x, y, w, rampH, 0xFF000000, color);
+		y += rampH + 2.0f;
+	}
+	y += margin;
+
+	// Steps: the whole range, then the ends, where crushed blacks and clipped whites show.
+	const float stepH = h * 0.075f;
+	Steps(draw, labels, x, y, w, stepH, 0, 16, 17);
+	y += stepH + 2.0f;
+	Steps(draw, labels, x, y, w * 0.5f - 1.0f, stepH, 0, 2, 16);
+	Steps(draw, labels, x + w * 0.5f + 1.0f, y, w * 0.5f - 1.0f, stepH, 225, 2, 16);
+	y += stepH + margin;
+
+	// Bars: white, the secondaries and primaries, black.
+	const uint32_t bars[8] = { RGB8(255, 255, 255), RGB8(255, 255, 0), RGB8(0, 255, 255), RGB8(0, 255, 0), RGB8(255, 0, 255), RGB8(255, 0, 0), RGB8(0, 0, 255), RGB8(0, 0, 0) };
+	const float barW = w / 8.0f;
+	for (int i = 0; i < 8; i++) {
+		draw->Rect(x + i * barW, y, barW, stepH, bars[i]);
+	}
+	y += stepH + margin;
+
+	// The wheels (fading to white and to black in the middle), and the gamma check.
+	const float bottomH = bounds_.y2() - margin - y;
+	const float radius = std::max(0.0f, std::min(bottomH, w * 0.25f) * 0.5f - margin);
+	Wheel(draw, x + radius, y + bottomH * 0.5f, radius, 0xFFFFFFFF);
+	Wheel(draw, x + radius * 3.0f + margin * 2.0f, y + bottomH * 0.5f, radius, 0xFF000000);
+	const float gammaX = x + radius * 4.0f + margin * 4.0f;
+	const float captionH = 24.0f;
+	GammaCheck(draw, labels, gammaX, y + captionH, x + w - gammaX, bottomH - captionH);
+	dc.Flush();
+
+	dc.Begin();
+	const FontStyle &tinyFont = *GetTextStyle(dc, TextSize::Tiny);
+	for (const Label &label : labels) {
+		dc.DrawText(tinyFont, label.text, label.x, label.y, label.color, ALIGN_CENTER | FLAG_DYNAMIC_ASCII);
+	}
+	dc.DrawText(tinyFont, "Blurred, the lines match 188 if averaged in linear light, 128 if averaged as encoded", gammaX, y, 0xFFFFFFFF, ALIGN_TOPLEFT);
+	const std::string header = StringFromFormat("%s%s, %dx%d pixels", dc.GetDrawContext()->GetInfoString(Draw::InfoField::APINAME).c_str(), IsVREnabled() ? ", VR" : "", g_display.pixel_xres, g_display.pixel_yres);
+	dc.DrawText(*GetTextStyle(dc, TextSize::Small), header, bounds_.x + margin, bounds_.y + 4.0f, 0xFFFFFFFF, ALIGN_TOPLEFT);
+	dc.Flush();
+	dc.Begin();
+}
+
+void ColorTestScreen::CreateViews() {
+	using namespace UI;
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+	root_ = new LinearLayout(ORIENT_VERTICAL);
+	root_->Add(new ColorTestView(new LinearLayoutParams(FILL_PARENT, FILL_PARENT, 1.0f)));
+	root_->Add(new Button(di->T("Back"), new LinearLayoutParams(FILL_PARENT, 64, Margins(10, 0))))->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
 }

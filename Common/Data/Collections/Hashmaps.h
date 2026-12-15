@@ -14,6 +14,17 @@ template<class K>
 inline uint32_t HashKey(const K &k) {
 	return XXH3_64bits(&k, sizeof(k)) & 0xFFFFFFFF;
 }
+// 32-bit keys (PCs, IDs) are mixed inline, with MurmurHash3's finalizer: much cheaper than a call.
+template<>
+inline uint32_t HashKey<uint32_t>(const uint32_t &k) {
+	uint32_t h = k;
+	h ^= h >> 16;
+	h *= 0x85EBCA6B;
+	h ^= h >> 13;
+	h *= 0xC2B2AE35;
+	h ^= h >> 16;
+	return h;
+}
 template<class K>
 inline bool KeyEquals(const K &a, const K &b) {
 	return !memcmp(&a, &b, sizeof(K));
@@ -56,6 +67,7 @@ public:
 			if (p == pos) {
 				// We looped around the whole map.
 				_assert_msg_(false, "DenseHashMap: Hit full on Get()");
+				return false;  // Can't happen now that tombstones count towards the load factor, but don't spin if it does.
 			}
 		}
 		return false;
@@ -80,8 +92,13 @@ public:
 	// Asserts if we already had the key!
 	bool Insert(const Key &key, Value value) {
 		// Check load factor, resize if necessary. We never shrink.
-		if (count_ > capacity_ / 2) {
-			Grow(2);
+		// Tombstones take up probe slots exactly like live entries do, so they have to count
+		// towards the load factor as well. Otherwise a workload that inserts and removes distinct
+		// keys keeps count_ low forever while REMOVED fills the table, and once no FREE bucket is
+		// left, probing has nothing to terminate on.
+		if (count_ + removedCount_ > capacity_ / 2) {
+			// Mostly tombstones? Compacting in place is enough. Otherwise we need more room.
+			Grow(removedCount_ > count_ ? 1 : 2);
 		}
 		uint32_t mask = capacity_ - 1;
 		uint32_t pos = HashKey(key) & mask;
@@ -102,6 +119,7 @@ public:
 			if (p == pos) {
 				// FULL! Error. Should not happen thanks to Grow().
 				_assert_msg_(false, "DenseHashMap: Hit full on Insert()");
+				return false;  // Can't happen now that tombstones count towards the load factor, but don't spin if it does.
 			}
 		}
 		if (state[p] == BucketState::REMOVED) {
@@ -130,6 +148,7 @@ public:
 			if (p == pos) {
 				// FULL! Error. Should not happen.
 				_assert_msg_(false, "DenseHashMap: Hit full on Remove()");
+				return false;  // Can't happen now that tombstones count towards the load factor, but don't spin if it does.
 			}
 		}
 		return false;
@@ -236,6 +255,7 @@ public:
 			p = (p + 1) & mask;  // If the state is REMOVED, we just keep on walking. 
 			if (p == pos) {
 				_assert_msg_(false, "PrehashMap: Hit full on Get()");
+				return false;  // Can't happen now that tombstones count towards the load factor, but don't spin if it does.
 			}
 		}
 		return false;
@@ -244,8 +264,13 @@ public:
 	// Returns false if we already had the key! Which is a bit different.
 	bool Insert(uint32_t hash, Value value) {
 		// Check load factor, resize if necessary. We never shrink.
-		if (count_ > capacity_ / 2) {
-			Grow(2);
+		// Tombstones take up probe slots exactly like live entries do, so they have to count
+		// towards the load factor as well. Otherwise a workload that inserts and removes distinct
+		// keys keeps count_ low forever while REMOVED fills the table, and once no FREE bucket is
+		// left, probing has nothing to terminate on.
+		if (count_ + removedCount_ > capacity_ / 2) {
+			// Mostly tombstones? Compacting in place is enough. Otherwise we need more room.
+			Grow(removedCount_ > count_ ? 1 : 2);
 		}
 		uint32_t mask = capacity_ - 1;
 		uint32_t pos = hash & mask;
@@ -262,6 +287,7 @@ public:
 			if (p == pos) {
 				// FULL! Error. Should not happen thanks to Grow().
 				_assert_msg_(false, "PrehashMap: Hit full on Insert()");
+				return false;  // Can't happen now that tombstones count towards the load factor, but don't spin if it does.
 			}
 		}
 		if (state[p] == BucketState::REMOVED) {
@@ -289,6 +315,7 @@ public:
 			p = (p + 1) & mask;
 			if (p == pos) {
 				_assert_msg_(false, "PrehashMap: Hit full on Remove()");
+				return false;  // Can't happen now that tombstones count towards the load factor, but don't spin if it does.
 			}
 		}
 		return false;

@@ -29,7 +29,7 @@
 #include "GPU/GPUCommon.h"
 #include "GPU/GPUState.h"
 
-u64 dmacMemcpyDeadline;
+static u64 dmacMemcpyDeadline;
 
 void __DmacInit() {
 	dmacMemcpyDeadline = 0;
@@ -45,35 +45,35 @@ void __DmacDoState(PointerWrap &p) {
 	Do(p, dmacMemcpyDeadline);
 }
 
-static int __DmacMemcpy(u32 dst, u32 src, u32 size) {
+static int __DmacMemcpy(MIPSState *mips, u32 dst, u32 src, u32 size) {
 	bool skip = false;
 	if (Memory::IsVRAMAddress(src) || Memory::IsVRAMAddress(dst)) {
 		// We let the GPU deal with invalid range.
 		skip = gpu->PerformMemoryCopy(dst, src, size);
 	}
+	gpu->NotifyVideoCopy(dst, src, size);
 	if (!skip && size != 0) {
-		currentMIPS->InvalidateICache(src, size);
 		if (Memory::IsValidRange(dst, size) && Memory::IsValidRange(src, size)) {
 			memcpy(Memory::GetPointerWriteUnchecked(dst), Memory::GetPointerUnchecked(src), size);
 		}
 		if (MemBlockInfoDetailed(size)) {
 			NotifyMemInfoCopy(dst, src, size, "DmacMemcpy/");
 		}
-		currentMIPS->InvalidateICache(dst, size);
+		mips->InvalidateICacheRangeDeferred(dst, size);
 	}
 
 	// This number seems strangely reproducible.
 	if (size >= 272) {
 		// Approx. 225 MiB/s or 235929600 B/s, so let's go with 236 B/us.
 		int delayUs = size / 236;
-		dmacMemcpyDeadline = CoreTiming::GetTicks() + usToCycles(delayUs);
+		dmacMemcpyDeadline = CoreTiming::GetTicks(currentMIPS) + usToCycles(delayUs);
 		return delayUs;
 	} else {
 		return 0;
 	}
 }
 
-static u32 sceDmacMemcpy(u32 dst, u32 src, u32 size) {
+static u32 sceDmacMemcpy(MIPSState *mips, u32 dst, u32 src, u32 size) {
 	if (size == 0) {
 		// Some games seem to do this frequently.
 		return hleLogDebug(Log::HLE, SCE_KERNEL_ERROR_INVALID_SIZE, "invalid size");
@@ -85,18 +85,18 @@ static u32 sceDmacMemcpy(u32 dst, u32 src, u32 size) {
 		return hleLogError(Log::HLE, SCE_KERNEL_ERROR_PRIV_REQUIRED, "illegal size");
 	}
 
-	if (dmacMemcpyDeadline > CoreTiming::GetTicks()) {
+	if (dmacMemcpyDeadline > CoreTiming::GetTicks(mips)) {
 		WARN_LOG(Log::HLE, "sceDmacMemcpy(dest=%08x, src=%08x, size=%d): overlapping read", dst, src, size);
 		// TODO: Should block, seems like copy doesn't start until previous finishes.
 		// Might matter for overlapping copies.
 	}
 
-	int delay = __DmacMemcpy(dst, src, size);
+	int delay = __DmacMemcpy(mips, dst, src, size);
 	int result = hleLogDebug(Log::HLE, 0);
 	return delay ? hleDelayResult(result, "dmac-memcpy", delay) : delay;
 }
 
-static u32 sceDmacTryMemcpy(u32 dst, u32 src, u32 size) {
+static u32 sceDmacTryMemcpy(MIPSState *mips, u32 dst, u32 src, u32 size) {
 	if (size == 0) {
 		return hleLogError(Log::HLE, SCE_KERNEL_ERROR_INVALID_SIZE, "invalid size");
 	}
@@ -107,11 +107,11 @@ static u32 sceDmacTryMemcpy(u32 dst, u32 src, u32 size) {
 		return hleLogError(Log::HLE, SCE_KERNEL_ERROR_PRIV_REQUIRED, "illegal size");
 	}
 
-	if (dmacMemcpyDeadline > CoreTiming::GetTicks()) {
+	if (dmacMemcpyDeadline > CoreTiming::GetTicks(mips)) {
 		return hleLogDebug(Log::HLE, SCE_KERNEL_ERROR_BUSY, "busy");
 	}
 
-	int delay = __DmacMemcpy(dst, src, size);
+	int delay = __DmacMemcpy(mips, dst, src, size);
 	int result = hleLogDebug(Log::HLE, 0);
 	return delay ? hleDelayResult(result, "dmac-memcpy", delay) : delay;
 }

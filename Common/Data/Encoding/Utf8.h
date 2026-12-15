@@ -22,18 +22,13 @@
 #include <string_view>
 
 uint32_t u8_nextchar(const char *s, int *i, size_t size);
-uint32_t u8_nextchar_unsafe(const char *s, int *i);
 int u8_wc_toutf8(char *dest, uint32_t ch);
 void u8_inc(const char *s, int *i);
 void u8_dec(const char *s, int *i);
 
-inline bool CodepointIsProbablyEmoji(uint32_t c) {
-	// Original check was some ranges grabbed from https://stackoverflow.com/a/62898106.
-	// But let's just go with checking if outside the BMP, it's not a big deal if we accidentally
-	// switch to color when not needed if someone uses a weird glyph.
-	return c > 0xFFFF;
-}
-
+// True for characters that are drawn as (color) emoji by default.
+bool CodepointIsProbablyEmoji(uint32_t c);
+// Also true when a character asks for emoji presentation with U+FE0F, as in "\u2600\uFE0F".
 bool AnyEmojiInString(std::string_view str, size_t byteCount);
 
 class UTF8 {
@@ -51,10 +46,6 @@ public:
 	}
 	uint32_t next() {
 		return u8_nextchar(c_, &index_, size_);
-	}
-	// Allow invalid continuation bytes.
-	uint32_t next_unsafe() {
-		return u8_nextchar_unsafe(c_, &index_);
 	}
 	uint32_t peek() const {
 		int tempIndex = index_;
@@ -97,10 +88,18 @@ private:
 int UTF8StringNonASCIICount(std::string_view utf8string);
 
 bool UTF8StringHasNonASCII(std::string_view utf8string);
+// True if the string contains a character from a right-to-left script (Hebrew, Arabic, ...).
+bool UTF8StringHasRTL(std::string_view utf8string);
 
 
 // Removes overlong encodings and similar.
 std::string SanitizeUTF8(std::string_view utf8string);
+
+// Returns a copy with every byte sequence that isn't well-formed UTF-8 replaced by U+FFFD.
+// Where SanitizeUTF8() stops at the first bad byte, this one keeps going, so it's the right choice
+// for text of unknown provenance (raw emulated memory, foreign files) that has to end up somewhere
+// that *requires* valid UTF-8 - a JSON string, or a WebSocket text frame.
+std::string ReplaceInvalidUTF8(std::string_view utf8string);
 std::string CodepointToUTF8(uint32_t codePoint);
 
 

@@ -7,6 +7,7 @@
 #include "Common/UI/Context.h"
 #include "Common/UI/Root.h"
 #include "Common/UI/Notice.h"
+#include "Common/UI/ScreenManager.h"
 #include "Common/StringUtils.h"
 #include "Common/Data/Text/I18n.h"
 #include "Common/System/System.h"
@@ -22,13 +23,13 @@ static void TextToImage(std::string_view buttonText, ImageID *image) {
 	if (buttonText == di->T("Delete") || buttonText == di->T("Move to trash")) {
 		*image = ImageID("I_TRASHCAN");
 	} else if (buttonText == di->T("Back")) {
-		*image = ImageID("I_NAVIGATE_BACK");
+		*image = ImageID("I_CHEVRON_LEFT");
 	} else if (buttonText == di->T("Add")) {
 		*image = ImageID("I_PLUS");
 	} else if (buttonText == di->T("OK")) {
 		*image = ImageID("I_CHECKMARK");
 	} else if (buttonText == di->T("Cancel")) {
-		*image = ImageID("I_NAVIGATE_BACK");
+		*image = ImageID("I_CANCEL");
 	} else if (buttonText == di->T("Exit")) {
 		*image = ImageID("I_EXIT");
 	} else if (buttonText == di->T("More info")) {
@@ -51,26 +52,26 @@ PopupScreen::PopupScreen(std::string_view title, std::string_view button1, std::
 	alpha_ = 0.0f;  // inherited
 }
 
-void PopupScreen::touch(const TouchInput &touch) {
+bool PopupScreen::touch(const TouchInput &touch) {
 	if (!box_ || (touch.flags & TouchInputFlags::DOWN) == 0) {
 		// Handle down-presses here.
 		UIDialogScreen::touch(touch);
-		return;
+		return false;
 	}
 
 	// Extra bounds to avoid closing the dialog while trying to aim for something
 	// near the edge. Now that we only close on actual down-events, we can shrink
-	// this border a bit.
-	if (!box_->GetBounds().Expand(30.0f, 30.0f).Contains(touch.x, touch.y)) {
+	// this border a bit. It's smaller vertically, to stay well inside RootMargins().
+	if (!box_->GetBounds().Expand(30.0f, 16.0f).Contains(touch.x, touch.y)) {
 		TriggerFinish(DR_CANCEL);
 	}
 
-	UIDialogScreen::touch(touch);
+	return UIDialogScreen::touch(touch);
 }
 
 bool PopupScreen::key(const KeyInput &key) {
 	if (key.flags & KeyInputFlags::DOWN) {
-		if ((key.keyCode == NKCODE_ENTER || key.keyCode == NKCODE_NUMPAD_ENTER) && defaultButton_) {
+		if ((key.keyCode == NKCODE_ENTER || key.keyCode == NKCODE_NUMPAD_ENTER) && defaultButton_ && finishFrame_ < 0) {
 			UI::EventParams e{};
 			defaultButton_->OnClick.Trigger(e);
 			return true;
@@ -132,6 +133,11 @@ void PopupScreen::SetPopupOrigin(const UI::View *view) {
 }
 
 void PopupScreen::TriggerFinish(DialogResult result) {
+	// Touches outside the box and Enter still reach us during the fade-out. Completing twice fires OnChange
+	// twice, and the first one may already have made the parent delete the view the second one calls into.
+	if (finishFrame_ >= 0) {
+		return;
+	}
 	if (CanComplete(result)) {
 		ignoreInput_ = true;
 		finishFrame_ = frames_;
@@ -147,6 +153,7 @@ void PopupScreen::CreateViews() {
 	using namespace UI;
 	UIContext &dc = *screenManager()->getUIContext();
 
+	// This places the actual popup in the center of the screen.
 	AnchorLayout *anchor = new AnchorLayout(new LayoutParams(FILL_PARENT, FILL_PARENT));
 	anchor->Overflow(false);
 	root_ = anchor;
@@ -178,14 +185,16 @@ void PopupScreen::CreateViews() {
 			(layoutBounds.w - RootMargins().horiz()) * 0.5, y, NONE, NONE, vCentering | Centering::Horizontal);
 	}
 
-	box_ = new LinearLayout(ORIENT_VERTICAL, anchorParams);
+	// Box is the actual popup shape.
+	box_ = root_->Add(new LinearLayout(ORIENT_VERTICAL, anchorParams));
 
-	root_->Add(box_);
 	box_->SetBG(dc.GetTheme().popupStyle.background);
 	box_->SetHasDropShadow(hasDropShadow_);
+	box_->SetRadiusFactor(1.44f);
 	// Since we scale a bit, make the dropshadow bleed past the edges.
 	box_->SetDropShadowExpand(std::max(g_display.dp_xres, g_display.dp_yres));
-	box_->SetSpacing(0.0f);
+	box_->SetSpacing(12.0f);
+	box_->SetPadding(Margins(12));
 
 	if (!title_.empty()) {
 		View *title = new PopupHeader(title_);
@@ -206,26 +215,31 @@ void PopupScreen::CreateViews() {
 	if (ShowButtons() && !button1_.empty()) {
 		// And the two buttons at the bottom.
 		LinearLayout *buttonRow = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(200, WRAP_CONTENT));
-		buttonRow->SetSpacing(0);
-		Margins buttonMargins(5, 5);
-
+		buttonRow->SetSpacing(12);
 		// Adjust button order to the platform default.
 		if (System_GetPropertyBool(SYSPROP_OK_BUTTON_LEFT)) {
-			defaultButton_ = buttonRow->Add(new Choice(button1_, button1Image_, new LinearLayoutParams(1.0f, buttonMargins)));
+			defaultButton_ = buttonRow->Add(new Choice(button1_, button1Image_, new LinearLayoutParams(1.0f)));
 			defaultButton_->OnClick.Handle<UIScreen>(this, &UIScreen::OnOK);
 			if (!button2_.empty()) {
-				buttonRow->Add(new Choice(button2_, button2Image_, new LinearLayoutParams(1.0f, buttonMargins)))->OnClick.Handle<UIScreen>(this, &UIScreen::OnCancel);
+				buttonRow->Add(new Choice(button2_, button2Image_, new LinearLayoutParams(1.0f)))->OnClick.Handle<UIScreen>(this, &UIScreen::OnCancel);
 			}
 		} else {
 			if (!button2_.empty()) {
-				buttonRow->Add(new Choice(button2_, button2Image_, new LinearLayoutParams(1.0f, buttonMargins)))->OnClick.Handle<UIScreen>(this, &UIScreen::OnCancel);
+				buttonRow->Add(new Choice(button2_, button2Image_, new LinearLayoutParams(1.0f)))->OnClick.Handle<UIScreen>(this, &UIScreen::OnCancel);
 			}
-			defaultButton_ = buttonRow->Add(new Choice(button1_, button1Image_, new LinearLayoutParams(1.0f, buttonMargins)));
+			defaultButton_ = buttonRow->Add(new Choice(button1_, button1Image_, new LinearLayoutParams(1.0f)));
 			defaultButton_->OnClick.Handle<UIScreen>(this, &UIScreen::OnOK);
 		}
 
+		// The buttons have margins between them, so round them all.
+		for (int i = 0; i < buttonRow->GetNumSubviews(); i++) {
+			buttonRow->GetViewByIndex(i)->SetRoundCorners(RoundCorners::All);
+		}
 		box_->Add(buttonRow);
 	}
+
+	// Rounds the top of the header and the bottom of the last view, to match the box.
+	box_->SetRoundCorners(RoundCorners::All);
 }
 
 void MessagePopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
@@ -235,17 +249,13 @@ void MessagePopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	std::vector<std::string_view> messageLines;
 	SplitString(message_, '\n', messageLines);
 	for (auto lineOfText : messageLines) {
-		parent->Add(new UI::TextView(lineOfText, ALIGN_LEFT | ALIGN_VCENTER | FLAG_WRAP_TEXT, false, new LinearLayoutParams(Margins(8))));
+		parent->Add(new UI::TextView(lineOfText, ALIGN_LEFT | ALIGN_VCENTER | FLAG_WRAP_TEXT, false));
 	}
 }
 
 void MessagePopupScreen::OnCompleted(DialogResult result) {
-	if (result == DR_OK) {
-		if (callback_)
-			callback_(true);
-	} else {
-		if (callback_)
-			callback_(false);
+	if (callback_) {
+		callback_(result == DR_OK);
 	}
 }
 
@@ -254,8 +264,16 @@ ListPopupScreen::~ListPopupScreen() {}
 void ListPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	using namespace UI;
 
-	listView_ = parent->Add(new ListView(&adaptor_, hidden_, icons_)); //, new LinearLayoutParams(1.0)));
-	listView_->SetMaxHeight(screenManager()->getUIContext()->GetBounds().h - 140);
+	// The weight makes the list take what's left of the popup after the header and buttons, and scroll.
+	listView_ = parent->Add(new ListView(&adaptor_, hidden_, icons_, new LinearLayoutParams(1.0f)));
+	listView_->SetShadows(false);
+	const UIContext &dc = *screenManager()->getUIContext();
+	const Drawable &popupBg = dc.GetTheme().popupStyle.background;
+	const bool canUseCornerMask = dc.GetTheme().choiceRoundRadius > 0.0f &&
+		popupBg.type == DRAW_SOLID_COLOR &&
+		(popupBg.color & 0xFF000000) == 0xFF000000;
+	// Corner mask only blends cleanly on opaque solid-color popup backgrounds.
+	listView_->SetCornerMask(canUseCornerMask);
 	listView_->OnChoice.Handle(this, &ListPopupScreen::OnListChoice);
 }
 
@@ -363,14 +381,13 @@ void PopupMultiChoice::HandleClick(UI::EventParams &e) {
 		preOpenCallback_(this);
 		callbackExecuted_ = true;
 	}
+	RefreshChoices();
 
 	restoreFocus_ = HasFocus();
 
-	auto category = GetI18NCategory(category_);
-
 	std::vector<std::string> choices;
 	for (int i = 0; i < numChoices_; i++) {
-		choices.push_back(category ? std::string(category->T(choices_[i])) : std::string(choices_[i]));
+		choices.push_back(std::string(TranslateChoice(i)));
 	}
 
 	ListPopupScreen *popupScreen = new ListPopupScreen(ChopTitle(text_), choices, *value_ - minVal_, [this](int num) {ChoiceCallback(num);});
@@ -386,6 +403,12 @@ void PopupMultiChoice::Update() {
 	UpdateText();
 }
 
+std::string_view PopupMultiChoice::TranslateChoice(int index) const {
+	// Choices like plain numbers have no translation, and looking them up would just spam the log.
+	const I18NCat category = untranslated_.find(index) != untranslated_.end() ? I18NCat::NONE : category_;
+	return T(category, choices_[index]);
+}
+
 void PopupMultiChoice::UpdateText() {
 	if (!choices_)
 		return;
@@ -394,14 +417,14 @@ void PopupMultiChoice::UpdateText() {
 		valueText_ = "(invalid choice)";  // Shouldn't happen. Should be no need to translate this.
 	} else {
 		if (choices_[index]) {
-			std::string text(T(category_, choices_[index]));
+			std::string text(TranslateChoice(index));
 			if (default_ == index) {
 				auto di = GetI18NCategory(I18NCat::DIALOG);
 				text = ApplySafeSubstitutions("%1 (%2)", text, di->T("Default"));
 			}
 			valueText_ = std::move(text);
 		} else {
-			valueText_ = "";
+			valueText_.clear();
 		}
 	}
 }
@@ -497,23 +520,27 @@ void PopupSliderChoice::HandleChange(EventParams &e) {
 	}
 }
 
-static bool IsValidNumberFormatString(std::string_view s) {
+// Accepts exactly one conversion, which has to be one of the given ones (with flags, width and precision).
+static bool IsValidNumberFormatString(std::string_view s, std::string_view conversions) {
 	if (s.empty())
 		return false;
 	size_t percentCount = 0;
-	for (int i = 0; i < (int)s.size(); i++) {
-		if (s[i] == '%') {
-			if (i < s.size() - 1) {
-				if (s[i + 1] == 's')
-					return false;
-				if (s[i + 1] == '%') {
-					// Next is another % sign, so it's an escape to emit a % sign, which is fine.
-					i++;
-					continue;
-				}
-			}
-			percentCount++;
+	for (size_t i = 0; i < s.size(); i++) {
+		if (s[i] != '%') {
+			continue;
 		}
+		i++;
+		if (i < s.size() && s[i] == '%') {
+			// An escaped % sign.
+			continue;
+		}
+		while (i < s.size() && std::string_view("-+ #0123456789.").find(s[i]) != std::string_view::npos) {
+			i++;
+		}
+		if (i >= s.size() || conversions.find(s[i]) == std::string_view::npos) {
+			return false;
+		}
+		percentCount++;
 	}
 	return percentCount == 1;
 }
@@ -529,9 +556,9 @@ std::string PopupSliderChoice::ValueText(bool *shadow) const {
 		truncate_cpy(temp, negativeLabel_);
 	} else {
 		// Would normally be dangerous to have user-controlled format strings!
-		// However, let's check that there's only one % sign, and that it's not followed by an S.
+		// However, let's check that there's exactly one conversion, and that it's an integer one.
 		// Also, these strings are from translations, which are kinda-fixed (though can be modified in theory).
-		if (IsValidNumberFormatString(fmt_)) {
+		if (IsValidNumberFormatString(fmt_, "diuxX")) {
 			snprintf(temp, sizeof(temp), fmt_.c_str(), *value_);
 		} else {
 			truncate_cpy(temp, "(translation error)");
@@ -566,7 +593,7 @@ std::string PopupSliderChoiceFloat::ValueText(bool *shadow) const {
 	temp[0] = '\0';
 	if (zeroLabel_.size() && *value_ == 0.0f) {
 		truncate_cpy(temp, zeroLabel_);
-	} else if (IsValidNumberFormatString(fmt_)) {
+	} else if (IsValidNumberFormatString(fmt_, "fFeEgG")) {
 		snprintf(temp, sizeof(temp), fmt_.c_str(), *value_);
 	} else {
 		snprintf(temp, sizeof(temp), "%0.2f", *value_);
@@ -641,11 +668,15 @@ void SliderPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	vert->Add(slider_);
 
 	LinearLayout *lin = vert->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(UI::Margins(10, 10))));
-	lin->Add(new Button(" - "))->OnClick.Handle(this, &SliderPopupScreen::OnDecrease);
-	lin->Add(new Button(" + "))->OnClick.Handle(this, &SliderPopupScreen::OnIncrease);
+	Button *decrease = lin->Add(new Button("", ImageID("I_MINUS"), new LayoutParams(60.0f, 60.0f)));
+	decrease->OnClick.Handle(this, &SliderPopupScreen::OnDecrease);
+	Button *increase = lin->Add(new Button("", ImageID("I_PLUS"), new LayoutParams(60.0f, 60.0f)));
+	increase->OnClick.Handle(this, &SliderPopupScreen::OnIncrease);
 
 	edit_ = new TextEdit("", Title(), "", new LinearLayoutParams(1.0f));
 	edit_->SetMaxLen(16);
+	edit_->SetTextColor(dc.GetTheme().itemStyle.fgColor);
+	edit_->SetTextAlign(FLAG_DYNAMIC_ASCII);
 	edit_->OnTextChange.Handle(this, &SliderPopupScreen::OnTextChange);
 	changing_ = true;
 	UpdateTextBox();
@@ -653,11 +684,12 @@ void SliderPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	lin->Add(edit_);
 
 	if (!units_.empty())
-		lin->Add(new TextView(units_));
+		lin->Add(new TextView(units_, new LinearLayoutParams(0.0f, Gravity::G_VCENTER)));
 
 	if (defaultValue_ != NO_DEFAULT_FLOAT) {
 		auto di = GetI18NCategory(I18NCat::DIALOG);
-		lin->Add(new Button(di->T("Reset")))->OnClick.Add([=](UI::EventParams &) {
+		Button *reset = lin->Add(new Button(di->T("Reset"), new LayoutParams(WRAP_CONTENT, 60.0f)));
+		reset->OnClick.Add([=](UI::EventParams &) {
 			sliderValue_ = defaultValue_;
 			changing_ = true;
 			UpdateTextBox();
@@ -667,6 +699,8 @@ void SliderPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 
 	if (!negativeLabel_.empty())
 		vert->Add(new CheckBox(&disabled_, negativeLabel_));
+
+	lin->SetRoundCorners();
 
 	if (IsFocusMovementEnabled())
 		UI::SetFocusedView(slider_, FocusFlags::CAUSE_SCREEN_CHANGE);
@@ -683,8 +717,10 @@ void SliderFloatPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	vert->Add(slider_);
 
 	LinearLayout *lin = vert->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(UI::Margins(10, 10))));
-	lin->Add(new Button(" - "))->OnClick.Handle(this, &SliderFloatPopupScreen::OnDecrease);
-	lin->Add(new Button(" + "))->OnClick.Handle(this, &SliderFloatPopupScreen::OnIncrease);
+	Button *decrease = lin->Add(new Button("", ImageID("I_MINUS"), new LayoutParams(60.0f, 60.0f)));
+	decrease->OnClick.Handle(this, &SliderFloatPopupScreen::OnDecrease);
+	Button *increase = lin->Add(new Button("", ImageID("I_PLUS"), new LayoutParams(60.0f, 60.0f)));
+	increase->OnClick.Handle(this, &SliderFloatPopupScreen::OnIncrease);
 
 	edit_ = new TextEdit("", Title(), "", new LinearLayoutParams(1.0f));
 	edit_->SetMaxLen(16);
@@ -695,18 +731,25 @@ void SliderFloatPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	UpdateTextBox();
 	changing_ = false;
 	lin->Add(edit_);
+
 	if (!units_.empty())
-		lin->Add(new TextView(units_))->SetTextColor(dc.GetTheme().itemStyle.fgColor);
+		lin->Add(new TextView(units_, new LinearLayoutParams(0.0f, Gravity::G_VCENTER)))->SetTextColor(dc.GetTheme().itemStyle.fgColor);
 
 	if (defaultValue_ != NO_DEFAULT_FLOAT) {
 		auto di = GetI18NCategory(I18NCat::DIALOG);
-		lin->Add(new Button(di->T("Reset")))->OnClick.Add([=](UI::EventParams &) {
+		Button *reset = lin->Add(new Button(di->T("Reset"), new LayoutParams(WRAP_CONTENT, 60.0f)));
+		reset->OnClick.Add([=](UI::EventParams &) {
 			sliderValue_ = defaultValue_;
+			changing_ = true;
+			UpdateTextBox();
+			changing_ = false;
 			if (liveUpdate_) {
 				*value_ = defaultValue_;
 			}
 		});
+		reset->SetRoundCorners();
 	}
+	lin->SetRoundCorners();
 
 	// slider_ = parent->Add(new SliderFloat(&sliderValue_, minValue_, maxValue_, new LinearLayoutParams(UI::Margins(10, 5))));
 	if (IsFocusMovementEnabled())
@@ -793,7 +836,7 @@ void SliderFloatPopupScreen::OnCompleted(DialogResult result) {
 void AskForInput(ScreenManager *screenManager, RequesterToken token, UI::View *sourceView, std::string_view title, std::function<void(const std::string &, bool)> callback) {
 	// Choose method depending on platform capabilities.
 	if (System_GetPropertyBool(SYSPROP_HAS_TEXT_INPUT_DIALOG)) {
-		System_InputBoxGetString(token, title, "", false, [callback](const std::string &enteredValue, int) {
+		System_InputBoxGetString(token, title, "", false, [callback](std::string_view enteredValue, int) {
 			callback(SanitizeString(StripSpaces(enteredValue), StringRestriction::None, 0, 0), true);
 		});
 		return;
@@ -816,6 +859,7 @@ void AskForInput(ScreenManager *screenManager, RequesterToken token, UI::View *s
 
 PopupTextInputChoice::PopupTextInputChoice(RequesterToken token, std::string *value, std::string_view title, std::string_view placeholder, int maxLen, ScreenManager *screenManager, LayoutParams *layoutParams)
 	: AbstractChoiceWithValueDisplay(title, layoutParams), screenManager_(screenManager), value_(value), placeHolder_(placeholder), maxLen_(maxLen), token_(token), restriction_(StringRestriction::None) {
+	_dbg_assert_(value);
 	OnClick.Handle(this, &PopupTextInputChoice::HandleClick);
 }
 
@@ -824,7 +868,7 @@ void PopupTextInputChoice::HandleClick(EventParams &e) {
 
 	// Choose method depending on platform capabilities.
 	if (System_GetPropertyBool(SYSPROP_HAS_TEXT_INPUT_DIALOG)) {
-		System_InputBoxGetString(token_, text_, *value_, passwordMasking_, [this](const std::string &enteredValue, int) {
+		System_InputBoxGetString(token_, text_, *value_, passwordMasking_, [this](std::string_view enteredValue, int) {
 			*value_ = SanitizeString(StripSpaces(enteredValue), restriction_, minLen_, maxLen_);
 			EventParams params{};
 			params.v = this;
@@ -915,7 +959,7 @@ ViewGroup *CreateSoftKeyboard(TextEdit *edit, SoftKeyboardState *state) {
 		switch (i) {
 		case 0:
 			// Add backspace button at the end of the first row.
-			row->Add(new Button("", ImageID("I_NAVIGATE_BACK"), new LinearLayoutParams(60.0f, 50.0f)))->OnClick.Add([edit](EventParams &) {
+			row->Add(new Button("", ImageID("I_CHEVRON_LEFT"), new LinearLayoutParams(60.0f, 50.0f)))->OnClick.Add([edit](EventParams &) {
 				edit->Backspace();
 			});
 			break;
@@ -1003,10 +1047,10 @@ void TextEditPopupScreen::OnCompleted(DialogResult result) {
 
 void AbstractChoiceWithValueDisplay::GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert, float &w, float &h) const {
 	bool shadow;
-	const std::string valueText = ValueText(&shadow);
+	const std::string valueText = DisplayedValueText(&shadow);
 	int paddingX = 12;
-	// Assume we want at least 20% of the size for the label, at a minimum.
-	float availWidth = (horiz.size - paddingX * 2) * (text_.empty() ? 1.0f : 0.8f);
+	// Assume we want at least 20% of the size for the label, at a minimum. Same as in Draw.
+	float availWidth = (horiz.size - paddingX * 2) * (ShowsTitle() ? 0.8f : 1.0f);
 	if (availWidth < 0) {
 		availWidth = 65535.0f;
 	}
@@ -1014,12 +1058,15 @@ void AbstractChoiceWithValueDisplay::GetContentDimensionsBySpec(const UIContext 
 
 	float valueW, valueH;
 	dc.MeasureTextRect(dc.GetTheme().uiFont, scale, scale, valueText, availWidth, &valueW, &valueH, ALIGN_RIGHT | ALIGN_VCENTER | FLAG_WRAP_TEXT);
-	valueW += paddingX;
 
-	// Give the choice itself less space to grow in, so it shrinks if needed.
-	// MeasureSpec horizLabel = horiz;
-	// horizLabel.size -= valueW;
-	Choice::GetContentDimensionsBySpec(dc, horiz, vert, w, h);
+	// Leave the label the room Draw will, rather than going by textPadding_, which only Draw sets and so
+	// is stale (or still zero) for a choice that hasn't been drawn at this width yet, like one scrolled out of view.
+	Padding textPadding = textPadding_;
+	if (ShowsTitle()) {
+		textPadding.right = valueW + paddingX;
+	}
+	valueW += paddingX;
+	MeasureWithTextPadding(dc, horiz, textPadding, w, h);
 
 	w += valueW;
 	// Fill out anyway if there's space.
@@ -1031,25 +1078,19 @@ void AbstractChoiceWithValueDisplay::GetContentDimensionsBySpec(const UIContext 
 
 void AbstractChoiceWithValueDisplay::Draw(UIContext &dc) {
 	Style style = dc.GetTheme().itemStyle;
-	if (!IsEnabled()) {
-		style = dc.GetTheme().itemDisabledStyle;
-	}
 	if (HasFocus()) {
 		style = dc.GetTheme().itemFocusedStyle;
 	}
 	if (down_) {
 		style = dc.GetTheme().itemDownStyle;
 	}
+	if (!IsEnabled()) {
+		style = dc.GetTheme().itemDisabledStyle;
+	}
 	int paddingX = 12;
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 
 	bool shadow;
-	std::string valueText = ValueText(&shadow);
-
-	if (passwordMasking_) {
-		// Replace all characters with stars.
-		memset(&valueText[0], '*', valueText.size());
-	}
+	const std::string valueText = DisplayedValueText(&shadow);
 
 	// If there is a label, assume we want at least 20% of the size for it, at a minimum.
 	u32 color = style.fgColor;
@@ -1057,7 +1098,7 @@ void AbstractChoiceWithValueDisplay::Draw(UIContext &dc) {
 		color = alphaMul(color, 0.4f);
 	}
 
-	if (!text_.empty() && !hideTitle_) {
+	if (ShowsTitle()) {
 		float availWidth = (bounds_.w - paddingX * 2) * 0.8f;
 		float scale = CalculateValueScale(dc, valueText, availWidth);
 
@@ -1066,28 +1107,41 @@ void AbstractChoiceWithValueDisplay::Draw(UIContext &dc) {
 		textPadding_.right = w + paddingX;
 
 		Choice::Draw(dc);
+		const Bounds bounds = ContentBounds();
 		int imagePadding = 0;
 		if (rightIconImage_.isValid()) {
-			imagePadding = bounds_.h;
+			imagePadding = bounds.h;
 		}
 		dc.SetFontScale(scale, scale);
-		Bounds valueBounds(bounds_.x2() - textPadding_.right - imagePadding, bounds_.y, w, bounds_.h);
-		dc.DrawTextRect(valueText, valueBounds, color, ALIGN_RIGHT | ALIGN_VCENTER | FLAG_WRAP_TEXT);
+		Bounds valueBounds(bounds.x2() - textPadding_.right - imagePadding, bounds.y, w, bounds.h);
+		dc.DrawTextRect(dc.GetTheme().uiFont, valueText, valueBounds,color, ALIGN_RIGHT | ALIGN_VCENTER | FLAG_WRAP_TEXT);
 		dc.SetFontScale(1.0f, 1.0f);
 	} else {
 		Choice::Draw(dc);
+		const Bounds bounds = ContentBounds();
 
 		if (iconOnly_) {
 			// In this case we only display the image of the choice. Useful for small buttons spawning a popup.
-			dc.Draw()->DrawImageRotated(ValueImage(), bounds_.centerX(), bounds_.centerY(), imgScale_, imgRot_, style.fgColor, imgFlipH_);
+			dc.Draw()->DrawImageRotated(ValueImage(), bounds.centerX(), bounds.centerY(), imgScale_, imgRot_, style.fgColor, imgFlipH_);
 			return;
 		}
 
-		float scale = CalculateValueScale(dc, valueText, bounds_.w);
+		// Scaled for the width it's drawn in, as measured.
+		const Bounds valueBounds = bounds.Expand(-paddingX, 0.0f);
+		float scale = CalculateValueScale(dc, valueText, valueBounds.w);
 		dc.SetFontScale(scale, scale);
-		dc.DrawTextRect(valueText, bounds_.Expand(-paddingX, 0.0f), color, ALIGN_LEFT | ALIGN_VCENTER | FLAG_WRAP_TEXT);
+		dc.DrawTextRect(dc.GetTheme().uiFont, valueText, valueBounds, color, ALIGN_LEFT | ALIGN_VCENTER | FLAG_WRAP_TEXT);
 		dc.SetFontScale(1.0f, 1.0f);
 	}
+}
+
+std::string AbstractChoiceWithValueDisplay::DisplayedValueText(bool *shadow) const {
+	std::string valueText = ValueText(shadow);
+	if (passwordMasking_) {
+		// Replace all characters with stars.
+		memset(&valueText[0], '*', valueText.size());
+	}
+	return valueText;
 }
 
 float AbstractChoiceWithValueDisplay::CalculateValueScale(const UIContext &dc, std::string_view valueText, float availWidth) const {
@@ -1119,7 +1173,7 @@ std::string ChoiceWithValueDisplay::ValueText(bool *shadow) const {
 FileChooserChoice::FileChooserChoice(RequesterToken token, std::string *value, std::string_view text, BrowseFileType fileType, LayoutParams *layoutParams)
 	: AbstractChoiceWithValueDisplay(text, layoutParams), value_(value) {
 	OnClick.Add([=](UI::EventParams &) {
-		System_BrowseForFile(token, text_, fileType, [=](const std::string &returnValue, int) {
+		System_BrowseForFile(token, text_, fileType, [=](std::string_view returnValue, int) {
 			if (*value_ != returnValue) {
 				*value = returnValue;
 				UI::EventParams e{};
@@ -1143,7 +1197,7 @@ std::string FileChooserChoice::ValueText(bool *shadow) const {
 FolderChooserChoice::FolderChooserChoice(RequesterToken token, std::string *value, std::string_view text, LayoutParams *layoutParams)
 	: AbstractChoiceWithValueDisplay(text, layoutParams), value_(value), token_(token) {
 	OnClick.Add([=](UI::EventParams &) {
-		System_BrowseForFolder(token_, text_, Path(*value), [=](const std::string &returnValue, int) {
+		System_BrowseForFolder(token_, text_, Path(*value), [=](std::string_view returnValue, int) {
 			if (*value_ != returnValue) {
 				*value = returnValue;
 				UI::EventParams e{};

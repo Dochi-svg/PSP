@@ -13,7 +13,9 @@
 */
 
 #ifdef _WIN32
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -108,38 +110,26 @@ int u8_charnum(const char *s, int offset)
 uint32_t u8_nextchar(const char *s, int *index, size_t size) {
 	uint32_t ch = 0;
 	_dbg_assert_(*index >= 0 && *index < 100000000);
+	// At (or past) the end, there's nothing to read. Leave the index at the end so loops waiting
+	// for end() finish.
+	if (*index < 0 || (size_t)*index >= size) {
+		*index = (int)size;
+		return 0;
+	}
 	int sz = 0;
 	int i = *index;
 	do {
 		ch = (ch << 6) + (unsigned char)s[i++];
 		sz++;
+		// Prevent reading past the offsetsFromUTF8 array (max valid UTF-8 is 4 bytes, array has 6 elements)
+		if (sz >= 6) {
+			break;
+		}
 	} while (i < size && s[i] && ((s[i]) & 0xC0) == 0x80);
 	*index = i;
+	// Clamp sz to valid range
+	if (sz > 6) sz = 6;
 	return ch - offsetsFromUTF8[sz - 1];
-}
-
-uint32_t u8_nextchar_unsafe(const char *s, int *i) {
-	uint32_t ch = (unsigned char)s[(*i)++];
-	int sz = 1;
-	if (ch >= 0xF0) {
-		sz++;
-		ch &= ~0x10;
-	}
-	if (ch >= 0xE0) {
-		sz++;
-		ch &= ~0x20;
-	}
-	if (ch >= 0xC0) {
-		sz++;
-		ch &= ~0xC0;
-	}
-
-	// Just assume the bytes must be there.  This is the logic used on the PSP.
-	for (int j = 1; j < sz; ++j) {
-		ch <<= 6;
-		ch += ((unsigned char)s[(*i)++]) & 0x3F;
-	}
-	return ch;
 }
 
 void u8_inc(const char *s, int *i) {
@@ -152,11 +142,45 @@ void u8_dec(const char *s, int *i) {
 		isutf(s[--(*i)]) || --(*i));
 }
 
+bool CodepointIsProbablyEmoji(uint32_t c) {
+	if (c >= 0x1F000) {
+		// The emoji blocks. Not everything in them has emoji presentation by default (Emoji_Presentation in
+		// Unicode's emoji-data.txt), but anything there is best drawn with an emoji font anyway.
+		return c <= 0x1FAFF;
+	}
+	if (c < 0x231A || c > 0x2B55) {
+		return false;
+	}
+	// The BMP characters with Emoji_Presentation, from Unicode 16's emoji-data.txt. Others, like U+2600 (sun),
+	// are text unless followed by U+FE0F.
+	static const uint16_t ranges[][2] = {
+		{ 0x231A, 0x231B }, { 0x23E9, 0x23EC }, { 0x23F0, 0x23F0 }, { 0x23F3, 0x23F3 },
+		{ 0x25FD, 0x25FE }, { 0x2614, 0x2615 }, { 0x2648, 0x2653 }, { 0x267F, 0x267F },
+		{ 0x2693, 0x2693 }, { 0x26A1, 0x26A1 }, { 0x26AA, 0x26AB }, { 0x26BD, 0x26BE },
+		{ 0x26C4, 0x26C5 }, { 0x26CE, 0x26CE }, { 0x26D4, 0x26D4 }, { 0x26EA, 0x26EA },
+		{ 0x26F2, 0x26F3 }, { 0x26F5, 0x26F5 }, { 0x26FA, 0x26FA }, { 0x26FD, 0x26FD },
+		{ 0x2705, 0x2705 }, { 0x270A, 0x270B }, { 0x2728, 0x2728 }, { 0x274C, 0x274C },
+		{ 0x274E, 0x274E }, { 0x2753, 0x2755 }, { 0x2757, 0x2757 }, { 0x2795, 0x2797 },
+		{ 0x27B0, 0x27B0 }, { 0x27BF, 0x27BF }, { 0x2B1B, 0x2B1C }, { 0x2B50, 0x2B50 },
+		{ 0x2B55, 0x2B55 },
+	};
+	for (const auto &range : ranges) {
+		if (c < range[0]) {
+			return false;
+		}
+		if (c <= range[1]) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool AnyEmojiInString(std::string_view str, size_t byteCount) {
 	int i = 0;
+	byteCount = std::min(byteCount, str.size());
 	while (i < byteCount) {
 		uint32_t c = u8_nextchar(str.data(), &i, str.size());
-		if (CodepointIsProbablyEmoji(c)) {
+		if (CodepointIsProbablyEmoji(c) || c == 0xFE0F) {
 			return true;
 		}
 	}
@@ -176,6 +200,24 @@ int UTF8StringNonASCIICount(std::string_view utf8string) {
 
 bool UTF8StringHasNonASCII(std::string_view utf8string) {
 	return UTF8StringNonASCIICount(utf8string) > 0;
+}
+
+static bool CodepointIsRTL(uint32_t c) {
+	return (c >= 0x0590 && c <= 0x08FF) ||  // Hebrew, Arabic, Syriac, Thaana, NKo, ...
+		(c >= 0xFB1D && c <= 0xFDFF) ||  // Hebrew and Arabic presentation forms
+		(c >= 0xFE70 && c <= 0xFEFF) ||
+		(c >= 0x10800 && c <= 0x10FFF) ||
+		(c >= 0x1E800 && c <= 0x1EFFF);
+}
+
+bool UTF8StringHasRTL(std::string_view utf8string) {
+	UTF8 utf(utf8string);
+	while (!utf.end()) {
+		if (CodepointIsRTL(utf.next())) {
+			return true;
+		}
+	}
+	return false;
 }
 
 #ifdef _WIN32
@@ -203,11 +245,13 @@ std::string ConvertWStringToUTF8(const std::wstring &wstr) {
 }
 
 void ConvertUTF8ToWString(wchar_t *dest, size_t destSize, std::string_view source) {
+	if (destSize == 0) return;
 	int len = (int)source.size();
 	destSize -= 1;  // account for the \0.
 	int size = (int)MultiByteToWideChar(CP_UTF8, 0, source.data(), len, NULL, 0);
-	MultiByteToWideChar(CP_UTF8, 0, source.data(), len, dest, std::min((int)destSize, size));
-	dest[size] = 0;
+	int actualSize = std::min((int)destSize, size);
+	MultiByteToWideChar(CP_UTF8, 0, source.data(), len, dest, actualSize);
+	dest[actualSize] = 0;  // Write null terminator at the correct position
 }
 
 std::wstring ConvertUTF8ToWString(const std::string_view source) {
@@ -240,16 +284,96 @@ std::string ConvertUCS2ToUTF8(const std::u16string &wstr) {
 std::string SanitizeUTF8(std::string_view utf8string) {
 	UTF8 utf(utf8string);
 	std::string s;
+	// Check for overflow
+	if (utf8string.size() > SIZE_MAX / 4) {
+		ERROR_LOG(Log::Common, "SanitizeUTF8: Input too large");
+		return std::string();
+	}
 	// Worst case.
 	s.resize(utf8string.size() * 4);
 
 	// This stops at invalid start bytes.
 	size_t pos = 0;
 	while (!utf.end() && !utf.invalid()) {
-		int c = utf.next_unsafe();
+		int c = utf.next();
 		pos += UTF8::encode(&s[pos], c);
 	}
 	s.resize(pos);
+	return s;
+}
+
+// Length of the well-formed UTF-8 sequence starting at s, or 0 if it isn't one. Strict per
+// RFC 3629: rejects overlong encodings, surrogates (U+D800..U+DFFF) and anything above U+10FFFF,
+// all of which some decoders accept but which aren't legal UTF-8 and get rejected downstream.
+static int ValidUTF8SequenceLength(const unsigned char *s, size_t remaining) {
+	const unsigned char c = s[0];
+	int length;
+	unsigned char min2, max2;  // Allowed range of the *second* byte, which is the constrained one.
+
+	if (c < 0x80)
+		return 1;
+	else if (c >= 0xC2 && c <= 0xDF)
+		length = 2, min2 = 0x80, max2 = 0xBF;
+	else if (c == 0xE0)
+		length = 3, min2 = 0xA0, max2 = 0xBF;  // Would be overlong below A0.
+	else if (c >= 0xE1 && c <= 0xEC)
+		length = 3, min2 = 0x80, max2 = 0xBF;
+	else if (c == 0xED)
+		length = 3, min2 = 0x80, max2 = 0x9F;  // Above 9F is a surrogate.
+	else if (c >= 0xEE && c <= 0xEF)
+		length = 3, min2 = 0x80, max2 = 0xBF;
+	else if (c == 0xF0)
+		length = 4, min2 = 0x90, max2 = 0xBF;  // Would be overlong below 90.
+	else if (c >= 0xF1 && c <= 0xF3)
+		length = 4, min2 = 0x80, max2 = 0xBF;
+	else if (c == 0xF4)
+		length = 4, min2 = 0x80, max2 = 0x8F;  // Above 8F is past U+10FFFF.
+	else
+		return 0;  // Continuation byte with nothing to continue, or C0/C1/F5..FF.
+
+	if (remaining < (size_t)length)
+		return 0;
+	if (s[1] < min2 || s[1] > max2)
+		return 0;
+	for (int i = 2; i < length; ++i) {
+		if ((s[i] & 0xC0) != 0x80)
+			return 0;
+	}
+	return length;
+}
+
+std::string ReplaceInvalidUTF8(std::string_view utf8string) {
+	static const char REPLACEMENT[] = "\xEF\xBF\xBD";  // U+FFFD
+
+	const unsigned char *bytes = (const unsigned char *)utf8string.data();
+	const size_t size = utf8string.size();
+
+	// Overwhelmingly the common case - avoid the copy entirely when there's nothing to fix.
+	size_t pos = 0;
+	while (pos < size) {
+		int length = ValidUTF8SequenceLength(bytes + pos, size - pos);
+		if (length == 0)
+			break;
+		pos += length;
+	}
+	if (pos == size)
+		return std::string(utf8string);
+
+	std::string s;
+	s.reserve(size);
+	s.append(utf8string.substr(0, pos));
+	while (pos < size) {
+		int length = ValidUTF8SequenceLength(bytes + pos, size - pos);
+		if (length == 0) {
+			// Not the start of anything legal - swallow exactly one byte so we resynchronize on
+			// the next one rather than skipping over a valid sequence that follows.
+			s.append(REPLACEMENT, sizeof(REPLACEMENT) - 1);
+			pos++;
+		} else {
+			s.append(utf8string.substr(pos, length));
+			pos += length;
+		}
+	}
 	return s;
 }
 
@@ -311,67 +435,42 @@ size_t encode_utf8_modified(uint32_t code_point, unsigned char* output) {
 }
 
 // A function to convert regular UTF-8 to Java Modified UTF-8. Only used on Android.
-// Written by ChatGPT and corrected and modified.
+// Invalid bytes become U+FFFD, since NewStringUTF aborts on them under CheckJNI.
 void ConvertUTF8ToJavaModifiedUTF8(std::string *output, std::string_view input) {
 	// The overflow can't really happen on 64-bit, but let's do the check anyway.
-	if (input.length() > SIZE_MAX / 6) {
+	if (input.length() > SIZE_MAX / 3) {
 		output->clear();
 		return;
 	}
-	output->resize(input.length() * 6); // worst case: every input character is encoded as 6 bytes. Can't really plausibly happen, though.
+	// Worst case: every input byte is invalid and becomes a 3-byte U+FFFD.
+	output->resize(input.length() * 3);
+	const unsigned char *bytes = (const unsigned char *)input.data();
 	size_t out_idx = 0;
 	for (size_t i = 0; i < input.length(); ) {
-		unsigned char c = input[i];
-		if (c == 0) {
-			// Encode null character as 0xC0 0x80. TODO: We probably don't need to support this?
+		const int length = ValidUTF8SequenceLength(bytes + i, input.length() - i);
+		if (length == 0) {
+			out_idx += encode_utf8_modified(0xFFFD, (unsigned char *)(output->data() + out_idx));
+			i++;
+		} else if (bytes[i] == 0) {
+			// Encode null character as 0xC0 0x80.
 			(*output)[out_idx++] = (char)0xC0;
 			(*output)[out_idx++] = (char)0x80;
 			i++;
-		} else if ((c & 0xF0) == 0xF0) { // 4-byte sequence (U+10000 to U+10FFFF)
-			if (i + 4 > input.length()) {
-				// Bad.
-				break;
-			}
-			uint8_t b0 = (uint8_t)input[i];
-			uint8_t b1 = (uint8_t)input[i + 1];
-			uint8_t b2 = (uint8_t)input[i + 2];
-			uint8_t b3 = (uint8_t)input[i + 3];
-
-			// Decode the Unicode code point from the UTF-8 sequence
-			const uint32_t code_point = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
-			if (code_point < 0x10000 || code_point > 0x10FFFF) {
-				// invalid UTF-8
-				i += 4;
-				continue;
-			}
-
-			// Convert to surrogate pair
-			uint16_t high_surrogate = ((code_point - 0x10000) / 0x400) + 0xD800;
-			uint16_t low_surrogate = ((code_point - 0x10000) % 0x400) + 0xDC00;
-
-			// Encode the surrogates in UTF-8. encode_utf8_modified outputs at most 3 bytes.
+		} else if (length == 4) {
+			// U+10000 to U+10FFFF become a surrogate pair, each encoded in 3 bytes.
+			const uint32_t code_point = ((bytes[i] & 0x07) << 18) | ((bytes[i + 1] & 0x3F) << 12) | ((bytes[i + 2] & 0x3F) << 6) | (bytes[i + 3] & 0x3F);
+			const uint16_t high_surrogate = ((code_point - 0x10000) / 0x400) + 0xD800;
+			const uint16_t low_surrogate = ((code_point - 0x10000) % 0x400) + 0xDC00;
 			out_idx += encode_utf8_modified(high_surrogate, (unsigned char *)(output->data() + out_idx));
 			out_idx += encode_utf8_modified(low_surrogate, (unsigned char *)(output->data() + out_idx));
-
 			i += 4;
 		} else {
-			// Copy the other UTF-8 sequences (1-3 bytes)
-			size_t utf8_len = 1;
-			if ((c & 0xE0) == 0xC0) {
-				utf8_len = 2; // 2-byte sequence
-			} else if ((c & 0xF0) == 0xE0) {
-				utf8_len = 3; // 3-byte sequence
-			}
-			if (i + utf8_len > input.length()) {
-				break;
-			}
-			memcpy(output->data() + out_idx, input.data() + i, utf8_len);
-			out_idx += utf8_len;
-			i += utf8_len;
+			memcpy(output->data() + out_idx, input.data() + i, length);
+			out_idx += length;
+			i += length;
 		}
 	}
 	output->resize(out_idx);
-	_dbg_assert_(output->size() >= input.size());
 }
 
 std::string NormalizeForSearch(std::string_view input) {

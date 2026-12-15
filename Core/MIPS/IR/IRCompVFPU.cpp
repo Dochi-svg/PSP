@@ -20,7 +20,6 @@
 #include "Common/CPUDetect.h"
 #include "Common/Data/Convert/SmallDataConvert.h"
 #include "Common/Math/math_util.h"
-#include "Core/Compatibility.h"
 #include "Core/Config.h"
 #include "Core/MemMap.h"
 #include "Core/MIPS/MIPS.h"
@@ -100,6 +99,18 @@ namespace MIPSComp {
 		return true;
 	}
 
+	// The same for the matrix's transpose: regs[i] starts a Vec4 holding regs[i], regs[i + 4], ...
+	// Not all matrices that fail IsMatrixVec4 pass this, an offset (like E723) breaks both.
+	static bool IsMatrixTransposedVec4(MatrixSize sz, const u8 regs[16]) {
+		u8 transposed[16];
+		for (int i = 0; i < 4; i++) {
+			for (int j = 0; j < 4; j++) {
+				transposed[i * 4 + j] = regs[j * 4 + i];
+			}
+		}
+		return IsMatrixVec4(sz, transposed);
+	}
+
 	// Vector regs can overlap in all sorts of swizzled ways.
 	// This does allow a single overlap in sregs[i].
 	static bool IsOverlapSafeAllowS(int dreg, int di, int sn, const u8 sregs[], int tn = 0, const u8 tregs[] = NULL) {
@@ -138,16 +149,284 @@ namespace MIPSComp {
 		return true;
 	}
 
+	// The lanes are already a Vec4 reg, used as is.
+	static bool DotLanesAreVec4(const IRFrontend::DotLane lanes[4]) {
+		for (int i = 0; i < 4; i++) {
+			if (lanes[i].reg < 0 || lanes[i].negate || lanes[i].reg != lanes[0].reg + i)
+				return false;
+		}
+		return (lanes[0].reg & 3) == 0;
+	}
+
+	static bool DotLanesRead(const IRFrontend::DotLane lanes[4], int vec) {
+		for (int i = 0; i < 4; i++) {
+			if (lanes[i].reg >= vec && lanes[i].reg < vec + 4)
+				return true;
+		}
+		return false;
+	}
+
+	// Building lane i into vec + i only clobbers what a later lane still has to read.
+	static bool DotLanesBuildableIn(const IRFrontend::DotLane lanes[4], int vec) {
+		for (int i = 0; i < 4; i++) {
+			for (int j = i + 1; j < 4; j++) {
+				if (lanes[j].reg == vec + i)
+					return false;
+			}
+		}
+		return true;
+	}
+
+	bool IRFrontend::BuildDotOperands(const DotLane s[4], const DotLane t[4], int avoid, u8 *sVec, u8 *tVec) {
+		const bool sReady = DotLanesAreVec4(s), tReady = DotLanesAreVec4(t);
+		// The D temp holds the destination when a D prefix masks lanes.
+		const int temps[] = { IRVTEMP_0, js.prefixD == 0 ? IRVTEMP_PFX_D : -1, IRVTEMP_PFX_T, IRVTEMP_PFX_S };
+
+		int sTemp = -1, tTemp = -1;
+		if (!sReady) {
+			for (int temp : temps) {
+				if (temp >= 0 && temp != avoid && !DotLanesRead(t, temp) && DotLanesBuildableIn(s, temp)) {
+					sTemp = temp;
+					break;
+				}
+			}
+			if (sTemp < 0)
+				return false;
+		}
+		if (!tReady) {
+			for (int temp : temps) {
+				// Built after s, so it mustn't overwrite what s is (built or not).
+				const int sVecReg = sReady ? s[0].reg : sTemp;
+				const bool hitsS = sVecReg >= temp && sVecReg < temp + 4;
+				if (temp >= 0 && temp != avoid && temp != sTemp && !hitsS && DotLanesBuildableIn(t, temp)) {
+					tTemp = temp;
+					break;
+				}
+			}
+			if (tTemp < 0)
+				return false;
+		}
+
+		auto build = [&](const DotLane lanes[4], int vec) {
+			// The lanes of one quad in place, the rest constants Vec4Init has (vhdp's s): two vector
+			// ops, which keeps the quad in one register.
+			int quad = -1;
+			u8 blend = 0;
+			float c[4]{};
+			bool vector = true;
+			for (int i = 0; i < 4 && vector; i++) {
+				if (lanes[i].reg < 0) {
+					c[i] = lanes[i].constant;
+				} else if (!lanes[i].negate && (lanes[i].reg & 3) == i && (quad < 0 || quad == lanes[i].reg - i)) {
+					quad = lanes[i].reg - i;
+					blend |= 1 << i;
+				} else {
+					vector = false;
+				}
+			}
+			int init = -1;
+			if (vector && quad >= 0 && quad != vec && blend != 0xF) {
+				// In Vec4Init's order.
+				static const float inits[][4] = {
+					{ 0, 0, 0, 0 }, { 1, 1, 1, 1 }, { -1, -1, -1, -1 },
+					{ 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 }, { 0, 0, 0, 1 },
+				};
+				for (int k = 0; k < (int)(sizeof(inits) / sizeof(inits[0])) && init < 0; k++) {
+					bool match = true;
+					for (int i = 0; i < 4; i++) {
+						if (!(blend & (1 << i)) && memcmp(&inits[k][i], &c[i], sizeof(float)) != 0)
+							match = false;
+					}
+					if (match)
+						init = k;
+				}
+			}
+			if (init >= 0) {
+				ir.Write(IROp::Vec4Init, vec, init);
+				ir.Write(IROp::Vec4Blend, vec, vec, quad, blend);
+				return;
+			}
+			for (int i = 0; i < 4; i++) {
+				if (lanes[i].reg < 0) {
+					ir.WriteSetConstantFloat(vec + i, lanes[i].constant);
+				} else if (lanes[i].negate) {
+					ir.Write(IROp::FNeg, vec + i, lanes[i].reg);
+				} else if (lanes[i].reg != vec + i) {
+					ir.Write(IROp::FMov, vec + i, lanes[i].reg);
+				}
+			}
+		};
+		// s's temp holds no lane of t, and t's temp isn't where s is, so neither clobbers the other.
+		if (!sReady)
+			build(s, sTemp);
+		if (!tReady)
+			build(t, tTemp);
+		*sVec = sReady ? s[0].reg : sTemp;
+		*tVec = tReady ? t[0].reg : tTemp;
+		return true;
+	}
+
+	bool IRFrontend::TryMultiDot(const MultiDot *dots, int count, int terms, int avoid, bool destScratch) {
+		if (!opts.vfpuMultiDot || count < 2 || count > 4 || terms < 2)
+			return false;
+
+		auto sameLanes = [](const DotLane *x, const DotLane *y) {
+			for (int i = 0; i < 4; i++) {
+				if (x[i].reg != y[i].reg || x[i].negate != y[i].negate || (x[i].reg < 0 && x[i].constant != y[i].constant))
+					return false;
+			}
+			return true;
+		};
+		bool sharedA = true, sharedB = true;
+		for (int j = 1; j < count; j++) {
+			sharedA = sharedA && sameLanes(dots[j].a, dots[0].a);
+			sharedB = sharedB && sameLanes(dots[j].b, dots[0].b);
+		}
+		if (!sharedA && !sharedB)
+			return false;
+		auto blockLanes = [&](int j) { return sharedB ? dots[j].a : dots[j].b; };
+		const DotLane *vec = sharedB ? dots[0].b : dots[0].a;
+
+		auto isZero = [](const DotLane &l) { return l.reg < 0 && l.constant == 0.0f; };
+		for (int j = 0; j < count; j++) {
+			for (int i = terms; i < 4; i++) {
+				if (!isZero(blockLanes(j)[i]) || !isZero(vec[i]))
+					return false;
+			}
+		}
+
+		// Find the block: lane k of dot j is its row (base + 4 * i + k), or its Vec4 (base + 4 * k + i).
+		int base = -1;
+		bool transposed = false;
+		int laneOf[4];
+		for (int mode = 0; mode < 2 && base < 0; mode++) {
+			bool ok = true;
+			int b = -1;
+			int used = 0;
+			for (int j = 0; j < count && ok; j++) {
+				const DotLane *l = blockLanes(j);
+				for (int i = 0; i < terms; i++)
+					ok = ok && l[i].reg >= 0 && !l[i].negate;
+				if (!ok)
+					break;
+				int lane, jb;
+				if (mode == 0) {
+					lane = l[0].reg & 3;
+					jb = l[0].reg & ~3;
+				} else {
+					jb = l[0].reg & ~15;
+					lane = (l[0].reg - jb) >> 2;
+					ok = (l[0].reg & 3) == 0;
+				}
+				for (int i = 0; i < terms; i++)
+					ok = ok && l[i].reg == (mode == 0 ? jb + 4 * i + lane : jb + 4 * lane + i);
+				ok = ok && (b < 0 || jb == b) && (used & (1 << lane)) == 0;
+				b = jb;
+				used |= 1 << lane;
+				laneOf[j] = lane;
+			}
+			// The whole block has to be VFPU regs.
+			if (ok && b >= 32 && b + 16 <= 32 + 128) {
+				base = b;
+				transposed = mode == 1;
+			}
+		}
+		if (base < 0)
+			return false;
+
+		// The dots run in order, so none may read an earlier one's result.
+		for (int j = 1; j < count; j++) {
+			for (int k = 0; k < j; k++) {
+				for (int i = 0; i < terms; i++) {
+					if (blockLanes(j)[i].reg == dots[k].dest || vec[i].reg == dots[k].dest)
+						return false;
+				}
+			}
+		}
+
+		bool vecReady = (vec[0].reg & 3) == 0;
+		for (int i = 0; i < terms; i++)
+			vecReady = vecReady && vec[i].reg == vec[0].reg + i && !vec[i].negate;
+
+		// All of them at lane k of one Vec4 can go straight there.
+		const int destVec = dots[0].dest - laneOf[0];
+		bool destDirect = (destVec & 3) == 0 && (destScratch || count == 4);
+		for (int j = 0; j < count; j++)
+			destDirect = destDirect && dots[j].dest == destVec + laneOf[j];
+
+		const int temps[] = { IRVTEMP_0, js.prefixD == 0 ? IRVTEMP_PFX_D : -1, IRVTEMP_PFX_T, IRVTEMP_PFX_S };
+		auto tempFree = [&](int temp, int other) {
+			if (temp < 0 || temp == avoid || temp == other || DotLanesRead(vec, temp))
+				return false;
+			for (int j = 0; j < count; j++) {
+				if (DotLanesRead(blockLanes(j), temp) || (dots[j].dest >= temp && dots[j].dest < temp + 4))
+					return false;
+			}
+			return true;
+		};
+		int vecTemp = -1, destTemp = -1;
+		if (!vecReady) {
+			for (int temp : temps) {
+				if (tempFree(temp, -1)) {
+					vecTemp = temp;
+					break;
+				}
+			}
+			if (vecTemp < 0)
+				return false;
+		}
+		if (!destDirect) {
+			for (int temp : temps) {
+				if (tempFree(temp, vecTemp)) {
+					destTemp = temp;
+					break;
+				}
+			}
+			if (destTemp < 0)
+				return false;
+		}
+
+		if (!vecReady) {
+			for (int i = 0; i < terms; i++) {
+				if (vec[i].reg < 0)
+					ir.WriteSetConstantFloat(vecTemp + i, vec[i].constant);
+				else if (vec[i].negate)
+					ir.Write(IROp::FNeg, vecTemp + i, vec[i].reg);
+				else
+					ir.Write(IROp::FMov, vecTemp + i, vec[i].reg);
+			}
+		}
+		const int out = destDirect ? destVec : destTemp;
+		// The lanes no dot goes to (in a temp or the caller's scratch, then).
+		u32 skip = 0xF;
+		for (int j = 0; j < count; j++)
+			skip &= ~(1 << laneOf[j]);
+		ir.Write(IROp::Vec4VfpuMultiDot, out, base, vecReady ? vec[0].reg : vecTemp, terms | (transposed ? IRMULTIDOT_TRANSPOSED : 0) | (skip << IRMULTIDOT_SKIP_SHIFT));
+		if (!destDirect) {
+			for (int j = 0; j < count; j++)
+				ir.Write(IROp::FMov, dots[j].dest, destTemp + laneOf[j]);
+		}
+		return true;
+	}
+
+	// True if the prefix only touches lanes the op has. A position past the size may only be the
+	// identity, and a position within it may not name a lane past it (which zeroes the result lane
+	// on hardware, see cpu/vfpu/prefix_ctrl - the interpreter handles that).
 	static bool IsPrefixWithinSize(u32 prefix, VectorSize sz) {
 		int n = GetNumVectorElements(sz);
-		for (int i = n; i < 4; i++) {
-			int regnum = (prefix >> (i * 2)) & 3;
-			int abs = (prefix >> (8 + i)) & 1;
-			int negate = (prefix >> (16 + i)) & 1;
-			int constants = (prefix >> (12 + i)) & 1;
-			if (regnum >= n && !constants) {
+		for (int i = 0; i < 4; i++) {
+			int regnum = VFPUPrefixSwizzle(prefix, i);
+			bool abs = VFPUPrefixAbs(prefix, i);
+			bool negate = VFPUPrefixNegate(prefix, i);
+			bool constants = VFPUPrefixIsConstant(prefix, i);
+			if (constants) {
+				continue;
+			}
+			if (i >= n) {
 				if (abs || negate || regnum != i)
 					return false;
+			} else if (regnum >= n) {
+				return false;
 			}
 		}
 
@@ -157,6 +436,7 @@ namespace MIPSComp {
 	static bool IsPrefixWithinSize(u32 prefix, MIPSOpcode op) {
 		return IsPrefixWithinSize(prefix, GetVecSize(op));
 	}
+
 
 	void IRFrontend::Comp_VPFX(MIPSOpcode op) {
 		CONDITIONAL_DISABLE(VFPU_XFER);
@@ -195,7 +475,6 @@ namespace MIPSComp {
 
 		int n = GetNumVectorElements(sz);
 		u8 origV[4]{};
-		static const float constantArray[8] = { 0.f, 1.f, 2.f, 0.5f, 3.f, 1.f / 3.f, 0.25f, 1.f / 6.f };
 
 		for (int i = 0; i < n; i++)
 			origV[i] = vregs[i];
@@ -240,13 +519,14 @@ namespace MIPSComp {
 				}
 			}
 
-			// Check if we're just zeroing certain lanes - this is common.
+			// Check if we're just setting certain lanes to 0 or 1 - this is common (x, y, z, 1).
 			u32 zeroedLanes = 0;
+			u32 oneLanes = 0;
 			for (int i = 0; i < 4; ++i) {
-				int regnum = (prefix >> (i * 2)) & 3;
-				int abs = (prefix >> (8 + i)) & 1;
-				int negate = (prefix >> (16 + i)) & 1;
-				int constants = (prefix >> (12 + i)) & 1;
+				int regnum = VFPUPrefixSwizzle(prefix, i);
+				bool abs = VFPUPrefixAbs(prefix, i);
+				bool negate = VFPUPrefixNegate(prefix, i);
+				bool constants = VFPUPrefixIsConstant(prefix, i);
 
 				if (!constants && regnum == i && !abs && !negate)
 					continue;
@@ -254,26 +534,42 @@ namespace MIPSComp {
 					zeroedLanes |= 1 << i;
 					continue;
 				}
+				if (constants && regnum == 1 && abs == 0 && !negate) {
+					oneLanes |= 1 << i;
+					continue;
+				}
 
 				// Nope, it has something else going on.
-				zeroedLanes = -1;
+				zeroedLanes = (u32)-1;
 				break;
 			}
 
-			if (zeroedLanes != -1) {
-				InitRegs(vregs, tempReg);
-				ir.Write(IROp::Vec4Init, vregs[0], (int)Vec4Init::AllZERO);
-				ir.Write(IROp::Vec4Blend, vregs[0], origV[0], vregs[0], zeroedLanes);
-				return;
+			// With ones, only where Vec4 ops are worth it: lane by lane, it's two ops per lane more than the
+			// constant alone.
+			if (zeroedLanes != (u32)-1 && (oneLanes == 0 || opts.preferVec4)) {
+				// A Vec4Init with ones in the lanes that get one, and zeroes in those that get zero.
+				static const struct { Vec4Init init; u32 ones; } inits[] = {
+					{ Vec4Init::AllZERO, 0x0 }, { Vec4Init::AllONE, 0xF }, { Vec4Init::Set_1000, 0x1 },
+					{ Vec4Init::Set_0100, 0x2 }, { Vec4Init::Set_0010, 0x4 }, { Vec4Init::Set_0001, 0x8 },
+				};
+				const u32 constLanes = zeroedLanes | oneLanes;
+				for (const auto &entry : inits) {
+					if ((entry.ones & constLanes) != oneLanes)
+						continue;
+					InitRegs(vregs, tempReg);
+					ir.Write(IROp::Vec4Init, vregs[0], (int)entry.init);
+					ir.Write(IROp::Vec4Blend, vregs[0], origV[0], vregs[0], constLanes);
+					return;
+				}
 			}
 		}
 
 		// Alright, fall back to the generic approach.
 		for (int i = 0; i < n; i++) {
-			int regnum = (prefix >> (i * 2)) & 3;
-			int abs = (prefix >> (8 + i)) & 1;
-			int negate = (prefix >> (16 + i)) & 1;
-			int constants = (prefix >> (12 + i)) & 1;
+			int regnum = VFPUPrefixSwizzle(prefix, i);
+			bool abs = VFPUPrefixAbs(prefix, i);
+			bool negate = VFPUPrefixNegate(prefix, i);
+			bool constants = VFPUPrefixIsConstant(prefix, i);
 
 			// Unchanged, hurray.
 			if (!constants && regnum == i && !abs && !negate)
@@ -284,8 +580,9 @@ namespace MIPSComp {
 			if (!constants) {
 				if (regnum >= n) {
 					// Depends on the op, but often zero.
-					ir.Write(IROp::SetConstF, vregs[i], ir.AddConstantFloat(0.0f));
+					ir.WriteSetConstantFloat(vregs[i], 0.0f);
 				} else if (abs) {
+					// Could have a FNAbs op, but probably not worth it.
 					ir.Write(IROp::FAbs, vregs[i], origV[regnum]);
 					if (negate)
 						ir.Write(IROp::FNeg, vregs[i], vregs[i]);
@@ -296,11 +593,7 @@ namespace MIPSComp {
 						ir.Write(IROp::FMov, vregs[i], origV[regnum]);
 				}
 			} else {
-				if (negate) {
-					ir.Write(IROp::SetConstF, vregs[i], ir.AddConstantFloat(-constantArray[regnum + (abs << 2)]));
-				} else {
-					ir.Write(IROp::SetConstF, vregs[i], ir.AddConstantFloat(constantArray[regnum + (abs << 2)]));
-				}
+				ir.WriteSetConstantFloat(vregs[i], VFPUPrefixConstant(prefix, i));
 			}
 		}
 	}
@@ -350,10 +643,6 @@ namespace MIPSComp {
 		}
 	}
 
-	inline int GetDSat(int prefix, int i) {
-		return (prefix >> (i * 2)) & 3;
-	}
-
 	// "D" prefix is really a post process. No need to allocate a temporary register (except
 	// dummies to simulate writemask, which is done in GetVectorRegsPrefixD
 	void IRFrontend::ApplyPrefixD(u8 *vregs, VectorSize sz, int vectorReg) {
@@ -367,7 +656,7 @@ namespace MIPSComp {
 		for (int i = 0; i < n; i++) {
 			if (js.VfpuWriteMask(i))
 				continue;
-			int sat = GetDSat(js.prefixD, i);
+			int sat = VFPUPrefixSat(js.prefixD, i);
 			if (sat == 1) {
 				// clamped = x < 0 ? (x > 1 ? 1 : x) : x [0, 1]
 				ir.Write(IROp::FSat0_1, vregs[i], vregs[i]);
@@ -378,10 +667,10 @@ namespace MIPSComp {
 	}
 
 	void IRFrontend::ApplyPrefixDMask(u8 *vregs, VectorSize sz, int vectorReg) {
-		if (IsVec4(sz, vregs) && js.VfpuWriteMask() != 0 && opts.preferVec4) {
-			u8 origV[4];
-			GetVectorRegs(origV, sz, vectorReg);
-
+		u8 origV[4];
+		GetVectorRegs(origV, sz, vectorReg);
+		// vregs can be all temps (so a Vec4) without the destination being one, if every lane is masked.
+		if (IsVec4(sz, vregs) && IsVec4(sz, origV) && js.VfpuWriteMask() != 0 && opts.preferVec4) {
 			// Just keep the original values where it was masked.
 			ir.Write(IROp::Vec4Blend, origV[0], vregs[0], origV[0], js.VfpuWriteMask());
 
@@ -399,13 +688,31 @@ namespace MIPSComp {
 
 		CheckMemoryBreakpoint(rs, offset);
 
+		if (js.kernelMode) {
+			// Through a GPR and the kernel loads and stores, which handle hardware registers, as
+			// Comp_FPULS does.
+			switch (op >> 26) {
+			case 50: //lv.s
+				ir.Write(IROp::LoadKernel32, IRTEMP_0, rs, 0, offset);
+				ir.Write(IROp::FMovFromGPR, vfpuBase + voffset[vt], IRTEMP_0);
+				return;
+			case 58: //sv.s
+				ir.Write(IROp::FMovToGPR, IRTEMP_0, vfpuBase + voffset[vt]);
+				ir.Write(IROp::StoreKernel32, IRTEMP_0, rs, 0, offset);
+				return;
+			default:
+				DISABLE;
+				return;
+			}
+		}
+
 		switch (op >> 26) {
 		case 50: //lv.s
-			ir.Write(IROp::LoadFloat, vfpuBase + voffset[vt], rs, ir.AddConstant(offset));
+			ir.Write(IROp::LoadFloat, vfpuBase + voffset[vt], rs, 0, offset);
 			break;
 
 		case 58: //sv.s
-			ir.Write(IROp::StoreFloat, vfpuBase + voffset[vt], rs, ir.AddConstant(offset));
+			ir.Write(IROp::StoreFloat, vfpuBase + voffset[vt], rs, 0, offset);
 			break;
 
 		default:
@@ -423,6 +730,13 @@ namespace MIPSComp {
 		GetVectorRegs(vregs, V_Quad, vt);
 
 		CheckMemoryBreakpoint(rs, imm);
+
+		if (js.kernelMode) {
+			// Send all memory accesses to the interpreter in kernel mode.
+			// TODO: Do something faster - but it hardly matters, currently this is VSH-only.
+			DISABLE;
+			return;
+		}
 
 		enum class LSVType {
 			INVALID,
@@ -461,29 +775,29 @@ namespace MIPSComp {
 		switch (optype) {
 		case LSVType::LVQ:
 			if (IsVec4(V_Quad, vregs)) {
-				ir.Write(IROp::LoadVec4, vregs[0], rs, ir.AddConstant(imm));
+				ir.Write(IROp::LoadVec4, vregs[0], rs, 0, imm);
 			} else {
-				// Let's not even bother with "vertical" loads for now.
+				// Fall back to individual reads for vertical vector stores.
 				if (!g_Config.bFastMemory)
 					ir.Write(IROp::ValidateAddress128, 0, (u8)rs, 0, (u32)imm);
-				ir.Write(IROp::LoadFloat, vregs[0], rs, ir.AddConstant(imm));
-				ir.Write(IROp::LoadFloat, vregs[1], rs, ir.AddConstant(imm + 4));
-				ir.Write(IROp::LoadFloat, vregs[2], rs, ir.AddConstant(imm + 8));
-				ir.Write(IROp::LoadFloat, vregs[3], rs, ir.AddConstant(imm + 12));
+				ir.Write(IROp::LoadFloat, vregs[0], rs, 0, imm);
+				ir.Write(IROp::LoadFloat, vregs[1], rs, 0, imm + 4);
+				ir.Write(IROp::LoadFloat, vregs[2], rs, 0, imm + 8);
+				ir.Write(IROp::LoadFloat, vregs[3], rs, 0, imm + 12);
 			}
 			break;
 
 		case LSVType::SVQ:
 			if (IsVec4(V_Quad, vregs)) {
-				ir.Write(IROp::StoreVec4, vregs[0], rs, ir.AddConstant(imm));
+				ir.Write(IROp::StoreVec4, vregs[0], rs, 0, imm);
 			} else {
-				// Let's not even bother with "vertical" stores for now.
+				// Fall back to individual writes for vertical vector stores.
 				if (!g_Config.bFastMemory)
 					ir.Write(IROp::ValidateAddress128, 0, (u8)rs, 1, (u32)imm);
-				ir.Write(IROp::StoreFloat, vregs[0], rs, ir.AddConstant(imm));
-				ir.Write(IROp::StoreFloat, vregs[1], rs, ir.AddConstant(imm + 4));
-				ir.Write(IROp::StoreFloat, vregs[2], rs, ir.AddConstant(imm + 8));
-				ir.Write(IROp::StoreFloat, vregs[3], rs, ir.AddConstant(imm + 12));
+				ir.Write(IROp::StoreFloat, vregs[0], rs, 0, imm);
+				ir.Write(IROp::StoreFloat, vregs[1], rs, 0, imm + 4);
+				ir.Write(IROp::StoreFloat, vregs[2], rs, 0, imm + 8);
+				ir.Write(IROp::StoreFloat, vregs[3], rs, 0, imm + 12);
 			}
 			break;
 
@@ -491,7 +805,8 @@ namespace MIPSComp {
 		case LSVType::LVRQ:
 		case LSVType::SVLQ:
 		case LSVType::SVRQ:
-			// These are pretty uncommon unless paired.
+			// These are pretty uncommon unless paired (which would be caught above).
+			// Fall back to interpreter.
 			DISABLE;
 			break;
 
@@ -521,7 +836,7 @@ namespace MIPSComp {
 			ir.Write(IROp::Vec4Init, dregs[0], (int)(type == 6 ? Vec4Init::AllZERO : Vec4Init::AllONE));
 		} else {
 			for (int i = 0; i < n; i++) {
-				ir.Write(IROp::SetConstF, dregs[i], ir.AddConstantFloat(type == 6 ? 0.0f : 1.0f));
+				ir.WriteSetConstantFloat(dregs[i], type == 6 ? 0.0f : 1.0f);
 			}
 		}
 		ApplyPrefixD(dregs, sz, vd);
@@ -549,14 +864,14 @@ namespace MIPSComp {
 		} else {
 			switch (sz) {
 			case V_Pair:
-				ir.Write(IROp::SetConstF, dregs[0], ir.AddConstantFloat((vd & 1) == 0 ? 1.0f : 0.0f));
-				ir.Write(IROp::SetConstF, dregs[1], ir.AddConstantFloat((vd & 1) == 1 ? 1.0f : 0.0f));
+				ir.WriteSetConstantFloat(dregs[0], (vd & 1) == 0 ? 1.0f : 0.0f);
+				ir.WriteSetConstantFloat(dregs[1], (vd & 1) == 1 ? 1.0f : 0.0f);
 				break;
 			case V_Quad:
-				ir.Write(IROp::SetConstF, dregs[0], ir.AddConstantFloat((vd & 3) == 0 ? 1.0f : 0.0f));
-				ir.Write(IROp::SetConstF, dregs[1], ir.AddConstantFloat((vd & 3) == 1 ? 1.0f : 0.0f));
-				ir.Write(IROp::SetConstF, dregs[2], ir.AddConstantFloat((vd & 3) == 2 ? 1.0f : 0.0f));
-				ir.Write(IROp::SetConstF, dregs[3], ir.AddConstantFloat((vd & 3) == 3 ? 1.0f : 0.0f));
+				ir.WriteSetConstantFloat(dregs[0], (vd & 3) == 0 ? 1.0f : 0.0f);
+				ir.WriteSetConstantFloat(dregs[1], (vd & 3) == 1 ? 1.0f : 0.0f);
+				ir.WriteSetConstantFloat(dregs[2], (vd & 3) == 2 ? 1.0f : 0.0f);
+				ir.WriteSetConstantFloat(dregs[3], (vd & 3) == 3 ? 1.0f : 0.0f);
 				break;
 			default:
 				INVALIDOP;
@@ -577,16 +892,20 @@ namespace MIPSComp {
 		// d[N,M] = CONST[N,M]
 
 		int vd = _VD;
-		if (IsMatrixTransposed(vd)) {
-			// All outputs are transpositionally symmetric, so should be fine.
-			vd = TransposeMatrixReg(vd);
+		u8 dregs[16]{};
+		GetMatrixRegs(dregs, sz, vd);
+		// The constants are symmetric, so a transposed matrix comes out as Vec4s taken in transposed
+		// order. (Flipping the transposed bit instead names other registers for a matrix with an
+		// offset, which wraps around.)
+		if (!IsMatrixVec4(sz, dregs)) {
+			u8 dt[16];
+			for (int k = 0; k < 16; k++)
+				dt[k] = dregs[(k % 4) * 4 + k / 4];
+			if (IsMatrixVec4(sz, dt))
+				memcpy(dregs, dt, sizeof(dt));
 		}
-
-		if (sz != M_4x4) {
+		if (!IsMatrixVec4(sz, dregs)) {
 			// 3x3 is decently common.  It expands a lot, but let's set each.
-			u8 dregs[16];
-			GetMatrixRegs(dregs, sz, vd);
-
 			// TODO: It might be worth using Vec4Blend for 3x3 to mask w.
 			int n = GetMatrixSide(sz);
 			for (int y = 0; y < n; ++y) {
@@ -594,19 +913,19 @@ namespace MIPSComp {
 					switch ((op >> 16) & 0xF) {
 					case 3: // vmidt
 						if (x == 0 && y == 0)
-							ir.Write(IROp::SetConstF, dregs[y * 4 + x], ir.AddConstantFloat(1.0f));
+							ir.WriteSetConstantFloat(dregs[y * 4 + x], 1.0f);
 						else if (x == y)
 							ir.Write(IROp::FMov, dregs[y * 4 + x], dregs[0]);
 						else
-							ir.Write(IROp::SetConstF, dregs[y * 4 + x], ir.AddConstantFloat(0.0f));
+							ir.WriteSetConstantFloat(dregs[y * 4 + x], 0.0f);
 						break;
 					case 6: // vmzero
 						// Likely to be fast.
-						ir.Write(IROp::SetConstF, dregs[y * 4 + x], ir.AddConstantFloat(0.0f));
+						ir.WriteSetConstantFloat(dregs[y * 4 + x], 0.0f);
 						break;
 					case 7: // vmone
 						if (x == 0 && y == 0)
-							ir.Write(IROp::SetConstF, dregs[y * 4 + x], ir.AddConstantFloat(1.0f));
+							ir.WriteSetConstantFloat(dregs[y * 4 + x], 1.0f);
 						else
 							ir.Write(IROp::FMov, dregs[y * 4 + x], dregs[0]);
 						break;
@@ -618,14 +937,8 @@ namespace MIPSComp {
 			return;
 		}
 
-		// Not really about trying here, it will work if enabled.
-		VectorSize vsz = GetVectorSize(sz);
-		u8 vecs[4];
-		GetMatrixColumns(vd, sz, vecs);
+		// Each Vec4 of dregs in turn (lane i of the i-th is the diagonal).
 		for (int i = 0; i < 4; i++) {
-			u8 vec[4];
-			GetVectorRegs(vec, vsz, vecs[i]);
-			// As they are columns, they will be nicely consecutive.
 			Vec4Init init;
 			switch ((op >> 16) & 0xF) {
 			case 3:
@@ -641,7 +954,7 @@ namespace MIPSComp {
 				INVALIDOP;
 				return;
 			}
-			ir.Write(IROp::Vec4Init, vec[0], (int)init);
+			ir.Write(IROp::Vec4Init, dregs[i * 4], (int)init);
 		}
 	}
 
@@ -670,22 +983,18 @@ namespace MIPSComp {
 		GetVectorRegsPrefixT(tregs, sz, vt);
 		GetVectorRegsPrefixD(dregs, V_Single, vd);
 
-		ir.Write(IROp::FMul, IRVTEMP_0, sregs[0], tregs[0]);
-
-		for (int i = 1; i < n; i++) {
-			if (i == n - 1) {
-				ir.Write(IROp::FAdd, IRVTEMP_0, IRVTEMP_0, tregs[i]);
-			} else {
-				ir.Write(IROp::FMul, IRVTEMP_0 + 1, sregs[i], tregs[i]);
-				ir.Write(IROp::FAdd, IRVTEMP_0, IRVTEMP_0, IRVTEMP_0 + 1);
-			}
+		// s's last lane is 1, so t's is added in.
+		DotLane sl[4], tl[4];
+		for (int i = 0; i < 4; i++) {
+			sl[i] = i < n - 1 ? DotReg(sregs[i]) : DotConst(i == n - 1 ? 1.0f : 0.0f);
+			tl[i] = i < n ? DotReg(tregs[i]) : DotConst(0.0f);
 		}
-
-		ir.Write(IROp::FMov, dregs[0], IRVTEMP_0);
+		u8 sv, tv;
+		if (!BuildDotOperands(sl, tl, -1, &sv, &tv))
+			DISABLE;
+		ir.Write(IROp::Vec4VfpuDot, dregs[0], sv, tv);
 		ApplyPrefixD(dregs, V_Single, vd);
 	}
-
-	alignas(16) static const float vavg_table[4] = { 1.0f, 1.0f / 2.0f, 1.0f / 3.0f, 1.0f / 4.0f };
 
 	void IRFrontend::Comp_Vhoriz(MIPSOpcode op) {
 		CONDITIONAL_DISABLE(VFPU_VEC);
@@ -706,22 +1015,22 @@ namespace MIPSComp {
 		GetVectorRegsPrefixS(sregs, sz, _VS);
 		GetVectorRegsPrefixD(dregs, V_Single, _VD);
 
-		// We have to start at +0.000 in case any values are -0.000.
-		ir.Write(IROp::SetConstF, IRVTEMP_0, ir.AddConstantFloat(0.0f));
-		for (int i = 0; i < n; ++i) {
-			ir.Write(IROp::FAdd, IRVTEMP_0, IRVTEMP_0, sregs[i]);
+		// Dot products with constants from the T prefix in every lane: ones for vfad, 1/n for
+		// vavg (0 for vavg.s), as in the interpreter. An S constant past n is added in too
+		// (cpu/vfpu/prefix_lanes), which IsPrefixWithinSize() lets through.
+		const bool vavg = ((op >> 16) & 31) == 7;
+		static const float vavgConst[4] = { 0.0f, 0.5f, 1.0f / 3.0f, 0.25f };
+		const float c = vavg ? vavgConst[n - 1] : 1.0f;
+		DotLane sl[4], tl[4];
+		for (int i = 0; i < 4; i++) {
+			const bool constantLane = i >= n && VFPUPrefixIsConstant(js.prefixS, i);
+			sl[i] = i < n ? DotReg(sregs[i]) : DotConst(constantLane ? VFPUPrefixConstant(js.prefixS, i) : 0.0f);
+			tl[i] = DotConst(c);
 		}
-
-		switch ((op >> 16) & 31) {
-		case 6:  // vfad
-			ir.Write(IROp::FMov, dregs[0], IRVTEMP_0);
-			break;
-		case 7:  // vavg
-			ir.Write(IROp::SetConstF, IRVTEMP_0 + 1, ir.AddConstantFloat(vavg_table[n - 1]));
-			ir.Write(IROp::FMul, dregs[0], IRVTEMP_0, IRVTEMP_0 + 1);
-			break;
-		}
-
+		u8 sv, tv;
+		if (!BuildDotOperands(sl, tl, -1, &sv, &tv))
+			DISABLE;
+		ir.Write(IROp::Vec4VfpuDot, dregs[0], sv, tv);
 		ApplyPrefixD(dregs, V_Single, _VD);
 	}
 
@@ -741,42 +1050,55 @@ namespace MIPSComp {
 		VectorSize sz = GetVecSize(op);
 		int n = GetNumVectorElements(sz);
 
+		// On the PSP, lanes past n where both prefixes are constants add their product, and the rest
+		// read zero (cpu/vfpu/prefix_lanes). IsPrefixWithinSize() lets those through.
+		auto constantLane = [&](int i) {
+			return i >= n && VFPUPrefixIsConstant(js.prefixS, i) && VFPUPrefixIsConstant(js.prefixT, i);
+		};
+
 		// TODO: Force read one of them into regs? probably not.
 		u8 sregs[4], tregs[4], dregs[1];
 		GetVectorRegsPrefixS(sregs, sz, vs);
 		GetVectorRegsPrefixT(tregs, sz, vt);
 		GetVectorRegsPrefixD(dregs, V_Single, vd);
 
-		if (IsVec4(sz, sregs) && IsVec4(sz, tregs)) {
-			if (IsOverlapSafe(dregs[0], n, sregs, n, tregs)) {
-				ir.Write(IROp::Vec4Dot, dregs[0], sregs[0], tregs[0]);
-			} else {
-				ir.Write(IROp::Vec4Dot, IRVTEMP_0, sregs[0], tregs[0]);
-				ir.Write(IROp::FMov, dregs[0], IRVTEMP_0);
+		// A run of vdots against one vector (a matrix times a vector, written out) goes as one
+		// Vec4VfpuMultiDot, eating the rest of the run.
+		if (opts.vfpuMultiDot && opts.vfpuDotRuns && js.HasNoPrefix() && !js.inDelaySlot && n >= 2) {
+			MultiDot dots[4];
+			int count = 0;
+			for (; count < 4; count++) {
+				const MIPSOpcode next = count == 0 ? op : GetOffsetInstruction(count);
+				if ((next.encoding & 0xFF808080) != (op.encoding & 0xFF808080))
+					break;
+				u8 s[4], t[4], d[1];
+				GetVectorRegs(s, sz, (next.encoding >> 8) & 0x7F);
+				GetVectorRegs(t, sz, (next.encoding >> 16) & 0x7F);
+				GetVectorRegs(d, V_Single, next.encoding & 0x7F);
+				for (int i = 0; i < 4; i++) {
+					dots[count].a[i] = i < n ? DotReg(s[i]) : DotConst(0.0f);
+					dots[count].b[i] = i < n ? DotReg(t[i]) : DotConst(0.0f);
+				}
+				dots[count].dest = d[0];
 			}
-			ApplyPrefixD(dregs, V_Single, vd);
-			return;
-		} else if (IsVec3of4(sz, sregs) && IsVec3of4(sz, tregs) && opts.preferVec4Dot) {
-			// Note: this is often worse than separate muliplies and adds on x86.
-			if (IsOverlapSafe(dregs[0], n, tregs) || sregs[0] == tregs[0]) {
-				// Nice example of this in Fat Princess (US) in block 088181A0 (hot.)
-				// Create a temporary copy of S with the last element zeroed.
-				ir.Write(IROp::Vec4Init, IRVTEMP_0, (int)Vec4Init::AllZERO);
-				ir.Write(IROp::Vec4Blend, IRVTEMP_0, IRVTEMP_0, sregs[0], 0x7);
-				// Now we can just dot like normal, with the last element effectively masked.
-				ir.Write(IROp::Vec4Dot, dregs[0], IRVTEMP_0, sregs[0] == tregs[0] ? IRVTEMP_0 : tregs[0]);
-				ApplyPrefixD(dregs, V_Single, vd);
-				return;
+			for (int c = count; c >= 2; c--) {
+				if (TryMultiDot(dots, c, n, -1, false)) {
+					for (int k = 1; k < c; k++)
+						EatInstruction(GetOffsetInstruction(1));
+					return;
+				}
 			}
 		}
 
-		int temp0 = IRVTEMP_0;
-		int temp1 = IRVTEMP_0 + 1;
-		ir.Write(IROp::FMul, temp0, sregs[0], tregs[0]);
-		for (int i = 1; i < n; i++) {
-			ir.Write(IROp::FMul, temp1, sregs[i], tregs[i]);
-			ir.Write(IROp::FAdd, i == (n - 1) ? dregs[0] : temp0, temp0, temp1);
+		DotLane sl[4], tl[4];
+		for (int i = 0; i < 4; i++) {
+			sl[i] = i < n ? DotReg(sregs[i]) : DotConst(constantLane(i) ? VFPUPrefixConstant(js.prefixS, i) : 0.0f);
+			tl[i] = i < n ? DotReg(tregs[i]) : DotConst(constantLane(i) ? VFPUPrefixConstant(js.prefixT, i) : 0.0f);
 		}
+		u8 sv, tv;
+		if (!BuildDotOperands(sl, tl, -1, &sv, &tv))
+			DISABLE;
+		ir.Write(IROp::Vec4VfpuDot, dregs[0], sv, tv);
 		ApplyPrefixD(dregs, V_Single, vd);
 	}
 
@@ -850,7 +1172,7 @@ namespace MIPSComp {
 		case VecDo3Op::VMAX:
 		case VecDo3Op::VSGE:
 		case VecDo3Op::VSLT:
-			allowSIMD = false;
+			allowSIMD = opts.moreVec4Ops;
 			break;
 		case VecDo3Op::INVALID:  // Can't happen, but to avoid compiler warnings
 			break;
@@ -885,6 +1207,18 @@ namespace MIPSComp {
 				break;
 			case VecDo3Op::VMUL: // d[i] = s[i] * t[i]; break; //vmul
 				opFunc = IROp::Vec4Mul;
+				break;
+			case VecDo3Op::VMIN:
+				opFunc = IROp::Vec4Min;
+				break;
+			case VecDo3Op::VMAX:
+				opFunc = IROp::Vec4Max;
+				break;
+			case VecDo3Op::VSLT:
+				opFunc = IROp::Vec4Slt;
+				break;
+			case VecDo3Op::VSGE:
+				opFunc = IROp::Vec4Sge;
 				break;
 			default:
 				// Leave it Nop, disabled below.
@@ -939,7 +1273,7 @@ namespace MIPSComp {
 			case VecDo3Op::VSGE: // vsge
 				ir.Write(IROp::FCmp, (int)IRFpCompareMode::LessUnordered, sregs[i], tregs[i]);
 				ir.Write(IROp::FpCondToReg, IRTEMP_1);
-				ir.Write(IROp::XorConst, IRTEMP_1, IRTEMP_1, ir.AddConstant(1));
+				ir.Write(IROp::XorConst, IRTEMP_1, IRTEMP_1, 0, 1);
 				ir.Write(IROp::FMovFromGPR, tempregs[i], IRTEMP_1);
 				ir.Write(IROp::FCvtSW, tempregs[i], tempregs[i]);
 				break;
@@ -955,7 +1289,7 @@ namespace MIPSComp {
 		}
 
 		if (type == VecDo3Op::VSGE || type == VecDo3Op::VSLT) {
-			ir.Write(IROp::FpCondFromReg, IRTEMP_0);
+			ir.Write(IROp::FpCondFromReg, 0, IRTEMP_0);
 		}
 
 		for (int i = 0; i < n; i++) {
@@ -1098,13 +1432,13 @@ namespace MIPSComp {
 				ir.Write(IROp::FCos, tempregs[i], sregs[i]);
 				break;
 			case 20: // d[i] = powf(2.0f, s[i]); break; //vexp2
-				DISABLE;
+				ir.Write(IROp::FExp2, tempregs[i], sregs[i]);
 				break;
 			case 21: // d[i] = logf(s[i])/log(2.0f); break; //vlog2
-				DISABLE;
+				ir.Write(IROp::FLog2, tempregs[i], sregs[i]);
 				break;
 			case 22: // d[i] = sqrtf(s[i]); break; //vsqrt
-				ir.Write(IROp::FSqrt, tempregs[i], sregs[i]);
+				ir.Write(IROp::FVSqrt, tempregs[i], sregs[i]);
 				break;
 			case 23: // d[i] = asinf(s[i]) / M_PI_2; break; //vasin
 				ir.Write(IROp::FAsin, tempregs[i], sregs[i]);
@@ -1118,7 +1452,9 @@ namespace MIPSComp {
 				ir.Write(IROp::FNeg, tempregs[i], tempregs[i]);
 				break;
 			case 28: // d[i] = 1.0f / expf(s[i] * (float)M_LOG2E); break; // vrexp2
-				DISABLE;
+				// exp2(-x), as vfpu_rexp2 computes it.
+				ir.Write(IROp::FNeg, tempregs[i], sregs[i]);
+				ir.Write(IROp::FExp2, tempregs[i], tempregs[i]);
 				break;
 			default:
 				INVALIDOP;
@@ -1147,16 +1483,27 @@ namespace MIPSComp {
 
 		uint8_t imm = (op >> 16) & 0x1f;
 
-		u8 sregs[4], dregs[4];
+		u8 sregs[4], dregs[4], outregs[4];
 		GetVectorRegsPrefixS(sregs, sz, _VS);
 		GetVectorRegsPrefixD(dregs, sz, _VD);
+		if (opts.moreVec4Ops && IsVec4(sz, dregs) && IsVec4(sz, sregs)) {
+			ir.Write(IROp::Vec4CvtScaledSW, dregs[0], sregs[0], imm);
+			ApplyPrefixD(dregs, sz, _VD);
+			return;
+		}
+		// Through temps if a lane would be written before a later one reads it.
+		const bool direct = IsOverlapSafeAllowS(n, dregs, n, sregs);
+		for (int i = 0; i < n; i++)
+			outregs[i] = direct ? dregs[i] : IRVTEMP_0 + i;
 
 		for (int i = 0; i < n; i++) {
 			if (imm == 0)
-				ir.Write(IROp::FCvtSW, dregs[i], sregs[i]);
+				ir.Write(IROp::FCvtSW, outregs[i], sregs[i]);
 			else
-				ir.Write(IROp::FCvtScaledSW, dregs[i], sregs[i], imm);
+				ir.Write(IROp::FCvtScaledSW, outregs[i], sregs[i], imm);
 		}
+		for (int i = 0; i < n && !direct; i++)
+			ir.Write(IROp::FMov, dregs[i], outregs[i]);
 		ApplyPrefixD(dregs, sz, _VD);
 	}
 
@@ -1168,8 +1515,53 @@ namespace MIPSComp {
 
 		// Vector expand half to float
 		// d[N*2] = float(lowerhalf(s[N])), d[N*2+1] = float(upperhalf(s[N]))
+		// Sizes above pair act like pair.
+		VectorSize sz = GetVecSize(op);
+		VectorSize outsize = sz == V_Single ? V_Pair : V_Quad;
+		int nOut = GetNumVectorElements(outsize);
 
-		DISABLE;
+		u8 sregs[4], dregs[4];
+		GetVectorRegsPrefixS(sregs, sz, _VS);
+		GetVectorRegsPrefixD(dregs, outsize, _VD);
+
+		// Through temps, since d may overlap s.
+		for (int i = 0; i < nOut; i++) {
+			ir.Write(IROp::FHalfToFloat, IRVTEMP_0 + i, sregs[i / 2], i & 1);
+		}
+		for (int i = 0; i < nOut; i++) {
+			ir.Write(IROp::FMov, dregs[i], IRVTEMP_0 + i);
+		}
+
+		ApplyPrefixD(dregs, outsize, _VD);
+	}
+
+	void IRFrontend::Comp_Vf2h(MIPSOpcode op) {
+		CONDITIONAL_DISABLE(VFPU_VEC);
+		// The prefixes act oddly here (the S swizzle applies to all four lanes), so leave those to the interpreter.
+		if (!js.HasNoPrefix()) {
+			DISABLE;
+		}
+
+		// Vector pack float to half
+		// d[N] = half(s[N*2]) | half(s[N*2+1]) << 16
+		VectorSize sz = GetVecSize(op);
+		if (sz != V_Pair && sz != V_Quad) {
+			DISABLE;
+		}
+		VectorSize outsize = sz == V_Pair ? V_Single : V_Pair;
+		int nOut = GetNumVectorElements(outsize);
+
+		u8 sregs[4], dregs[2];
+		GetVectorRegs(sregs, sz, _VS);
+		GetVectorRegs(dregs, outsize, _VD);
+
+		// Through temps, since d may overlap s.
+		for (int i = 0; i < nOut; i++) {
+			ir.Write(IROp::FFloatToHalf2, IRVTEMP_0 + i, sregs[i * 2], sregs[i * 2 + 1]);
+		}
+		for (int i = 0; i < nOut; i++) {
+			ir.Write(IROp::FMov, dregs[i], IRVTEMP_0 + i);
+		}
 	}
 
 	void IRFrontend::Comp_Vf2i(MIPSOpcode op) {
@@ -1187,9 +1579,13 @@ namespace MIPSComp {
 
 		uint8_t imm = (op >> 16) & 0x1f;
 
-		u8 sregs[4], dregs[4];
+		u8 sregs[4], dregs[4], outregs[4];
 		GetVectorRegsPrefixS(sregs, sz, _VS);
 		GetVectorRegsPrefixD(dregs, sz, _VD);
+		// Through temps if a lane would be written before a later one reads it.
+		const bool direct = IsOverlapSafeAllowS(n, dregs, n, sregs);
+		for (int i = 0; i < n; i++)
+			outregs[i] = direct ? dregs[i] : IRVTEMP_0 + i;
 
 		// Same values as FCR31.
 		uint8_t rmode = (op >> 21) & 3;
@@ -1198,24 +1594,24 @@ namespace MIPSComp {
 
 		if (imm != 0) {
 			for (int i = 0; i < n; i++)
-				ir.Write(IROp::FCvtScaledWS, dregs[i], sregs[i], imm | (rmode << 6));
+				ir.Write(IROp::FCvtScaledWS, outregs[i], sregs[i], imm | (rmode << 6));
 		} else {
 			for (int i = 0; i < n; i++) {
 				switch (IRRoundMode(rmode)) {
 				case IRRoundMode::RINT_0: // vf2in
-					ir.Write(IROp::FRound, dregs[i], sregs[i]);
+					ir.Write(IROp::FRound, outregs[i], sregs[i]);
 					break;
 
 				case IRRoundMode::CAST_1: // vf2iz
-					ir.Write(IROp::FTrunc, dregs[i], sregs[i]);
+					ir.Write(IROp::FTrunc, outregs[i], sregs[i]);
 					break;
 
 				case IRRoundMode::CEIL_2: // vf2iu
-					ir.Write(IROp::FCeil, dregs[i], sregs[i]);
+					ir.Write(IROp::FCeil, outregs[i], sregs[i]);
 					break;
 
 				case IRRoundMode::FLOOR_3: // vf2id
-					ir.Write(IROp::FFloor, dregs[i], sregs[i]);
+					ir.Write(IROp::FFloor, outregs[i], sregs[i]);
 					break;
 
 				default:
@@ -1223,6 +1619,8 @@ namespace MIPSComp {
 				}
 			}
 		}
+		for (int i = 0; i < n && !direct; i++)
+			ir.Write(IROp::FMov, dregs[i], outregs[i]);
 
 		ApplyPrefixDMask(dregs, sz, _VD);
 	}
@@ -1265,8 +1663,11 @@ namespace MIPSComp {
 			} else if ((imm - 128) < VFPU_CTRL_MAX) {
 				u32 mask;
 				if (GetVFPUCtrlMask(imm - 128, &mask)) {
-					if (mask != 0xFFFFFFFF) {
-						ir.Write(IROp::AndConst, IRTEMP_0, rt, ir.AddConstant(mask));
+					u32 setBits = GetVFPUCtrlSetBits(imm - 128);
+					if (mask != 0xFFFFFFFF || setBits != 0) {
+						ir.Write(IROp::AndConst, IRTEMP_0, rt, 0, mask);
+						if (setBits != 0)
+							ir.Write(IROp::OrConst, IRTEMP_0, IRTEMP_0, 0, setBits);
 						ir.Write(IROp::SetCtrlVFPUReg, imm - 128, IRTEMP_0);
 					} else {
 						ir.Write(IROp::SetCtrlVFPUReg, imm - 128, rt);
@@ -1302,6 +1703,14 @@ namespace MIPSComp {
 		int vd = _VD;
 		int imm = (op >> 8) & 0x7F;
 		if (imm < VFPU_CTRL_MAX) {
+			switch (imm) {
+			case VFPU_CTRL_DPREFIX:
+			case VFPU_CTRL_SPREFIX:
+			case VFPU_CTRL_TPREFIX:
+				// In case we have a saved prefix.
+				FlushPrefixV();
+				break;
+			}
 			ir.Write(IROp::VfpuCtrlToReg, IRTEMP_0, imm);
 			ir.Write(IROp::FMovFromGPR, vfpuBase + voffset[vd], IRTEMP_0);
 		} else {
@@ -1320,9 +1729,12 @@ namespace MIPSComp {
 		if (imm < VFPU_CTRL_MAX) {
 			u32 mask;
 			if (GetVFPUCtrlMask(imm, &mask)) {
-				if (mask != 0xFFFFFFFF) {
-					ir.Write(IROp::FMovToGPR, IRTEMP_0, vfpuBase + voffset[imm]);
-					ir.Write(IROp::AndConst, IRTEMP_0, IRTEMP_0, ir.AddConstant(mask));
+				u32 setBits = GetVFPUCtrlSetBits(imm);
+				if (mask != 0xFFFFFFFF || setBits != 0) {
+					ir.Write(IROp::FMovToGPR, IRTEMP_0, vfpuBase + voffset[vs]);
+					ir.Write(IROp::AndConst, IRTEMP_0, IRTEMP_0, 0, mask);
+					if (setBits != 0)
+						ir.Write(IROp::OrConst, IRTEMP_0, IRTEMP_0, 0, setBits);
 					ir.Write(IROp::SetCtrlVFPUReg, imm, IRTEMP_0);
 				} else {
 					ir.Write(IROp::SetCtrlVFPUFReg, imm, vfpuBase + voffset[vs]);
@@ -1377,21 +1789,14 @@ namespace MIPSComp {
 		default:
 			break;
 		}
-		if (IsMatrixTransposed(vd) == IsMatrixTransposed(vs) && sz == M_4x4) {
-			// Untranspose both matrices
-			if (IsMatrixTransposed(vd)) {
-				vd = TransposeMatrixReg(vd);
-				vs = TransposeMatrixReg(vs);
-			}
-			// Get the columns
-			u8 scols[4], dcols[4];
-			GetMatrixColumns(vs, sz, scols);
-			GetMatrixColumns(vd, sz, dcols);
+		const bool bothVec4 = IsMatrixVec4(sz, sregs) && IsMatrixVec4(sz, dregs);
+		const bool bothTransposedVec4 = IsMatrixTransposedVec4(sz, sregs) && IsMatrixTransposedVec4(sz, dregs);
+		if (bothVec4 || bothTransposedVec4) {
+			// The Vec4s start at every fourth reg, or for the transposed layout at the first four.
+			// (Transposing the register names instead goes wrong when the rows wrap around, like E020.)
 			for (int i = 0; i < 4; i++) {
-				u8 svec[4], dvec[4];
-				GetVectorRegs(svec, GetVectorSize(sz), scols[i]);
-				GetVectorRegs(dvec, GetVectorSize(sz), dcols[i]);
-				ir.Write(IROp::Vec4Mov, dvec[0], svec[0]);
+				int start = bothVec4 ? i * 4 : i;
+				ir.Write(IROp::Vec4Mov, dregs[start], sregs[start]);
 			}
 			return;
 		}
@@ -1418,30 +1823,48 @@ namespace MIPSComp {
 		int vt = _VT;
 
 		MatrixSize sz = GetMtxSize(op);
-		if (sz != M_4x4) {
-			DISABLE;
-		}
-		if (GetMtx(vt) == GetMtx(vd)) {
-			DISABLE;
-		}
 		int n = GetMatrixSide(sz);
 
-		// The entire matrix is scaled equally, so transpose doesn't matter.  Let's normalize.
-		if (IsMatrixTransposed(vs) && IsMatrixTransposed(vd)) {
-			vs = TransposeMatrixReg(vs);
-			vd = TransposeMatrixReg(vd);
-		}
-		if (IsMatrixTransposed(vs) || IsMatrixTransposed(vd)) {
-			DISABLE;
-		}
-
-		u8 sregs[16], dregs[16], tregs[1];
+		u8 sregs[16]{}, dregs[16]{}, tregs[1];
 		GetMatrixRegs(sregs, sz, vs);
 		GetMatrixRegs(dregs, sz, vd);
 		GetVectorRegs(tregs, V_Single, vt);
 
-		for (int i = 0; i < n; ++i) {
-			ir.Write(IROp::Vec4Scale, dregs[i * 4], sregs[i * 4], tregs[0]);
+		// Every element is scaled the same, so the elements can go in any order, as long as each
+		// source keeps its destination. Transposed matrices come out as Vec4s when both are taken
+		// in transposed order. (Flipping the transposed bit of the registers instead would name other
+		// registers for a matrix with an offset, which wraps around.)
+		if (!IsMatrixVec4(sz, sregs) || !IsMatrixVec4(sz, dregs)) {
+			u8 st[16], dt[16];
+			for (int k = 0; k < 16; k++) {
+				st[k] = sregs[(k % 4) * 4 + k / 4];
+				dt[k] = dregs[(k % 4) * 4 + k / 4];
+			}
+			if (IsMatrixVec4(sz, st) && IsMatrixVec4(sz, dt)) {
+				memcpy(sregs, st, sizeof(st));
+				memcpy(dregs, dt, sizeof(dt));
+			}
+		}
+
+		// Either way, a source that partly overlaps the destination would be read after it's written.
+		if (vs != vd && GetMatrixOverlap(vs, vd, sz) != OVERLAP_NONE) {
+			DISABLE;
+		}
+
+		if (GetMtx(vt) != GetMtx(vd) && IsMatrixVec4(sz, sregs) && IsMatrixVec4(sz, dregs)) {
+			for (int i = 0; i < n; ++i) {
+				ir.Write(IROp::Vec4Scale, dregs[i * 4], sregs[i * 4], tregs[0]);
+			}
+			return;
+		}
+
+		// Element by element otherwise, which works for any size and transposition.
+		// The scale can be part of the destination, so keep a copy.
+		ir.Write(IROp::FMov, IRVTEMP_0, tregs[0]);
+		for (int a = 0; a < n; a++) {
+			for (int b = 0; b < n; b++) {
+				ir.Write(IROp::FMul, dregs[a * 4 + b], sregs[a * 4 + b], IRVTEMP_0);
+			}
 		}
 	}
 
@@ -1507,32 +1930,9 @@ namespace MIPSComp {
 		ApplyPrefixD(dregs, sz, vd);
 	}
 
-	/*
-	// Capital = straight, lower case = transposed
-	// 8 possibilities:
-	ABC   2
-	ABc   missing
-	AbC   1
-	Abc   1
-
-	aBC = ACB    2 + swap
-	aBc = AcB    1 + swap
-	abC = ACb    missing
-	abc = Acb    1 + swap
-
-	*/
-
-	// This may or may not be a win when using the IR interpreter...
-	// Many more instructions to interpret.
 	void IRFrontend::Comp_Vmmul(MIPSOpcode op) {
 		CONDITIONAL_DISABLE(VFPU_MTX_VMMUL);
 		if (!js.HasNoPrefix()) {
-			DISABLE;
-		}
-
-		if (PSP_CoreParameter().compat.flags().MoreAccurateVMMUL) {
-			// Fall back to interpreter, which has the accurate implementation.
-			// Later we might do something more optimized here.
 			DISABLE;
 		}
 
@@ -1550,70 +1950,57 @@ namespace MIPSComp {
 		MatrixOverlapType soverlap = GetMatrixOverlap(vs, vd, sz);
 		MatrixOverlapType toverlap = GetMatrixOverlap(vt, vd, sz);
 
-		// A very common arrangment. Rearrange to something we can handle.
-		if (IsMatrixTransposed(vd)) {
-			// Matrix identity says (At * Bt) = (B * A)t
-			// D = S * T
-			// Dt = (S * T)t = (Tt * St)
-			vd = TransposeMatrixReg(vd);
-			std::swap(vs, vt);
-		}
-
+		// d[a][b] = s[b] dot t[a], each a row of n lanes and zeros, as in the interpreter. With
+		// no overlap, the results can go straight to d.
+		if (soverlap || toverlap)
+			DISABLE;
 		u8 sregs[16], tregs[16], dregs[16];
 		GetMatrixRegs(sregs, sz, vs);
 		GetMatrixRegs(tregs, sz, vt);
 		GetMatrixRegs(dregs, sz, vd);
-
-		if (soverlap || toverlap) {
-			DISABLE;
-		}
-
-		// dregs are always consecutive, thanks to our transpose trick.
-		// However, not sure this is always worth it.
-		if (IsMatrixVec4(sz, dregs)) {
-			// TODO: The interpreter would like proper matrix ops better. Can generate those, and
-			// expand them like this as needed on "real" architectures.
-			int s0 = IRVTEMP_0;
-			int s1 = IRVTEMP_PFX_T;
-			if (!IsMatrixVec4(sz, sregs)) {
-				// METHOD 1: Handles AbC and Abc
-				for (int j = 0; j < 4; j++) {
-					ir.Write(IROp::Vec4Scale, s0, sregs[0], tregs[j * 4]);
-					for (int i = 1; i < 4; i++) {
-						ir.Write(IROp::Vec4Scale, s1, sregs[i], tregs[j * 4 + i]);
-						ir.Write(IROp::Vec4Add, s0, s0, s1);
-					}
-					ir.Write(IROp::Vec4Mov, dregs[j * 4], s0);
+		// A multi-dot at a time: all of s against a row of t, which is a row of d, or all of t against a
+		// row of s, which is a column of d. Whichever of those is a Vec4, so the results go straight to it
+		// (the shared row then is one too, as the matrices usually have the same orientation). The other
+		// way, each result and each lane of the shared row took an FMov.
+		// Without multi-dots it stays a row of d at a time: the row of t is then lined up once for its dots,
+		// where by column it would be for each of them.
+		const bool byColumn = opts.vfpuMultiDot && dregs[4] == dregs[0] + 1;
+		for (int x = 0; x < n; x++) {
+			DotLane sl[4], tl[4];
+			MultiDot dots[4];
+			for (int y = 0; y < n; y++) {
+				const int a = byColumn ? y : x;
+				const int b = byColumn ? x : y;
+				for (int c = 0; c < 4; c++) {
+					dots[y].a[c] = c < n ? DotReg(sregs[b * 4 + c]) : DotConst(0.0f);
+					dots[y].b[c] = c < n ? DotReg(tregs[a * 4 + c]) : DotConst(0.0f);
 				}
-				return;
-			} else if (IsMatrixVec4(sz, tregs)) {
-				// METHOD 2: Handles ABC only. Not efficient on CPUs that don't do fast dots.
-				// Dots only work if tregs are consecutive.
-				// TODO: Skip this and resort to method one and transpose the output?
-				for (int j = 0; j < 4; j++) {
-					for (int i = 0; i < 4; i++) {
-						ir.Write(IROp::Vec4Dot, s0 + i, sregs[i * 4], tregs[j * 4]);
-					}
-					ir.Write(IROp::Vec4Mov, dregs[j * 4], s0);
-				}
-				return;
-			} else {
-				// ABc - s consecutive, t not.
-				// Tekken uses this.
-				// logBlocks = 1;
+				dots[y].dest = dregs[a * 4 + b];
 			}
-		}
-
-		// Fallback. Expands a LOT
-		int temp0 = IRVTEMP_0;
-		int temp1 = IRVTEMP_0 + 1;
-		for (int a = 0; a < n; a++) {
-			for (int b = 0; b < n; b++) {
-				ir.Write(IROp::FMul, temp0, sregs[b * 4], tregs[a * 4]);
-				for (int c = 1; c < n; c++) {
-					ir.Write(IROp::FMul, temp1, sregs[b * 4 + c], tregs[a * 4 + c]);
-					ir.Write(IROp::FAdd, (c == n - 1) ? dregs[a * 4 + b] : temp0, temp0, temp1);
+			if (TryMultiDot(dots, n, n, -1, false))
+				continue;
+			for (int c = 0; c < 4; c++) {
+				sl[c] = dots[0].a[c];
+				tl[c] = dots[0].b[c];
+			}
+			for (int y = 0; y < n; y++) {
+				// The shared row is built once, and stays where it was built.
+				for (int c = 0; c < 4; c++) {
+					if (byColumn)
+						tl[c] = dots[y].b[c];
+					else
+						sl[c] = dots[y].a[c];
 				}
+				u8 sv, tv;
+				if (!BuildDotOperands(sl, tl, -1, &sv, &tv))
+					DISABLE;
+				for (int c = 0; c < 4; c++) {
+					if (byColumn)
+						sl[c] = DotReg(sv + c);
+					else
+						tl[c] = DotReg(tv + c);
+				}
+				ir.Write(IROp::Vec4VfpuDot, dots[y].dest, sv, tv);
 			}
 		}
 	}
@@ -1651,67 +2038,40 @@ namespace MIPSComp {
 		GetVectorRegs(tregs, sz, _VT);
 		GetVectorRegs(dregs, sz, _VD);
 
-		// SIMD-optimized implementations - if sregs[0..3] is non-consecutive, it's transposed.
-		if (msz == M_4x4 && !IsMatrixVec4(msz, sregs)) {
-			int s0 = IRVTEMP_0;
-			int s1 = IRVTEMP_PFX_S;
-			// For this algorithm, we don't care if tregs are consecutive or not,
-			// they are accessed one at a time. This handles homogenous transforms correctly, as well.
-			// We take advantage of sregs[0] + 1 being sregs[4] here.
-			ir.Write(IROp::Vec4Scale, s0, sregs[0], tregs[0]);
-			for (int i = 1; i < 4; i++) {
-				if (!homogenous || (i != n - 1)) {
-					ir.Write(IROp::Vec4Scale, s1, sregs[i], tregs[i]);
-					ir.Write(IROp::Vec4Add, s0, s0, s1);
-				} else {
-					ir.Write(IROp::Vec4Add, s0, s0, sregs[i]);
-				}
-			}
-			if (IsVec4(sz, dregs)) {
-				ir.Write(IROp::Vec4Mov, dregs[0], s0);
-			} else {
-				for (int i = 0; i < 4; i++) {
-					ir.Write(IROp::FMov, dregs[i], s0 + i);
-				}
-			}
-			return;
-		} else if (msz == M_4x4 && IsMatrixVec4(msz, sregs) && IsVec4(sz, tregs)) {
-			IRReg t = tregs[0];
-			if (homogenous) {
-				// This is probably even what the hardware basically does, wiring t[3] to 1.0f.
-				ir.Write(IROp::Vec4Init, IRVTEMP_PFX_T, (int)Vec4Init::AllONE);
-				ir.Write(IROp::Vec4Blend, IRVTEMP_PFX_T, IRVTEMP_PFX_T, t, 0x7);
-				t = IRVTEMP_PFX_T;
-			}
-			for (int i = 0; i < 4; i++)
-				ir.Write(IROp::Vec4Dot, IRVTEMP_PFX_D + i, sregs[i * 4], t);
-			for (int i = 0; i < 4; i++)
-				ir.Write(IROp::FMov, dregs[i], IRVTEMP_PFX_D + i);
-			return;
-		}
-
-		// TODO: test overlap, optimize.
-		u8 tempregs[4];
-		int s0 = IRVTEMP_0;
-		int temp1 = IRVTEMP_0 + 1;
+		// A dot per row, against t with the lanes past it zero, and lane ins 1 for the
+		// homogenous form. The results go to the D temp first, since d may overlap s or t.
+		const int tn = homogenous ? n - 1 : n;
+		DotLane tl[4];
+		for (int i = 0; i < 4; i++)
+			tl[i] = i < tn ? DotReg(tregs[i]) : DotConst(homogenous && i == ins ? 1.0f : 0.0f);
+		MultiDot dots[4];
 		for (int i = 0; i < n; i++) {
-			ir.Write(IROp::FMul, s0, sregs[i * 4], tregs[0]);
-			for (int k = 1; k < n; k++) {
-				if (!homogenous || k != n - 1) {
-					ir.Write(IROp::FMul, temp1, sregs[i * 4 + k], tregs[k]);
-					ir.Write(IROp::FAdd, s0, s0, temp1);
-				} else {
-					ir.Write(IROp::FAdd, s0, s0, sregs[i * 4 + k]);
-				}
+			for (int k = 0; k < 4; k++) {
+				dots[i].a[k] = k < n ? DotReg(sregs[i * 4 + k]) : DotConst(0.0f);
+				dots[i].b[k] = tl[k];
 			}
-			int temp = IRVTEMP_PFX_T + i;
-			ir.Write(IROp::FMov, temp, s0);
-			tempregs[i] = temp;
+			dots[i].dest = dregs[i];
 		}
-		for (int i = 0; i < n; i++) {
-			if (tempregs[i] != dregs[i])
-				ir.Write(IROp::FMov, dregs[i], tempregs[i]);
+		// As one multi-dot, the results can go straight to d if it's a whole Vec4 (TryMultiDot checks the overlap).
+		if (n == 4 && IsVec4(sz, dregs) && TryMultiDot(dots, n, n, -1, false))
+			return;
+		for (int i = 0; i < n; i++)
+			dots[i].dest = IRVTEMP_PFX_D + i;
+		const bool multi = TryMultiDot(dots, n, n, IRVTEMP_PFX_D, true);
+		for (int i = 0; i < n && !multi; i++) {
+			DotLane sl[4];
+			for (int k = 0; k < 4; k++)
+				sl[k] = k < n ? DotReg(sregs[i * 4 + k]) : DotConst(0.0f);
+			u8 sv, tv;
+			if (!BuildDotOperands(sl, tl, IRVTEMP_PFX_D, &sv, &tv))
+				DISABLE;
+			// Built once, t is a Vec4 for the rest.
+			for (int k = 0; k < 4; k++)
+				tl[k] = DotReg(tv + k);
+			ir.Write(IROp::Vec4VfpuDot, IRVTEMP_PFX_D + i, sv, tv);
 		}
+		for (int i = 0; i < n; i++)
+			ir.Write(IROp::FMov, dregs[i], IRVTEMP_PFX_D + i);
 	}
 
 	void IRFrontend::Comp_VCrs(MIPSOpcode op) {
@@ -1785,10 +2145,13 @@ namespace MIPSComp {
 		GetVectorRegsPrefixT(tregs, sz, _VT);
 		GetVectorRegsPrefixD(dregs, V_Single, _VD);
 
-		ir.Write(IROp::FMul, IRVTEMP_0, sregs[1], tregs[0]);
-		ir.Write(IROp::FMul, dregs[0], sregs[0], tregs[1]);
-		ir.Write(IROp::FSub, dregs[0], dregs[0], IRVTEMP_0);
-
+		// The T prefix's swizzle is forced to yx: s0 * t1 + (-s1) * t0.
+		const DotLane sl[4] = { DotReg(sregs[0]), DotReg(sregs[1], true), DotConst(0.0f), DotConst(0.0f) };
+		const DotLane tl[4] = { DotReg(tregs[1]), DotReg(tregs[0]), DotConst(0.0f), DotConst(0.0f) };
+		u8 sv, tv;
+		if (!BuildDotOperands(sl, tl, -1, &sv, &tv))
+			DISABLE;
+		ir.Write(IROp::Vec4VfpuDot, dregs[0], sv, tv);
 		ApplyPrefixD(dregs, V_Single, _VD);
 	}
 
@@ -1831,6 +2194,14 @@ namespace MIPSComp {
 
 		int nOut = GetNumVectorElements(outsize);
 
+		// The first output may be a source of the second (vi2s.q C002, C000), so pack into temps
+		// then. No S prefix here, so its temps are free.
+		if (!IsOverlapSafe(nOut, dregs, GetNumVectorElements(sz), sregs)) {
+			for (int i = 0; i < nOut; i++) {
+				tempregs[i] = IRVTEMP_PFX_S + i;
+			}
+		}
+
 		// If src registers aren't contiguous, make them.
 		if (!IsVec2(sz, sregs) && !IsVec4(sz, sregs)) {
 			// T prefix is unused.
@@ -1842,9 +2213,8 @@ namespace MIPSComp {
 
 		if (bits == 8) {
 			if (unsignedOp) {  //vi2uc
-				// Output is only one register.
-				ir.Write(IROp::Vec4ClampToZero, IRVTEMP_0, srcregs[0]);
-				ir.Write(IROp::Vec4Pack31To8, tempregs[0], IRVTEMP_0);
+				// Output is only one register. The pack clamps negative lanes to zero.
+				ir.Write(IROp::Vec4Pack31To8, tempregs[0], srcregs[0]);
 			} else {  //vi2c
 				ir.Write(IROp::Vec4Pack32To8, tempregs[0], srcregs[0]);
 			}
@@ -1852,11 +2222,10 @@ namespace MIPSComp {
 			// bits == 16
 			if (unsignedOp) {  //vi2us
 				// Output is only one register.
-				ir.Write(IROp::Vec2ClampToZero, IRVTEMP_0, srcregs[0]);
-				ir.Write(IROp::Vec2Pack31To16, tempregs[0], IRVTEMP_0);
+				// The pack clamps negative lanes to zero.
+				ir.Write(IROp::Vec2Pack31To16, tempregs[0], srcregs[0]);
 				if (outsize == V_Pair) {
-					ir.Write(IROp::Vec2ClampToZero, IRVTEMP_0 + 2, srcregs[2]);
-					ir.Write(IROp::Vec2Pack31To16, tempregs[1], IRVTEMP_0 + 2);
+					ir.Write(IROp::Vec2Pack31To16, tempregs[1], srcregs[2]);
 				}
 			} else {  //vi2s
 				ir.Write(IROp::Vec2Pack32To16, tempregs[0], srcregs[0]);
@@ -1892,9 +2261,15 @@ namespace MIPSComp {
 
 		VectorSize sz = GetVecSize(op);
 		VectorSize outsize;
+		// vc2i and vuc2i read one lane, the first of the source at the size encoded, which decides
+		// which register that is.
+		int sourceReg = -1;
 		if (bits == 8) {
 			outsize = V_Quad;
-			sz = V_Single;  // For some reason, sz is set to Quad in this case though the outsize is Single.
+			u8 full[4];
+			GetVectorRegs(full, sz, _VS);
+			sourceReg = full[0];
+			sz = V_Single;
 		} else {
 			switch (sz) {
 			case V_Single:
@@ -1910,6 +2285,8 @@ namespace MIPSComp {
 
 		u8 sregs[2], dregs[4], tempregs[4], srcregs[2];
 		GetVectorRegsPrefixS(sregs, sz, _VS);
+		if (sourceReg >= 0)
+			sregs[0] = sourceReg;
 		GetVectorRegsPrefixD(dregs, outsize, _VD);
 		memcpy(tempregs, dregs, sizeof(dregs));
 		memcpy(srcregs, sregs, sizeof(sregs));
@@ -1966,9 +2343,14 @@ namespace MIPSComp {
 			}
 		}
 
-		for (int i = 0; i < nOut; i++) {
-			if (tempregs[i] != dregs[i]) {
-				ir.Write(IROp::FMov, dregs[i], tempregs[i]);
+		if (nOut == 4 && tempregs[0] != dregs[0] && IsVec4(outsize, dregs) && IsVec4(outsize, tempregs)) {
+			// Unpacked in place (vs2i.p C400, C400), which went through the temp.
+			ir.Write(IROp::Vec4Mov, dregs[0], tempregs[0]);
+		} else {
+			for (int i = 0; i < nOut; i++) {
+				if (tempregs[i] != dregs[i]) {
+					ir.Write(IROp::FMov, dregs[i], tempregs[i]);
+				}
 			}
 		}
 		ApplyPrefixD(dregs, outsize, _VD);
@@ -1994,77 +2376,62 @@ namespace MIPSComp {
 		GetVectorRegs(tregs, sz, _VT);
 		GetVectorRegs(dregs, sz, _VD);
 
-		if (sz == V_Triple) {
-			u8 tempregs[4]{};
-			for (int i = 0; i < n; ++i) {
-				if (!IsOverlapSafe(dregs[i], n, sregs, n, tregs)) {
-					tempregs[i] = IRVTEMP_PFX_T + i;   // using IRTEMP0 for other things
-				} else {
-					tempregs[i] = dregs[i];
-				}
-			}
-
-			int temp0 = IRVTEMP_0;
-			int temp1 = IRVTEMP_0 + 1;
-			// Compute X
-			ir.Write(IROp::FMul, temp0, sregs[1], tregs[2]);
-			ir.Write(IROp::FMul, temp1, sregs[2], tregs[1]);
-			ir.Write(IROp::FSub, tempregs[0], temp0, temp1);
-
-			// Compute Y
-			ir.Write(IROp::FMul, temp0, sregs[2], tregs[0]);
-			ir.Write(IROp::FMul, temp1, sregs[0], tregs[2]);
-			ir.Write(IROp::FSub, tempregs[1], temp0, temp1);
-
-			// Compute Z
-			ir.Write(IROp::FMul, temp0, sregs[0], tregs[1]);
-			ir.Write(IROp::FMul, temp1, sregs[1], tregs[0]);
-			ir.Write(IROp::FSub, tempregs[2], temp0, temp1);
-
-			for (int i = 0; i < n; i++) {
-				if (tempregs[i] != dregs[i])
-					ir.Write(IROp::FMov, dregs[i], tempregs[i]);
-			}
-		} else if (sz == V_Quad) {
-			// Rather than using vdots, we organize this as SIMD multiplies and adds.
-			// That means flipping the logic column-wise.  Also, luckily no prefix temps used.
-			if (!IsConsecutive4(sregs) || !IsConsecutive4(tregs) || !IsConsecutive4(dregs)) {
-				DISABLE;
-			}
-
-			auto shuffleImm = [](int x, int y, int z, int w) { return x | (y << 2) | (z << 4) | (w << 6); };
-			auto blendConst = [](int x, int y, int z, int w) { return x | (y << 1) | (z << 2) | (w << 3); };
-
-			// Prepare some negatives.
-			ir.Write(IROp::Vec4Neg, IRVTEMP_0, tregs[0]);
-
-			// tmp = S[x,x,x,x] * T[w,-z,y,-x]
-			ir.Write(IROp::Vec4Blend, IRVTEMP_PFX_S, tregs[0], IRVTEMP_0, blendConst(1, 0, 1, 0));
-			ir.Write(IROp::Vec4Shuffle, IRVTEMP_PFX_T, IRVTEMP_PFX_S, shuffleImm(3, 2, 1, 0));
-			ir.Write(IROp::Vec4Shuffle, IRVTEMP_PFX_S, sregs[0], shuffleImm(0, 0, 0, 0));
-			ir.Write(IROp::Vec4Mul, IRVTEMP_PFX_D, IRVTEMP_PFX_S, IRVTEMP_PFX_T);
-
-			// tmp += S[y,y,y,y] * T[z,w,-x,-y]
-			ir.Write(IROp::Vec4Blend, IRVTEMP_PFX_S, tregs[0], IRVTEMP_0, blendConst(1, 1, 0, 0));
-			ir.Write(IROp::Vec4Shuffle, IRVTEMP_PFX_T, IRVTEMP_PFX_S, shuffleImm(2, 3, 0, 1));
-			ir.Write(IROp::Vec4Shuffle, IRVTEMP_PFX_S, sregs[0], shuffleImm(1, 1, 1, 1));
-			ir.Write(IROp::Vec4Mul, IRVTEMP_PFX_S, IRVTEMP_PFX_S, IRVTEMP_PFX_T);
-			ir.Write(IROp::Vec4Add, IRVTEMP_PFX_D, IRVTEMP_PFX_D, IRVTEMP_PFX_S);
-
-			// tmp += S[z,z,z,z] * T[-y,x,w,-z]
-			ir.Write(IROp::Vec4Blend, IRVTEMP_PFX_S, tregs[0], IRVTEMP_0, blendConst(0, 1, 1, 0));
-			ir.Write(IROp::Vec4Shuffle, IRVTEMP_PFX_T, IRVTEMP_PFX_S, shuffleImm(1, 0, 3, 2));
-			ir.Write(IROp::Vec4Shuffle, IRVTEMP_PFX_S, sregs[0], shuffleImm(2, 2, 2, 2));
-			ir.Write(IROp::Vec4Mul, IRVTEMP_PFX_S, IRVTEMP_PFX_S, IRVTEMP_PFX_T);
-			ir.Write(IROp::Vec4Add, IRVTEMP_PFX_D, IRVTEMP_PFX_D, IRVTEMP_PFX_S);
-
-			// tmp += S[w,w,w,w] * T[x,y,z,w]
-			ir.Write(IROp::Vec4Shuffle, IRVTEMP_PFX_S, sregs[0], shuffleImm(3, 3, 3, 3));
-			ir.Write(IROp::Vec4Mul, IRVTEMP_PFX_S, IRVTEMP_PFX_S, tregs[0]);
-			ir.Write(IROp::Vec4Add, dregs[0], IRVTEMP_PFX_D, IRVTEMP_PFX_S);
-		} else {
+		if (sz != V_Triple && sz != V_Quad) {
 			INVALIDOP;
 		}
+
+		if (sz == V_Triple && opts.vec4VfpuCross && IsVec3of4(sz, sregs) && IsVec3of4(sz, tregs)) {
+			// The three dots as one op (and one call of the multi-dot routine on ARM64, where each took a call
+			// and its operands several moves). Through the D temp, as it writes four lanes.
+			ir.Write(IROp::Vec4VfpuCross, IRVTEMP_PFX_D, sregs[0], tregs[0]);
+			if (IsVec3of4(sz, dregs) && opts.preferVec4) {
+				ir.Write(IROp::Vec4Blend, dregs[0], dregs[0], IRVTEMP_PFX_D, 0x7);
+			} else {
+				for (int i = 0; i < 3; i++)
+					ir.Write(IROp::FMov, dregs[i], IRVTEMP_PFX_D + i);
+			}
+			return;
+		}
+
+		// The dots the interpreter does, against permuted and negated copies of t. The results
+		// go to the D temp first, since d may overlap s or t.
+		const DotLane zero = DotConst(0.0f);
+		auto tl = [&](int i, bool neg = false) { return i < n ? DotReg(tregs[i], neg) : zero; };
+		DotLane tDots[4][4];
+		int dots;
+		if (sz == V_Triple) {
+			const DotLane t0[4] = { zero, tl(2), tl(1, true), zero };
+			const DotLane t1[4] = { tl(2, true), zero, tl(0), zero };
+			const DotLane t2[4] = { tl(1), tl(0, true), zero, tl(2) };
+			memcpy(tDots[0], t0, sizeof(t0));
+			memcpy(tDots[1], t1, sizeof(t1));
+			memcpy(tDots[2], t2, sizeof(t2));
+			dots = 3;
+		} else {
+			const DotLane t0[4] = { tl(3), tl(2), tl(1, true), tl(0) };
+			const DotLane t1[4] = { tl(2, true), tl(3), tl(0), tl(1) };
+			const DotLane t2[4] = { tl(1), tl(0, true), tl(3), tl(2) };
+			const DotLane t3[4] = { tl(0, true), tl(1, true), tl(2, true), tl(3) };
+			memcpy(tDots[0], t0, sizeof(t0));
+			memcpy(tDots[1], t1, sizeof(t1));
+			memcpy(tDots[2], t2, sizeof(t2));
+			memcpy(tDots[3], t3, sizeof(t3));
+			dots = 4;
+		}
+		DotLane sl[4];
+		for (int i = 0; i < 4; i++)
+			sl[i] = i < n ? DotReg(sregs[i]) : zero;
+		for (int i = 0; i < dots; i++) {
+			u8 sv, tv;
+			if (!BuildDotOperands(sl, tDots[i], IRVTEMP_PFX_D, &sv, &tv))
+				DISABLE;
+			// Built once, s is a Vec4 for the rest.
+			for (int j = 0; j < 4; j++)
+				sl[j] = DotReg(sv + j);
+			ir.Write(IROp::Vec4VfpuDot, IRVTEMP_PFX_D + i, sv, tv);
+		}
+		for (int i = 0; i < dots; i++)
+			ir.Write(IROp::FMov, dregs[i], IRVTEMP_PFX_D + i);
 	}
 
 	void IRFrontend::Comp_Vcmp(MIPSOpcode op) {
@@ -2084,6 +2451,11 @@ namespace MIPSComp {
 		GetVectorRegsPrefixT(tregs, sz, _VT);
 
 		int cond = op & 0xF;
+		const bool twoOperands = cond == VC_EQ || cond == VC_NE || cond == VC_LT || cond == VC_LE || cond == VC_GT || cond == VC_GE;
+		if (opts.vec4CmpVfpu && twoOperands && IsVec4(sz, sregs) && IsVec4(sz, tregs)) {
+			ir.Write(IROp::Vec4CmpVfpu, cond, sregs[0], tregs[0]);
+			return;
+		}
 		int mask = 0;
 		for (int i = 0; i < n; i++) {
 			ir.Write(IROp::FCmpVfpuBit, cond | (i << 4), sregs[i], tregs[i]);
@@ -2099,8 +2471,8 @@ namespace MIPSComp {
 		}
 
 		// Vector conditional move
-		// imm3 >= 6: d[N] = VFPU_CC[N] == tf ? s[N] : d[N]
-		// imm3 < 6:  d[N] = VFPU_CC[imm3] == tf ? s[N] : d[N]
+		// imm3 == 6: d[N] = VFPU_CC[N] == tf ? s[N] : d[N]
+		// otherwise: d[N] = VFPU_CC[imm3] == tf ? s[N] : d[N]
 
 		VectorSize sz = GetVecSize(op);
 		int n = GetNumVectorElements(sz);
@@ -2121,7 +2493,16 @@ namespace MIPSComp {
 				DISABLE;
 			}
 		}
-		if (imm3 < 6) {
+		// A D prefix that saturates puts the result in temps first. A lane that isn't moved keeps
+		// d, so they start as d.
+		u8 realregs[4];
+		GetVectorRegs(realregs, sz, _VD);
+		for (int i = 0; i < n; ++i) {
+			if (dregs[i] != realregs[i])
+				ir.Write(IROp::FMov, dregs[i], realregs[i]);
+		}
+		// 7 tests a CC bit that is always clear (cpu/vfpu/undefined).
+		if (imm3 != 6) {
 			// Test one bit of CC. This bit decides whether none or all subregisters are copied.
 			for (int i = 0; i < n; i++) {
 				ir.Write(IROp::FCmovVfpuCC, dregs[i], sregs[i], (imm3) | ((!tf) << 7));
@@ -2146,7 +2527,7 @@ namespace MIPSComp {
 		s32 imm = SignExtend16ToS32(op);
 		u8 dreg;
 		GetVectorRegsPrefixD(&dreg, V_Single, _VT);
-		ir.Write(IROp::SetConstF, dreg, ir.AddConstantFloat((float)imm));
+		ir.WriteSetConstantFloat(dreg, (float)imm);
 		ApplyPrefixD(&dreg, V_Single, _VT);
 	}
 
@@ -2158,13 +2539,12 @@ namespace MIPSComp {
 		// Vector half-float immediate
 		// d[0] = float(imm)
 
-		FP16 half;
-		half.u = op & 0xFFFF;
-		FP32 fval = half_to_float_fast5(half);
+		// Converted like vh2f: denormal halves are zero (cpu/vfpu/vfim).
+		const float value = vfpu_h2f_float((u16)(op & 0xFFFF));
 
 		u8 dreg;
 		GetVectorRegsPrefixD(&dreg, V_Single, _VT);
-		ir.Write(IROp::SetConstF, dreg, ir.AddConstantFloat(fval.f));
+		ir.WriteSetConstantFloat(dreg, value);
 		ApplyPrefixD(&dreg, V_Single, _VT);
 	}
 
@@ -2186,17 +2566,17 @@ namespace MIPSComp {
 		GetVectorRegsPrefixD(dregs, sz, vd);
 
 		if (IsVec4(sz, dregs)) {
-			ir.Write(IROp::SetConstF, IRVTEMP_0, ir.AddConstantFloat(cst_constants[conNum]));
+			ir.WriteSetConstantFloat(IRVTEMP_0, cst_constants[conNum]);
 			ir.Write(IROp::Vec4Shuffle, dregs[0], IRVTEMP_0, 0);
 		} else if (IsVec3of4(sz, dregs) && opts.preferVec4) {
-			ir.Write(IROp::SetConstF, IRVTEMP_0, ir.AddConstantFloat(cst_constants[conNum]));
+			ir.WriteSetConstantFloat(IRVTEMP_0, cst_constants[conNum]);
 			ir.Write(IROp::Vec4Shuffle, IRVTEMP_0, IRVTEMP_0, 0);
 			ir.Write(IROp::Vec4Blend, dregs[0], dregs[0], IRVTEMP_0, 0x7);
 		} else {
 			for (int i = 0; i < n; i++) {
 				// Most of the time, materializing a float is slower than copying from another float.
 				if (i == 0)
-					ir.Write(IROp::SetConstF, dregs[i], ir.AddConstantFloat(cst_constants[conNum]));
+					ir.WriteSetConstantFloat(dregs[i], cst_constants[conNum]);
 				else
 					ir.Write(IROp::FMov, dregs[i], dregs[0]);
 			}
@@ -2242,6 +2622,38 @@ namespace MIPSComp {
 		u8 sreg[1];
 		GetVectorRegs(sreg, V_Single, vs);
 
+		// With both a sine and a cosine lane and no overlap, one call computes both.
+		bool hasSine = false, hasCosine = false;
+		for (int i = 0; i < n; i++) {
+			hasSine = hasSine || d[i] == 's';
+			hasCosine = hasCosine || d[i] == 'c';
+		}
+		if (hasSine && hasCosine && IsOverlapSafe(n, dregs, 1, sreg)) {
+			if (!broadcastSine && dregs[cosineLane] == dregs[sineLane] + 1 && (dregs[sineLane] & 1) == 0) {
+				// The pair is in place (and aligned, as a Vec2), so write it directly.
+				ir.Write(IROp::FSinCos, dregs[sineLane], sreg[0]);
+				if (negSin)
+					ir.Write(IROp::FNeg, dregs[sineLane], dregs[sineLane]);
+				for (int i = 0; i < n; i++) {
+					if (d[i] == '0')
+						ir.WriteFC(IROp::SetConstF, dregs[i], 0, 0, 0.0f);
+				}
+				return;
+			}
+			ir.Write(IROp::FSinCos, IRVTEMP_0, sreg[0]);
+			if (negSin)
+				ir.Write(IROp::FNeg, IRVTEMP_0, IRVTEMP_0);
+			for (int i = 0; i < n; i++) {
+				if (d[i] == 's')
+					ir.Write(IROp::FMov, dregs[i], IRVTEMP_0);
+				else if (d[i] == 'c')
+					ir.Write(IROp::FMov, dregs[i], IRVTEMP_0 + 1);
+				else
+					ir.WriteFC(IROp::SetConstF, dregs[i], 0, 0, 0.0f);
+			}
+			return;
+		}
+
 		// If there's overlap, sin is calculated without it, but cosine uses the result.
 		// This corresponds with prefix handling, where cosine doesn't get in prefixes.
 		if (broadcastSine || !IsOverlapSafe(n, dregs, 1, sreg)) {
@@ -2253,7 +2665,7 @@ namespace MIPSComp {
 		for (int i = 0; i < n; i++) {
 			switch (d[i]) {
 			case '0':
-				ir.Write(IROp::SetConstF, dregs[i], ir.AddConstantFloat(0.0f));
+				ir.WriteFC(IROp::SetConstF, dregs[i], 0, 0, 0.0f);
 				break;
 			case 's':
 				if (broadcastSine || !IsOverlapSafe(n, dregs, 1, sreg)) {
@@ -2266,12 +2678,20 @@ namespace MIPSComp {
 				}
 				break;
 			case 'c':
-				if (IsOverlapSafe(n, dregs, 1, sreg))
+				if (IsOverlapSafe(n, dregs, 1, sreg)) {
 					ir.Write(IROp::FCos, dregs[i], sreg[0]);
-				else if (dregs[sineLane] == sreg[0])
-					ir.Write(IROp::FCos, dregs[i], IRVTEMP_0);
-				else
-					ir.Write(IROp::SetConstF, dregs[i], ir.AddConstantFloat(1.0f));
+				} else {
+					// The cosine is taken of what the source lane got: the sine, or zero.
+					int srcLane = 0;
+					while (dregs[srcLane] != sreg[0]) {
+						srcLane++;
+					}
+					if (broadcastSine || srcLane == sineLane) {
+						ir.Write(IROp::FCos, dregs[i], IRVTEMP_0);
+					} else {
+						ir.WriteFC(IROp::SetConstF, dregs[i], 0, 0, 1.0f);
+					}
+				}
 				break;
 			}
 		}
@@ -2376,8 +2796,112 @@ namespace MIPSComp {
 
 		// Vector color conversion
 		// d[N] = ConvertTo16(s[N*2]) | (ConvertTo16(s[N*2+1]) << 16)
+		// Four 8888 colors from a quad, whatever the size. Each channel keeps its top bits.
+		struct Channel {
+			u8 srcShift;
+			u8 bits;
+			u8 destShift;
+		};
+		static const Channel c4444[] = { { 4, 4, 0 }, { 12, 4, 4 }, { 20, 4, 8 }, { 28, 4, 12 } };
+		static const Channel c5551[] = { { 3, 5, 0 }, { 11, 5, 5 }, { 19, 5, 10 }, { 31, 1, 15 } };
+		static const Channel c5650[] = { { 3, 5, 0 }, { 10, 6, 5 }, { 19, 5, 11 } };
+		const Channel *channels;
+		int numChannels;
+		switch ((op >> 16) & 3) {
+		case 1: channels = c4444; numChannels = 4; break;
+		case 2: channels = c5551; numChannels = 4; break;
+		case 3: channels = c5650; numChannels = 3; break;
+		default: INVALIDOP;
+		}
 
-		DISABLE;
+		VectorSize outsize = GetVecSize(op) == V_Single ? V_Single : V_Pair;
+		int nOut = GetNumVectorElements(outsize);
+
+		u8 sregs[4], dregs[4];
+		GetVectorRegsPrefixS(sregs, V_Quad, _VS);
+		GetVectorRegsPrefixD(dregs, outsize, _VD);
+
+		// Through temps, since d may overlap s.
+		for (int w = 0; w < nOut; w++) {
+			bool first = true;
+			for (int k = 0; k < 2; k++) {
+				ir.Write(IROp::FMovToGPR, IRTEMP_0, sregs[w * 2 + k]);
+				for (int c = 0; c < numChannels; c++) {
+					const Channel &ch = channels[c];
+					ir.Write(IROp::ShrImm, IRTEMP_1, IRTEMP_0, ch.srcShift);
+					if (ch.srcShift + ch.bits < 32)
+						ir.Write(IROp::AndConst, IRTEMP_1, IRTEMP_1, 0, (1 << ch.bits) - 1);
+					if (ch.destShift + k * 16 != 0)
+						ir.Write(IROp::ShlImm, IRTEMP_1, IRTEMP_1, ch.destShift + k * 16);
+					if (first) {
+						ir.Write(IROp::Mov, IRTEMP_2, IRTEMP_1);
+						first = false;
+					} else {
+						ir.Write(IROp::Or, IRTEMP_2, IRTEMP_2, IRTEMP_1);
+					}
+				}
+			}
+			ir.Write(IROp::FMovFromGPR, IRVTEMP_0 + w, IRTEMP_2);
+		}
+		for (int w = 0; w < nOut; w++) {
+			ir.Write(IROp::FMov, dregs[w], IRVTEMP_0 + w);
+		}
+
+		ApplyPrefixD(dregs, outsize, _VD);
+	}
+
+	void IRFrontend::Comp_Vsrt(MIPSOpcode op) {
+		CONDITIONAL_DISABLE(VFPU_VEC);
+		// T is S re-swizzled, with the T prefix rewritten around that, so S and T prefixes go to the interpreter.
+		// The D prefix applies normally (Colin McRae masks off half the lanes).
+		if (js.HasUnknownPrefix() || js.HasSPrefix() || js.HasTPrefix() || GetVecSize(op) != V_Quad) {
+			DISABLE;
+		}
+
+		// Sorts pairs of lanes with vmin/vmax, which keep the second operand on a tie, in the
+		// same operand order as Int_Vsrt1-4, so the same lane wins a tie.
+		// vsrt1: (x, y) (z, w) ascending.  vsrt2: (x, w) (y, z) ascending.
+		// vsrt3: (x, y) (z, w) descending. vsrt4: (x, w) (y, z) descending.
+		u8 s[4], dregs[4];
+		GetVectorRegs(s, V_Quad, _VS);
+		GetVectorRegsPrefixD(dregs, V_Quad, _VD);
+
+		u8 tmp[4];
+		for (int i = 0; i < 4; i++) {
+			tmp[i] = IRVTEMP_0 + i;
+		}
+		switch ((op >> 16) & 0x1F) {
+		case 0:  // vsrt1, t = yxwz
+			ir.Write(IROp::FMin, tmp[0], s[1], s[0]);
+			ir.Write(IROp::FMax, tmp[1], s[1], s[0]);
+			ir.Write(IROp::FMin, tmp[2], s[3], s[2]);
+			ir.Write(IROp::FMax, tmp[3], s[3], s[2]);
+			break;
+		case 1:  // vsrt2, t = wzyx
+			ir.Write(IROp::FMin, tmp[0], s[3], s[0]);
+			ir.Write(IROp::FMin, tmp[1], s[2], s[1]);
+			ir.Write(IROp::FMax, tmp[2], s[2], s[1]);
+			ir.Write(IROp::FMax, tmp[3], s[3], s[0]);
+			break;
+		case 8:  // vsrt3, t = yxwz
+			ir.Write(IROp::FMax, tmp[0], s[0], s[1]);
+			ir.Write(IROp::FMin, tmp[1], s[0], s[1]);
+			ir.Write(IROp::FMax, tmp[2], s[2], s[3]);
+			ir.Write(IROp::FMin, tmp[3], s[2], s[3]);
+			break;
+		case 9:  // vsrt4, t = wzyx
+			ir.Write(IROp::FMax, tmp[0], s[0], s[3]);
+			ir.Write(IROp::FMax, tmp[1], s[1], s[2]);
+			ir.Write(IROp::FMin, tmp[2], s[1], s[2]);
+			ir.Write(IROp::FMin, tmp[3], s[0], s[3]);
+			break;
+		default:
+			DISABLE;
+		}
+		for (int i = 0; i < 4; i++) {
+			ir.Write(IROp::FMov, dregs[i], tmp[i]);
+		}
+		ApplyPrefixD(dregs, V_Quad, _VD);
 	}
 
 	void IRFrontend::Comp_Vbfy(MIPSOpcode op) {

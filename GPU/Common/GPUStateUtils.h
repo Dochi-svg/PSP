@@ -14,10 +14,10 @@ enum StencilValueType {
 	STENCIL_VALUE_ONE,
 	STENCIL_VALUE_KEEP,
 	STENCIL_VALUE_INVERT,
-	STENCIL_VALUE_INCR_4,
-	STENCIL_VALUE_INCR_8,
-	STENCIL_VALUE_DECR_4,
-	STENCIL_VALUE_DECR_8,
+	STENCIL_VALUE_INCR_4BIT,
+	STENCIL_VALUE_INCR_8BIT,
+	STENCIL_VALUE_DECR_4BIT,
+	STENCIL_VALUE_DECR_8BIT,
 };
 
 enum ReplaceAlphaType {
@@ -59,9 +59,22 @@ bool NeedsTestDiscard();
 bool IsDepthTestEffectivelyDisabled();
 bool IsStencilTestOutputDisabled();
 
+inline bool CanForceBilinear(const GEState &gstate) {
+	return ((!gstate.isColorTestEnabled() || IsColorTestTriviallyTrue()) && (!gstate.isAlphaTestEnabled() || IsAlphaTestTriviallyTrue()));
+}
+
+// The texture filtering setting (a TextureFiltering), or TEX_FILTER_AUTO for a game that needs exact filtering.
+int GetTextureFilteringSetting();
+
 StencilValueType ReplaceAlphaWithStencilType();
+int ClearModeChannelMask();
 ReplaceAlphaType ReplaceAlphaWithStencil(ReplaceBlendType replaceBlend);
 ReplaceBlendType ReplaceBlendWithShader(GEBufferFormat bufferFormat);
+
+// Fixed color blends (with FIXA as the src factor) that REPLACE_BLEND_PRE_SRC computes like the GE.
+inline bool IsGEExactFixedBlend(GEBlendDstFactor funcB, GEBlendMode eq) {
+	return funcB == GE_DSTBLEND_FIXB && eq == GE_BLENDMODE_MUL_AND_ADD;
+}
 
 // This is for the fallback path if real logic ops are not available.
 SimulateLogicOpType SimulateLogicOpShaderTypeIfNeeded();
@@ -76,51 +89,11 @@ struct ViewportAndScissor {
 	float viewportY;
 	float viewportW;
 	float viewportH;
-	float depthRangeMin;
-	float depthRangeMax;
-	float widthScale;
-	float heightScale;
-	float depthScale;
-	float xOffset;
-	float yOffset;
-	float zOffset;
-	bool throughMode;
 };
 
 // config is only used for non-buffered rendering.
 struct DisplayLayoutConfig;
 void ConvertViewportAndScissor(const DisplayLayoutConfig &config, bool useBufferedRendering, float renderWidth, float renderHeight, int bufferWidth, int bufferHeight, ViewportAndScissor &out);
-void UpdateCachedViewportState(const ViewportAndScissor &vpAndScissor);
-
-// NOTE: See the .cpp file for detailed comment about how the use flags are interpreted.
-class DepthScaleFactors {
-public:
-	// This should only be used from GetDepthScaleFactors.
-	DepthScaleFactors(double offset, double scale) : offset_(offset), scale_(scale) {}
-
-	// Decodes a value from a depth buffer to a value of range 0..65536
-	float DecodeToU16(float z) const {
-		return (float)((z - offset_) * scale_);
-	}
-
-	// Encodes a value from the range 0..65536 to a normalized depth value (0-1), in the
-	// range that we write to the depth buffer.
-	float EncodeFromU16(float z_u16) const {
-		return (float)(((double)z_u16 / scale_) + offset_);
-	}
-
-	float Offset() const { return (float)offset_; }
-
-	float ScaleU16() const { return (float)scale_; }
-	float Scale() const { return (float)(scale_ / 65535.0); }
-
-private:
-	// Doubles hardly cost anything these days, and precision matters here.
-	double offset_;
-	double scale_;
-};
-
-DepthScaleFactors GetDepthScaleFactors(u32 useFlags);
 
 // These are common to all modern APIs and can be easily converted with a lookup table.
 enum class BlendFactor : uint8_t {
@@ -178,6 +151,8 @@ struct GenericBlendState {
 
 	bool useBlendColor;
 	u32 blendColor;
+	// The color channels are a GE fixed blend factor, applied as (2c+1)/512 like the GE does.
+	bool blendColorGE;
 
 	void setFactors(BlendFactor srcC, BlendFactor dstC, BlendFactor srcA, BlendFactor dstA) {
 		srcColor = srcC;
@@ -192,11 +167,16 @@ struct GenericBlendState {
 	void setBlendColor(uint32_t color, uint8_t alpha) {
 		blendColor = color | ((uint32_t)alpha << 24);
 		useBlendColor = true;
+		blendColorGE = false;
+	}
+	void setBlendColorGE(uint32_t color, uint8_t alpha) {
+		setBlendColor(color, alpha);
+		blendColorGE = true;
 	}
 	void defaultBlendColor(uint8_t alpha) {
-		blendColor = 0xFFFFFF | ((uint32_t)alpha << 24);
-		useBlendColor = true;
+		setBlendColor(0xFFFFFF, alpha);
 	}
+	void blendColorToFloat4(float out[4]) const;
 
 	void Log();
 };
@@ -305,4 +285,12 @@ inline bool SpongebobDepthInverseConditions(const GenericStencilFuncState &stenc
 
 	// Okay, color is most likely being used if we didn't hit the above.
 	return false;
+}
+
+// TolerantDepthEqual (see compat.ini) does EQUAL as GEQUAL, with the draw's Z raised by this much.
+constexpr float tolerantDepthEqualOffset = 0.25f;
+
+// The depth test to set up for the draw.
+inline GEComparison DepthTestFunctionForDraw() {
+	return (gstate_c.tolerantDepthEqual || gstate_c.shaderDepthEqual) ? GE_COMP_GEQUAL : gstate.getDepthTestFunction();
 }

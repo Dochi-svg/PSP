@@ -22,10 +22,11 @@
 
 #include "Common/CommonTypes.h"
 #include "Common/Log.h"
-#include "StringUtils.h"
+#include "Common/StringUtils.h"
 #include "Common/Data/Encoding/Utf8.h"
 #include "Common/Thread/ThreadUtil.h"
 #include "Common/TimeUtil.h"
+#include "Common/System/System.h"
 
 #if PPSSPP_PLATFORM(ANDROID)
 #include <android/log.h>
@@ -119,9 +120,9 @@ bool HandleAssert(bool isDebugAssert, const char *function, const char *file, in
 
 	hitAnyAsserts = true;
 
-#if defined(USING_WIN_UI)
-	// Avoid hanging on CI.
-	if (!getenv("CI")) {
+	// Avoid hanging on CI or on headless builds in general.
+#if PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(UWP)
+	if (!getenv("CI") && !System_GetPropertyBool(SYSPROP_IS_HEADLESS)) {
 		const int msgBoxStyle = MB_ICONINFORMATION | MB_YESNOCANCEL;
 		std::string text = formatted;
 		text += "\n\nTry to continue?";
@@ -135,8 +136,9 @@ bool HandleAssert(bool isDebugAssert, const char *function, const char *file, in
 		const char *threadName = GetCurrentThreadName();
 		OutputDebugStringA(formatted);
 		printf("%s\n", formatted);
-		static const std::string caption = isDebugAssert ? "Debug Assert" : "Critical Assert";
-		std::wstring wcaption = ConvertUTF8ToWString(caption + " " + (threadName ? threadName : "(unknown thread)"));
+		// Not static - it'd freeze at whatever the first assert in the session was.
+		const char *caption = isDebugAssert ? "Debug Assert" : "Critical Assert";
+		std::wstring wcaption = ConvertUTF8ToWString(std::string(caption) + " " + (threadName ? threadName : "(unknown thread)"));
 		switch (MessageBox(g_dialogParent, ConvertUTF8ToWString(text).c_str(), wcaption.c_str(), msgBoxStyle)) {
 		case IDYES:
 			return true;
@@ -147,7 +149,10 @@ bool HandleAssert(bool isDebugAssert, const char *function, const char *file, in
 			}
 			return false;  // Break into the native debugger.
 		case IDCANCEL:
-			g_assertCancelCallback(formatted, g_assertCancelCallbackUserData);
+			// Via the helper, which null-checks. EmuScreen clears the callback when a game is
+			// unloaded, so an assert after returning to the menu was jumping through null - from
+			// the one button whose whole purpose is surviving the assert.
+			BreakIntoPSPDebugger(formatted);
 			return true;  // don't crash!
 		}
 	}
@@ -157,7 +162,7 @@ bool HandleAssert(bool isDebugAssert, const char *function, const char *file, in
 	// Doesn't matter what we return here.
 	return false;
 #else
-	OutputDebugStringUTF8(text);
+	INFO_LOG(Log::System, "%s", formatted);
 	return false;
 #endif
 }
@@ -168,4 +173,17 @@ bool HitAnyAsserts() {
 }
 void ResetHitAnyAsserts() {
 	hitAnyAsserts = false;
+}
+
+void ShowMessageDialog(const char *title, const char *message, bool isError) {
+#if PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(UWP)
+	const int msgBoxStyle = MB_ICONINFORMATION | MB_OK;
+	std::string text = message;
+	const char *caption = title;
+	std::wstring wcaption = ConvertUTF8ToWString(std::string(caption));
+	MessageBox(g_dialogParent, ConvertUTF8ToWString(text).c_str(), wcaption.c_str(), msgBoxStyle);
+#else
+	// Just printf.
+	fprintf(stderr, "%s: %s\n", title, message);
+#endif
 }

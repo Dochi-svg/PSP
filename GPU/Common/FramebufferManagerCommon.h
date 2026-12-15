@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <vector>
 #include <unordered_map>
 
@@ -110,6 +111,8 @@ struct VirtualFramebuffer {
 
 	// The scale factor at which we are rendering (to achieve higher resolution).
 	u8 renderScaleFactor;
+	// Whether it gets MSAA, if it's on.
+	bool multisampled;
 
 	u16 usageFlags;
 
@@ -127,12 +130,23 @@ struct VirtualFramebuffer {
 	// Tracking for downloads-to-CLUT.
 	u16 clutUpdatedBytes;
 
-	// Means that the whole image has already been read back to memory - used when combining small readbacks (gameUsesSequentialCopies_).
+	// Means that the whole image has already been read back to memory.
 	bool memoryUpdated;
+	// The whole color image is in readbackShadows_, for partial readbacks to copy from. Like memoryUpdated,
+	// it holds until the next render to the buffer.
+	bool readbackShadowValid;
 
 	// TODO: Fold into usageFlags?
 	bool dirtyAfterDisplay;
 	bool reallyDirtyAfterDisplay;  // takes frame skipping into account
+
+	// A reinterpret changed the alpha, and the stencil hasn't been rebuilt from it yet.
+	bool stencilFromAlphaPending;
+	// The part it changed, in the buffer's own pixels (not clipped to it).
+	int stencilPendingX1;
+	int stencilPendingY1;
+	int stencilPendingX2;
+	int stencilPendingY2;
 
 	// Global sequence numbers for the last time these were bound.
 	// Not based on frames at all. Can be used to determine new-ness of one framebuffer over another,
@@ -195,10 +209,10 @@ struct FramebufferHeuristicParams {
 	int16_t scissorBottom;
 };
 
-struct GPUgstate;
-extern GPUgstate gstate;
+struct GEState;
+extern GEState gstate;
 
-void GetFramebufferHeuristicInputs(FramebufferHeuristicParams *params, const GPUgstate &gstate);
+void GetFramebufferHeuristicInputs(FramebufferHeuristicParams *params, const GEState &gstate);
 
 enum BindFramebufferColorFlags {
 	BINDFBCOLOR_SKIP_COPY = 0,
@@ -208,6 +222,8 @@ enum BindFramebufferColorFlags {
 	// Used when rendering to a temporary surface (e.g. not the current render target.)
 	BINDFBCOLOR_FORCE_SELF = 8,
 	BINDFBCOLOR_UNCACHED = 16,
+	// The draw reads only the bits its write mask keeps. See maskCopy_.
+	BINDFBCOLOR_MASK_READ = 32,
 };
 
 enum DrawTextureFlags {
@@ -231,6 +247,14 @@ enum class TempFBO {
 	Z_COPY,
 	// Used to copy stencil data, means we need a stencil backing.
 	STENCIL,
+	// Depth moved within one framebuffer, for rendering at an X offset.
+	DEPTH_SHIFT,
+	// The first samples of a multisampled framebuffer.
+	SAMPLE0,
+	// A copy for draws that read only the bits outside their write mask.
+	MASK_COPY,
+	// The depth that draws with gstate_c.shaderDepthEqual test against.
+	DEPTH_COPY,
 };
 
 inline Draw::DataFormat GEFormatToThin3D(GEBufferFormat geFormat) {
@@ -285,12 +309,15 @@ struct DrawPixelsEntry {
 struct GPUDebugBuffer;
 class DrawEngineCommon;
 class PresentationCommon;
+struct OutputParams;
 class ShaderManagerCommon;
 class TextureCacheCommon;
 struct DisplayLayoutConfig;
 
 class FramebufferManagerCommon {
 public:
+	FramebufferManagerCommon(const FramebufferManagerCommon &) = delete;
+	FramebufferManagerCommon &operator=(const FramebufferManagerCommon &) = delete;
 	FramebufferManagerCommon(Draw::DrawContext *draw);
 	virtual ~FramebufferManagerCommon();
 
@@ -303,6 +330,9 @@ public:
 	void SetDrawEngine(DrawEngineCommon *td) {
 		drawEngine_ = td;
 	}
+	DrawEngineCommon *GetDrawEngine() const {
+		return drawEngine_;
+	}
 
 	void Init(int msaaLevel);
 	virtual void BeginFrame(const DisplayLayoutConfig &config);
@@ -313,7 +343,7 @@ public:
 	VirtualFramebuffer *SetRenderFrameBuffer(bool framebufChanged, int skipDrawReason, bool *changed) {
 		// Inlining this part since it's so frequent.
 		if (!framebufChanged && currentRenderVfb_) {
-			currentRenderVfb_->last_frame_render = gpuStats.numFlips;
+			currentRenderVfb_->last_frame_render = gpuStats.totals.numFlips;
 			currentRenderVfb_->dirtyAfterDisplay = true;
 			if (!skipDrawReason)
 				currentRenderVfb_->reallyDirtyAfterDisplay = true;
@@ -334,16 +364,34 @@ public:
 	void SetDepthFrameBuffer(bool isClearingDepth);
 
 	void RebindFramebuffer(const char *tag);
+
+	// Depth-aware post effect (DOF) that must not touch the HUD. Call ShouldApplyDepthEffect for every
+	// non-skipped prim; when it returns true, flush queued draws, then call ApplyDepthEffect.
+	// ResetDepthEffectFrame must be called once per emulated frame (on flip).
+	bool ShouldApplyDepthEffect(VirtualFramebuffer *vfb, bool isThrough, bool isClear);
+	void ApplyDepthEffect(VirtualFramebuffer *vfb);
+	void ResetDepthEffectFrame();
 	std::vector<const VirtualFramebuffer *> GetFramebufferList() const;
 
 	void PrepareCopyDisplayToOutput(const DisplayLayoutConfig &config, bool reallyDirty);
 	void CopyDisplayToOutput(const DisplayLayoutConfig &config);
 
 	bool NotifyFramebufferCopy(u32 src, u32 dest, int size, GPUCopyFlag flags, u32 skipDrawReason);
-	void PerformWriteFormattedFromMemory(u32 addr, int size, int width, GEBufferFormat fmt);
+	void PerformWriteFormattedFromMemory(u32 addr, int size, int width, GEBufferFormat fmt, int rectWidth);
+	void WriteRectFromMemory(u32 addr, int size, int stride, GEBufferFormat fmt, int rectWidth);
 	void UpdateFromMemory(u32 addr, int size);
 	void ApplyClearToMemory(int x1, int y1, int x2, int y2, u32 clearColor);
 	bool PerformWriteStencilFromMemory(u32 addr, int size, WriteStencil flags);
+	bool ReadbackStencilToMemory(u32 addr, int size);
+	void WriteStencilFromFramebufferAlpha(VirtualFramebuffer *dst);
+	void RebuildPendingStencil(VirtualFramebuffer *vfb);
+	// Call before a draw to the current render target. Rebuilds its stencil if a reinterpret left it pending
+	// and the draw uses the stencil.
+	void RebuildStencilIfPending(VirtualFramebuffer *vfb) {
+		if (vfb->stencilFromAlphaPending) {
+			RebuildPendingStencil(vfb);
+		}
+	}
 
 	// We changed our depth mode, gotta start over.
 	// Ideally, we should convert depth buffers here, not just clear them.
@@ -361,6 +409,8 @@ public:
 
 	bool BindFramebufferAsColorTexture(int stage, VirtualFramebuffer *framebuffer, int flags, int layer);
 	void ReadFramebufferToMemory(VirtualFramebuffer *vfb, int x, int y, int w, int h, RasterChannel channel, Draw::ReadbackMode mode);
+	// Reads the rows covering size bytes from the start of the framebuffer at addr. Returns false if there is none.
+	bool ReadbackFramebufferRows(u32 addr, int size, Draw::ReadbackMode mode);
 
 	void DownloadFramebufferForClut(u32 fb_address, u32 loadBytes);
 	bool DrawFramebufferToOutput(const DisplayLayoutConfig &config, const u8 *srcPixels, int srcStride, GEBufferFormat srcPixelFormat);
@@ -380,6 +430,10 @@ public:
 	u32 DisplayFramebufAddr() const {
 		return displayFramebufPtr_;
 	}
+	// Whether the displayed framebuffer has a new frame to present since the last call, for
+	// GPUCommonHW's FramebufferDirty() (really = false) and FramebufferReallyDirty() (really = true),
+	// which each consume their own flags.
+	bool ConsumeDisplayDirty(bool really);
 	u32 DisplayFramebufStride() const {
 		return displayStride_;
 	}
@@ -419,6 +473,7 @@ public:
 
 	// This will only return exact matches of addr+stride+format.
 	VirtualFramebuffer *GetExactVFB(u32 addr, int stride, GEBufferFormat format) const;
+	VirtualFramebuffer *FindDebugVFB(u32 fb_address, int fb_stride) const;
 
 	// If this doesn't find the exact VFB, but one with a different color format with matching stride,
 	// it'll resolve the newest one at address to the format requested, and return that.
@@ -441,7 +496,7 @@ public:
 			SetColorUpdated(currentRenderVfb_, skipDrawReason);
 		}
 	}
-	void SetSafeSize(u16 w, u16 h);
+	void SetSafeSize(int w, int h);
 
 	void NotifyRenderResized(const DisplayLayoutConfig &config, int msaaLevel);
 	virtual void NotifyDisplayResized();
@@ -454,10 +509,16 @@ public:
 	virtual void DeviceLost();
 	virtual void DeviceRestore(Draw::DrawContext *draw);
 
-	Draw::Framebuffer *GetTempFBO(TempFBO reason, u16 w, u16 h);
+	// msaaLevel is only used for DEPTH_SHIFT, which needs the samples of the framebuffer it shifts.
+	Draw::Framebuffer *GetTempFBO(TempFBO reason, u16 w, u16 h, int msaaLevel = 0);
+	// A single-sampled copy of the first sample of each pixel of a multisampled framebuffer, or null if it isn't
+	// multisampled or the backend can't. For reading colors as values, which averaging the samples would corrupt.
+	Draw::Framebuffer *CopyColorSample0(VirtualFramebuffer *vfb);
 
 	// Debug features
 	virtual bool GetFramebuffer(u32 fb_address, int fb_stride, GEBufferFormat format, GPUDebugBuffer &buffer, int maxRes);
+	// The 480x272 the display shows, wherever in a framebuffer it is.
+	bool GetDisplayFramebuffer(GPUDebugBuffer &buffer, int maxRes);
 	virtual bool GetDepthbuffer(u32 fb_address, int fb_stride, u32 z_address, int z_stride, GPUDebugBuffer &buffer);
 	virtual bool GetStencilbuffer(u32 fb_address, int fb_stride, GPUDebugBuffer &buffer);
 	virtual bool GetOutputFramebuffer(GPUDebugBuffer &buffer);
@@ -496,9 +557,37 @@ public:
 
 	void DiscardFramebufferCopy() {
 		currentFramebufferCopy_ = nullptr;
+		maskCopy_ = nullptr;
+		depthCopy_ = nullptr;
 	}
+	// Binds a copy of the current render target's depth, for gstate_c.shaderDepthEqual. The copy is kept until
+	// DiscardDepthCopy(), which the caller does when a draw may have changed the depth.
+	bool BindDepthCopyAsTexture(int stage);
+	void DiscardDepthCopy() {
+		depthCopy_ = nullptr;
+	}
+	// The target hasn't changed, but texturing from it should see the latest drawing.
+	void DiscardSelfTextureCopy() {
+		currentFramebufferCopy_ = nullptr;
+	}
+	bool HasSelfTextureCopy() const {
+		return currentFramebufferCopy_ != nullptr;
+	}
+	// A draw into the current render target after the self-texturing copy was taken.
+	void NoteDrawAfterSelfTextureCopy(const DrawnBounds &bounds) {
+		drawnSinceSelfTextureCopy_.Add(bounds);
+	}
+	// Call before a draw to the current render target.
+	void CheckMaskCopy(const VirtualFramebuffer *vfb) {
+		if (maskCopy_) {
+			CheckMaskCopyStillValid(vfb);
+		}
+	}
+	void CheckMaskCopyStillValid(const VirtualFramebuffer *vfb);
 
 	bool PresentedThisFrame() const;
+	void SetPresentationOutput(const OutputParams *output);
+	bool PresentsToOtherOutput() const;
 
 	const std::vector<VirtualFramebuffer *> &GetVFBs() const {
 		return vfbs_;
@@ -513,7 +602,12 @@ public:
 	inline int PeekBindSeqCount() const { return fbBindSeqCount_; }
 
 protected:
-	virtual void ReadbackFramebuffer(VirtualFramebuffer *vfb, int x, int y, int w, int h, RasterChannel channel, Draw::ReadbackMode mode);
+	// With shadow, writes there instead of to PSP memory, at the same offsets from the buffer's address.
+	virtual void ReadbackFramebuffer(VirtualFramebuffer *vfb, int x, int y, int w, int h, RasterChannel channel, Draw::ReadbackMode mode, u8 *shadow = nullptr);
+	bool ReadFromShadow(VirtualFramebuffer *vfb, int x, int y, int w, int h);
+	static int ShadowWidth(const VirtualFramebuffer *vfb) {
+		return std::min((int)vfb->bufferWidth, (int)vfb->fb_stride);
+	}
 	// Used for when a shader is required, such as GLES.
 	virtual bool ReadbackDepthbuffer(Draw::Framebuffer *fbo, int x, int y, int w, int h, uint16_t *pixels, int pixelsStride, int destW, int destH, Draw::ReadbackMode mode);
 	virtual bool ReadbackStencilbuffer(Draw::Framebuffer *fbo, int x, int y, int w, int h, uint8_t *pixels, int pixelsStride, Draw::ReadbackMode mode);
@@ -522,9 +616,11 @@ protected:
 	void DrawActiveTexture(float x, float y, float w, float h, float destW, float destH, float u0, float v0, float u1, float v1, int uvRotation, int flags);
 
 	void CopyToColorFromOverlappingFramebuffers(VirtualFramebuffer *dest);
-	void CopyToDepthFromOverlappingFramebuffers(VirtualFramebuffer *dest);
+	// Returns true if it copied depth into dest.
+	bool CopyToDepthFromOverlappingFramebuffers(VirtualFramebuffer *dest);
 
 	bool UpdateRenderSize(int msaaLevel);
+	bool ShouldMultisample(const VirtualFramebuffer *vfb) const;
 
 	void FlushBeforeCopy();
 	virtual void DecimateFBOs();  // keeping it virtual to let D3D do a little extra
@@ -540,13 +636,21 @@ protected:
 	static void NotifyRenderFramebufferUpdated(VirtualFramebuffer *vfb);
 	void NotifyRenderFramebufferSwitched(VirtualFramebuffer *prevVfb, VirtualFramebuffer *vfb, bool isClearingDepth);
 
-	void BlitFramebufferDepth(VirtualFramebuffer *src, VirtualFramebuffer *dst, bool allowSizeMismatch = false);
+	// Returns true if it copied.
+	bool BlitFramebufferDepth(VirtualFramebuffer *src, VirtualFramebuffer *dst, bool allowSizeMismatch = false);
+	void CopyDepthRect(Draw::Framebuffer *src, int srcX, int srcY, Draw::Framebuffer *dst, int dstX, int dstY, int w, int h, int scaleFactor, const char *tag);
+	void ShiftDepthForOffsetRendering(VirtualFramebuffer *vfb, int xOffset);
+	void EnsureStencilWritePipeline(bool useExportShader);
+	void DrawStencilWritePasses(GEBufferFormat format, int values, u8 usedBits, bool useExportShader);
 
 	void ResizeFramebufFBO(VirtualFramebuffer *vfb, int w, int h, bool force = false, bool skipCopy = false);
 
 	static bool ShouldDownloadFramebufferColor(const VirtualFramebuffer *vfb);
 	static bool ShouldDownloadFramebufferDepth(const VirtualFramebuffer *vfb);
 	void DownloadFramebufferOnSwitch(VirtualFramebuffer *vfb);
+	VirtualFramebuffer *FindDisplayVFB(u32 fbaddr, u32 *offsetX, u32 *offsetY);
+	VirtualFramebuffer *FindDisplayContainingVFB(u32 addr) const;
+	bool ReadFramebufferForDebug(VirtualFramebuffer *vfb, int x, int y, int w, int h, GPUDebugBuffer &buffer, int maxScaleFactor);
 
 	bool FindTransferFramebuffer(u32 basePtr, int stride, int x, int y, int w, int h, int bpp, bool destination, BlockTransferRect *rect);
 
@@ -561,6 +665,7 @@ protected:
 
 	static void SetColorUpdated(VirtualFramebuffer *dstBuffer, int skipDrawReason) {
 		dstBuffer->memoryUpdated = false;
+		dstBuffer->readbackShadowValid = false;
 		dstBuffer->clutUpdatedBytes = 0;
 		dstBuffer->dirtyAfterDisplay = true;
 		dstBuffer->drawnWidth = dstBuffer->width;
@@ -585,6 +690,12 @@ protected:
 	bool needBackBufferYSwap_ = false;
 
 	u32 displayFramebufPtr_ = 0;
+	// For ConsumeDisplayDirty(): the address displayed before the latest switch, whether a switch hasn't
+	// been reported yet (one flag per caller), and how many checks ago the latest switch was.
+	u32 displaySwitchedFromPtr_ = 0;
+	bool displaySwitched_ = false;
+	bool displaySwitchedReally_ = false;
+	int displayChecksSinceSwitch_ = 0;
 	u32 displayStride_ = 0;
 	GEBufferFormat displayFormat_ = GE_FORMAT_565;
 	u32 prevDisplayFramebufPtr_ = 0;
@@ -599,6 +710,18 @@ protected:
 	VirtualFramebuffer *currentRenderVfb_ = nullptr;
 
 	Draw::Framebuffer *currentFramebufferCopy_ = nullptr;
+	// What's been drawn over the render target since currentFramebufferCopy_ was taken, in its pixels.
+	DrawnBounds drawnSinceSelfTextureCopy_{};
+	// A draw with a write mask only reads the bits the mask keeps, and doesn't change them. So while the same
+	// mask draws on, without blending or a logic op, one copy serves every draw: DBZ Tenkaichi Tag Team draws
+	// its shadows one bit at a time, which took a copy per flush.
+	Draw::Framebuffer *maskCopy_ = nullptr;
+	const VirtualFramebuffer *maskCopyVfb_ = nullptr;
+	u32 maskCopyMask_ = 0;
+
+	// See BindDepthCopyAsTexture.
+	Draw::Framebuffer *depthCopy_ = nullptr;
+	const VirtualFramebuffer *depthCopyVfb_ = nullptr;
 
 	// The range of PSP memory that may contain FBOs.  So we can skip iterating.
 	u32 framebufColorRangeEnd_ = 0;
@@ -612,7 +735,8 @@ protected:
 
 	std::vector<DrawPixelsEntry> drawPixelsCache_;
 
-	bool gameUsesSequentialCopies_ = false;
+	// Whole color buffers, read back for partial readbacks to copy from (see ReadFramebufferToMemory).
+	std::unordered_map<const VirtualFramebuffer *, std::vector<u8>> readbackShadows_;
 
 	// Sampled in BeginFrame/UpdateSize for safety.
 	float renderWidth_ = 0.0f;
@@ -625,14 +749,15 @@ protected:
 	int bloomHack_ = 0;
 	bool updatePostShaders_ = false;
 
-	Draw::DataFormat preferredPixelsFormat_ = Draw::DataFormat::R8G8B8A8_UNORM;
-
 	struct TempFBOInfo {
 		Draw::Framebuffer *fbo;
 		int last_frame_used;
 	};
 
 	std::unordered_map<u64, TempFBOInfo> tempFBOs_;
+	// The render target address the depth was last shifted for (see ShiftDepthForOffsetRendering).
+	u32 depthShiftedFor_ = 0;
+	u32 lastRenderAddress_ = 0;
 
 	std::vector<Draw::Framebuffer *> fbosToDelete_;
 
@@ -650,6 +775,7 @@ protected:
 	// Common implementation of stencil buffer upload. Also not 100% optimal, but not performance
 	// critical either.
 	Draw::Pipeline *stencilWritePipeline_ = nullptr;
+	Draw::Pipeline *stencilClearPipeline_ = nullptr;
 	Draw::SamplerState *stencilWriteSampler_ = nullptr;
 
 	// Used on GLES where we can't directly readback depth or stencil, but here for simplicity.
@@ -661,12 +787,24 @@ protected:
 	// Draw2D pipelines
 	Draw2DPipeline *draw2DPipelineCopyColor_ = nullptr;
 	Draw2DPipeline *draw2DPipelineColorRect2Lin_ = nullptr;
+	Draw2DPipeline *draw2DPipelineColorSample0_ = nullptr;
 	Draw2DPipeline *draw2DPipelineCopyDepth_ = nullptr;
 	Draw2DPipeline *draw2DPipelineEncodeDepth_ = nullptr;
 	Draw2DPipeline *draw2DPipeline565ToDepth_ = nullptr;
 	Draw2DPipeline *draw2DPipeline565ToDepthDeswizzle_ = nullptr;
 
 	Draw2D draw2D_;
+
+	// Depth effect state.
+	Draw::Framebuffer *dofTemp_ = nullptr;
+	VirtualFramebuffer *dofVfb_ = nullptr;  // Only compared, never dereferenced.
+	int dof3DDraws_ = 0;
+	bool dofDoneThisFrame_ = false;
+	// Debug counters (no OSD readout).
+	int dofDbgThrough_ = 0;
+	int dofDbgMismatch_ = 0;
+	int dofDbgApplied_ = 0;
+	int dofDbgFlips_ = 0;
 	// The fragment shaders are "owned" by the pipelines since they're 1:1.
 
 	// Depth readback helper state

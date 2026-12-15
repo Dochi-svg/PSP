@@ -267,7 +267,7 @@ enum class Opcode32 {
     AMCAS_W = 0x38590000,
     AMCAS_DB_W = 0x385b0000,
     AMCAS_D = 0x38598000,
-    AMCAS_DB_D = 0x38698000,
+    AMCAS_DB_D = 0x385b8000,
 
     CRC_W_B_W = 0x00240000,
     CRC_W_H_W = 0x00248000,
@@ -1292,7 +1292,7 @@ static inline u32 EncodeDJ(Opcode32 opcode, LoongArch64Reg rd, LoongArch64Reg rj
 static inline u32 EncodeJK(Opcode32 opcode, LoongArch64Reg rj, LoongArch64Reg rk) {
     _assert_msg_(IsGPR(rj), "JK instruction rj must be GPR");
     _assert_msg_(IsGPR(rk), "JK instruction rk must be GPR");
-    return (u32)opcode | ((u32)rk << 5) | ((u32)rj << 5);
+    return (u32)opcode | ((u32)rk << 10) | ((u32)rj << 5);
 }
 
 static inline u32 EncodeDJKUa2(Opcode32 opcode, LoongArch64Reg rd, LoongArch64Reg rj, LoongArch64Reg rk, u8 sa2) {
@@ -1426,7 +1426,7 @@ static inline u32 EncodeFdJ(Opcode32 opcode, LoongArch64Reg fd, LoongArch64Reg r
 static inline u32 EncodeDFj(Opcode32 opcode, LoongArch64Reg rd, LoongArch64Reg fj) {
     _assert_msg_(IsGPR(rd), "DFj instruction rd must be GPR");
     _assert_msg_(IsFPR(fj), "DFj instruction fj must be FPR");
-    return (u32)opcode | ((u32)fj << 5) | (u32)DecodeReg(rd);
+    return (u32)opcode | ((u32)DecodeReg(fj) << 5) | (u32)DecodeReg(rd);
 }
 
 static inline u32 EncodeJUd5(Opcode32 opcode, LoongArch64FCSR fcsr, LoongArch64Reg rj) {
@@ -1769,8 +1769,9 @@ void LoongArch64Emitter::SetJumpTarget(FixupBranch &branch, const void *dst) {
 		memcpy(writableSrc, &fixup, sizeof(u32));
 		break;
 
-    case FixupBranchType::BZ:
-		_assert_msg_(BranchInRange(branch.ptr, dst), "B destination is too far away (%p -> %p)", branch.ptr, dst);
+	case FixupBranchType::BZ:
+		// BZ encodes 21 bits of offset, not 16 - the direct BEQZ/BNEZ check it this way too.
+		_assert_msg_(BranchZeroInRange(branch.ptr, dst), "BZ destination is too far away (%p -> %p)", branch.ptr, dst);
 		memcpy(&fixup, writableSrc, sizeof(u32));
 		fixup = (fixup & 0xFC0003E0) | EncodeJSd5k16(Opcode32::ZERO, R_ZERO, (s32)distance);
 		memcpy(writableSrc, &fixup, sizeof(u32));
@@ -2223,7 +2224,7 @@ void LoongArch64Emitter::BYTEPICK_W(LoongArch64Reg rd, LoongArch64Reg rj, LoongA
 
 void LoongArch64Emitter::BYTEPICK_D(LoongArch64Reg rd, LoongArch64Reg rj, LoongArch64Reg rk, u8 sa3) {
     _assert_msg_(rd != R_ZERO, "%s write to zero is a HINT", __func__);
-    Write32(EncodeDJKUa2(Opcode32::BYTEPICK_D, rd, rj, rk, sa3));
+    Write32(EncodeDJKUa3(Opcode32::BYTEPICK_D, rd, rj, rk, sa3));
 }
 
 void LoongArch64Emitter::REVB_2H(LoongArch64Reg rd, LoongArch64Reg rj) {
@@ -2543,17 +2544,15 @@ void LoongArch64Emitter::LDPTR_W(LoongArch64Reg rd, LoongArch64Reg rj, s16 si14)
 
 void LoongArch64Emitter::LDPTR_D(LoongArch64Reg rd, LoongArch64Reg rj, s16 si14) {
     _assert_msg_(rd != R_ZERO, "%s write to zero is a HINT", __func__);
-    Write32(EncodeDJSk14ps2(Opcode32::LDPTR_W, rd, rj, si14));
+    Write32(EncodeDJSk14ps2(Opcode32::LDPTR_D, rd, rj, si14));
 }
 
 void LoongArch64Emitter::STPTR_W(LoongArch64Reg rd, LoongArch64Reg rj, s16 si14) {
-    _assert_msg_(rd != R_ZERO, "%s write to zero is a HINT", __func__);
-    Write32(EncodeDJSk14ps2(Opcode32::LDPTR_W, rd, rj, si14));
+    Write32(EncodeDJSk14ps2(Opcode32::STPTR_W, rd, rj, si14));
 }
 
 void LoongArch64Emitter::STPTR_D(LoongArch64Reg rd, LoongArch64Reg rj, s16 si14) {
-    _assert_msg_(rd != R_ZERO, "%s write to zero is a HINT", __func__);
-    Write32(EncodeDJSk14ps2(Opcode32::LDPTR_W, rd, rj, si14));
+    Write32(EncodeDJSk14ps2(Opcode32::STPTR_D, rd, rj, si14));
 }
 
 void LoongArch64Emitter::PRELD(u32 hint, LoongArch64Reg rj, s16 si12) {
@@ -6315,12 +6314,12 @@ void LoongArch64Emitter::VPERMI_W(LoongArch64Reg vd, LoongArch64Reg vj, u8 ui8) 
 	Write32(EncodeVdVjUk8(Opcode32::VPERMI_W, vd, vj, ui8));
 }
 
-void LoongArch64CodeBlock::PoisonMemory(int offset) {
+void LoongArch64CodeBlock::PoisonMemory(int offset, int end) {
     // So we can adjust region to writable space.  Might be zero.
 	ptrdiff_t writable = writable_ - code_;
 
 	u32 *ptr = (u32 *)(region + offset + writable);
-	u32 *maxptr = (u32 *)(region + region_size - offset + writable);
+	u32 *maxptr = (u32 *)(region + end + writable);
     // If our memory isn't a multiple of u32 then this won't write the last remaining bytes with anything
 	// Less than optimal, but there would be nothing we could do but throw a runtime warning anyway.
 	// LoongArch64: 0x002a0000 = BREAK 0

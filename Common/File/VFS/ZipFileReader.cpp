@@ -15,6 +15,12 @@
 #include "Common/File/VFS/ZipFileReader.h"
 #include "Common/StringUtils.h"
 
+// Sanity cap on a single zip entry's declared uncompressed size, so a corrupt or
+// malicious zip can't drive an implausible allocation (which also has to fit in a
+// 32-bit size_t). Entries are read whole into memory; the largest real asset, an
+// uncompressed 8192x8192 replacement texture with mips, is under 512MB.
+static constexpr uint64_t MAX_ZIP_ENTRY_SIZE = 512ULL * 1024 * 1024;
+
 ZipContainer::ZipContainer() noexcept : sourceData_(nullptr), zip_(nullptr) {}
 
 ZipContainer::ZipContainer(const Path &path) : sourceData_(new SourceData {path, nullptr}), zip_(nullptr) {
@@ -169,14 +175,26 @@ uint8_t *ZipFileReader::ReadFile(std::string_view path, size_t *size) {
 		ERROR_LOG(Log::IO, "Error opening %s from ZIP", temp_path.c_str());
 		return 0;
 	}
+	// Sanity check the declared size before trusting it for an allocation - a corrupt
+	// or malicious zip could claim a huge (even ~UINT64_MAX, which would wrap the +1
+	// below to 0) size here.
+	if (zstat.size > MAX_ZIP_ENTRY_SIZE) {
+		ERROR_LOG(Log::IO, "Zip entry %s claims an implausible size (%llu), refusing to read", temp_path.c_str(), (unsigned long long)zstat.size);
+		return 0;
+	}
 	zip_file *file = zip_fopen_index(zip_file_, zstat.index, ZIP_FL_NOCASE | ZIP_FL_UNCHANGED);
 	if (!file) {
 		ERROR_LOG(Log::IO, "Error opening %s from ZIP", temp_path.c_str());
 		return 0;
 	}
 	uint8_t *contents = new uint8_t[zstat.size + 1];
-	zip_fread(file, contents, zstat.size);
+	const zip_int64_t bytesRead = zip_fread(file, contents, zstat.size);
 	zip_fclose(file);
+	if (bytesRead < 0 || (uint64_t)bytesRead != zstat.size) {
+		ERROR_LOG(Log::IO, "Error reading %s from ZIP (%lld of %llu bytes)", temp_path.c_str(), (long long)bytesRead, (unsigned long long)zstat.size);
+		delete[] contents;
+		return 0;
+	}
 	contents[zstat.size] = 0;
 
 	*size = zstat.size;
@@ -311,7 +329,7 @@ bool ZipFileReader::GetFileInfo(std::string_view path, File::FileInfo *info) {
 	}
 
 	// Zips usually don't contain directory entries, but they may.
-	if ((zstat.valid & ZIP_STAT_NAME) != 0 && zstat.name) {
+	if ((zstat.valid & ZIP_STAT_NAME) != 0 && zstat.name && zstat.name[0] != '\0') {
 		info->isDirectory = zstat.name[strlen(zstat.name) - 1] == '/';
 	}
 	if ((zstat.valid & ZIP_STAT_SIZE) != 0) {
@@ -340,7 +358,14 @@ public:
 
 VFSFileReference *ZipFileReader::GetFile(std::string_view path) {
 	std::string p(path);
-	int zi = zip_name_locate(zip_file_, p.c_str(), ZIP_FL_NOCASE);  // this is EXPENSIVE
+	// Texture replacement looks up files from several threads. libzip isn't thread safe, and the lookup
+	// writes to the archive (it caches each name's encoding, and a converted copy for CP437 names).
+	std::lock_guard<std::mutex> guard(lock_);
+	// An exact match uses libzip's hash table, the case insensitive one compares every name in the zip.
+	int zi = zip_name_locate(zip_file_, p.c_str(), 0);
+	if (zi < 0) {
+		zi = zip_name_locate(zip_file_, p.c_str(), ZIP_FL_NOCASE);
+	}
 	if (zi < 0) {
 		// Not found.
 		return nullptr;
@@ -384,6 +409,13 @@ VFSOpenFile *ZipFileReader::OpenFileForRead(VFSFileReference *vfsReference, size
 		delete openFile;
 		return nullptr;
 	}
+	// Callers allocate the returned size.
+	if (zstat.size > MAX_ZIP_ENTRY_SIZE) {
+		ERROR_LOG(Log::IO, "Zip entry %d claims an implausible size (%llu), refusing to open", reference->zi, (unsigned long long)zstat.size);
+		lock_.unlock();
+		delete openFile;
+		return nullptr;
+	}
 
 	openFile->zf = zip_fopen_index(zip_file_, reference->zi, 0);
 	if (!openFile->zf) {
@@ -411,15 +443,20 @@ void ZipFileReader::Rewind(VFSOpenFile *vfsOpenFile) {
 size_t ZipFileReader::Read(VFSOpenFile *vfsOpenFile, void *buffer, size_t length) {
 	ZipFileReaderOpenFile *file = (ZipFileReaderOpenFile *)vfsOpenFile;
 	_assert_(file);
-	_dbg_assert_(file->zf != nullptr);
-	return zip_fread(file->zf, buffer, length);
+	if (!file->zf) {
+		return 0;
+	}
+	// -1 on errors, like a bad CRC or a corrupt stream.
+	const zip_int64_t bytesRead = zip_fread(file->zf, buffer, length);
+	return bytesRead < 0 ? 0 : (size_t)bytesRead;
 }
 
 void ZipFileReader::CloseFile(VFSOpenFile *vfsOpenFile) {
 	ZipFileReaderOpenFile *file = (ZipFileReaderOpenFile *)vfsOpenFile;
 	_assert_(file);
-	_dbg_assert_(file->zf != nullptr);
-	zip_fclose(file->zf);
+	if (file->zf) {
+		zip_fclose(file->zf);
+	}
 	file->zf = nullptr;
 	vfsOpenFile = nullptr;
 	lock_.unlock();
@@ -434,6 +471,10 @@ bool ReadSingleFileFromZip(Path zipFile, const char *path, std::string *data, st
 
 	struct zip_stat zstat;
 	if (zip_stat(zip, path, ZIP_FL_NOCASE | ZIP_FL_UNCHANGED, &zstat) != 0) {
+		return false;
+	}
+	if (zstat.size > MAX_ZIP_ENTRY_SIZE) {
+		ERROR_LOG(Log::IO, "Zip entry %s claims an implausible size (%llu), refusing to read", path, (unsigned long long)zstat.size);
 		return false;
 	}
 	zip_file *file = zip_fopen_index(zip, zstat.index, ZIP_FL_UNCHANGED);

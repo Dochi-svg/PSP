@@ -17,12 +17,14 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 
 #include "Common/File/Path.h"
 #include "Common/UI/UIScreen.h"
 #include "Common/UI/ViewGroup.h"
+#include "Core/SaveState.h"
 #include "Core/ControlMapper.h"
 #include "UI/BaseScreens.h"
 #include "UI/Screen.h"
@@ -34,8 +36,13 @@ public:
 	~GamePauseScreen();
 
 	void dialogFinished(const Screen *dialog, DialogResult dr) override;
+	void sendMessage(UIMessage message, const char *value) override;
 
 	const char *tag() const override { return "GamePause"; }
+
+	InputMode PassInputToMapper() const override {
+		return InputMode::ImDebuggerToggle;
+	}
 
 protected:
 	void CreateViews() override;
@@ -44,10 +51,7 @@ protected:
 	ViewLayoutMode LayoutMode() const override {
 		return ViewLayoutMode::ApplyInsets;
 	}
-	// For processing of certain mapped keys.
-	bool UnsyncKey(const KeyInput &key) override;
-	void UnsyncAxis(const AxisInput *axes, size_t count) override;
-
+	bool ReserveHiddenNavBar() const override { return true; }
 	void OnVKey(VirtKey virtualKeyCode, bool down) override;
 
 private:
@@ -65,7 +69,15 @@ private:
 
 	void AddExtraOptions(UI::ViewGroup *parent);
 
+	void FinishNextFrame(DialogResult finishNextFrameResult);
+	// Starts a savestate load (or rewind) with the callback it's given, and closes the menu once the
+	// state is in place. Closing right away would let the game run a few frames first.
+	void CloseAfterStateLoad(const std::function<void(SaveState::Callback)> &load);
+	// Set by the load's callback.
+	std::shared_ptr<std::atomic<bool>> stateLoadDone_;
+
 	// hack
+	std::mutex finishNextFrameMutex_;
 	bool finishNextFrame_ = false;
 	DialogResult finishNextFrameResult_ = DR_CANCEL;
 
@@ -85,3 +97,9 @@ private:
 };
 
 std::string GetConfirmExitMessage();
+// Resets the game, first asking in a popup if there's something to lose (see GetConfirmExitMessage).
+// onReset, if any, runs when it goes ahead.
+void ConfirmAndResetGame(ScreenManager *screenManager, std::function<void()> onReset = nullptr);
+// The same for stopping the game (back to the game list).
+void ConfirmAndStopGame(ScreenManager *screenManager);
+void ShowMessageAfterSaveStateAction(SaveState::Status status, std::string_view message, std::string_view metadata);

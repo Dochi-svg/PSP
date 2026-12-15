@@ -51,17 +51,20 @@ void GenerateDepalShader300(ShaderWriter &writer, const DepalConfig &config) {
 
 	// Implement the swizzle we need to simulate, if a game uses 8888 framebuffers and any other mode than "6" to access depth textures.
 	// This implements the "2" mode swizzle (it fixes up the Y direction but not X. See comments on issue #15898, Tantalus games)
-	// NOTE: This swizzle can be made to work with any power-of-2 resolution scaleFactor by shifting
-	// the bits around, but not sure how to handle 3x scaling. For now this is 1x-only (rough edges at higher resolutions).
-	if (config.bufferFormat == GE_FORMAT_DEPTH16) {
+	// The swizzle moves whole PSP pixels; at a higher render scale, a render pixel keeps its position within its PSP pixel.
+	// With depthIntoHalves, the output is twice as wide and each PSP pixel's render pixels repeat twice (see compat.ini).
+	if (config.bufferFormat == GE_FORMAT_DEPTH16 && (config.depthUpperBits == 0x2 || config.depthIntoHalves)) {
+		const float halves = config.depthIntoHalves ? 2.0f : 1.0f;
+		writer.F("  float renderX = floor(texcoord.x * texSize.x * %0.1f);\n", halves);
+		writer.F("  int x = int(floor(renderX / (scaleFactor * %0.1f)));\n", halves);
+		writer.C("  float subX = mod(renderX, scaleFactor);\n");
 		if (config.depthUpperBits == 0x2) {
 			writer.C(R"(
-  int x = int((texcoord.x / scaleFactor) * texSize.x);
   int xclear = x & 0x01F0;
-  int temp = (x - xclear) | ((x >> 1) & 0xF0) | ((x << 4) & 0x100);
-  texcoord.x = (float(temp) / texSize.x) * scaleFactor;
+  x = (x - xclear) | ((x >> 1) & 0xF0) | ((x << 4) & 0x100);
 )");
 		}
+		writer.C("  texcoord.x = (float(x) * scaleFactor + subX + 0.5) / texSize.x;\n");
 	}
 
 	// Sampling turns our texture into floating point. To avoid this, might be able
@@ -124,20 +127,18 @@ void GenerateDepalShader300(ShaderWriter &writer, const DepalConfig &config) {
 		break;
 	case GE_FORMAT_DEPTH16:
 		// Decode depth buffer.
-		writer.C("  float depth = (color.x - z_offset) * z_scale * 65535.0f;\n");
-
+		writer.C("  float depth = clamp(color.x * 65535.0, 0.0, 65535.0);\n");  // Probably don't need to clamp here.
 		if (config.bufferFormat == GE_FORMAT_DEPTH16 && config.textureFormat == GE_TFMT_5650) {
 			// Convert depth to 565, without going through a CLUT.
 			// TODO: Make "depal without a CLUT" a separate concept, to avoid redundantly creating a CLUT texture.
-			writer.C("  int idepth = int(clamp(depth, 0.0, 65535.0));\n");
+			writer.C("  int idepth = int(depth);\n");
 			writer.C("  float r = float(idepth & 31) / 31.0;\n");
 			writer.C("  float g = float((idepth >> 5) & 63) / 63.0;\n");
 			writer.C("  float b = float((idepth >> 11) & 31) / 31.0;\n");
 			writer.C("  vec4 outColor = vec4(r, g, b, 1.0);\n");
 			return;
 		}
-
-		writer.C("  int index = int(clamp(depth, 0.0, 65535.0));\n");
+		writer.C("  int index = int(depth);\n");
 		break;
 	default:
 		break;
@@ -166,12 +167,6 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 
 	const int shift = config.shift;
 	const int mask = config.mask;
-
-	if (config.bufferFormat == GE_FORMAT_DEPTH16) {
-		DepthScaleFactors factors = GetDepthScaleFactors(gstate_c.UseFlags());
-		writer.ConstFloat("z_scale", factors.ScaleU16());
-		writer.ConstFloat("z_offset", factors.Offset());
-	}
 
 	writer.C("  vec4 index = ").SampleTexture2D("tex", "v_texcoord").C(";\n");
 
@@ -245,10 +240,9 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 		break;
 	case GE_FORMAT_5551:
 		if (config.textureFormat == GE_TFMT_CLUT8 && mask == 0xFF && shift == 0) {
-			// Follow the intent here, and ignore g (and let's not round unnecessarily).
-			snprintf(lookupMethod, sizeof(lookupMethod), "floor(floor(index.a) * 128.0 + index.b * 64.0)");
+			// SOCOM case. #16210. The index is the pixel's high byte: a << 7 | b << 2 | g >> 3.
+			snprintf(lookupMethod, sizeof(lookupMethod), "(floor(index.a) * 128.0 + floor(index.b * 31.99) * 4.0 + floor(index.g * 3.999))");
 			index_multiplier = 1.0f / 256.0f;
-			// SOCOM case. #16210
 		} else if ((mask & (mask + 1)) == 0 && shift < 16) {
 			const char *rgba = "rrrrrgggggbbbbba";
 			const u8 rgba_shift = shift % 5;
@@ -273,8 +267,8 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 		// TODO: I think we can handle most scenarios here, but texturing from depth buffers requires an extension on ES 2.0 anyway.
 		if (config.bufferFormat == GE_FORMAT_DEPTH16 && config.textureFormat == GE_TFMT_5650) {
 			// Convert depth to 565, without going through a CLUT.
-			writer.C("  float depth = (index.x - z_offset) * z_scale;\n");
-			writer.C("  float idepth = floor(clamp(depth, 0.0, 65535.0));\n");
+			writer.C("  float depth = index.x * 65535.0;\n");
+			writer.C("  float idepth = floor(clamp(depth, 0.0, 65535.0));\n");  // clamping should no longer be necessary.
 			writer.C("  float r = mod(idepth, 32.0) / 31.0;\n");
 			writer.C("  float g = mod(floor(idepth / 32.0), 64.0) / 63.0;\n");
 			writer.C("  float b = mod(floor(idepth / 2048.0), 32.0) / 31.0;\n");
@@ -284,7 +278,7 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 
 		if (shift < 16) {
 			index_multiplier = 1.0f / (float)(1 << shift);
-			truncate_cpy(lookupMethod, "((index.x - z_offset) * z_scale)");
+			truncate_cpy(lookupMethod, "(index.x * 65535.0)");
 
 			if ((mask & (mask + 1)) != 0) {
 				// But we'll try with the above anyway.
@@ -307,7 +301,7 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 	// index_multiplier -= 0.01f / texturePixels;
 
 	if (!formatOK) {
-		ERROR_LOG_REPORT_ONCE(depal, Log::G3D, "%s depal unsupported: shift=%d mask=%02x offset=%d", GeBufferFormatToString(config.bufferFormat), shift, mask, config.startPos);
+		ERROR_LOG_ONCE(depal, Log::G3D, "%s depal unsupported: shift=%d mask=%02x offset=%d", GeBufferFormatToString(config.bufferFormat), shift, mask, config.startPos);
 	}
 
 	// Offset by half a texel (plus clutBase) to turn NEAREST filtering into FLOOR.

@@ -39,6 +39,7 @@
 #include "Core/Replay.h"
 #include "Core/Reporting.h"
 #include "Core/ELF/ParamSFO.h"
+#include "Core/Util/PathUtil.h"
 
 #ifdef _WIN32
 #include "Common/CommonWindows.h"
@@ -68,18 +69,23 @@ DirectoryFileSystem::DirectoryFileSystem(IHandleAllocator *_hAlloc, const Path &
 	static const std::string_view mixedCase = "wJpCzSBNnZfxSgoS";
 	static const std::string_view upperCase = "WJPCZSBNNZFXSGOS";
 
-	// Check for case sensitivity
-	bool checkSucceeded = false;
-	File::CreateEmptyFile(basePath / mixedCase);
-	if (File::Exists(basePath / mixedCase)) {
-		checkSucceeded = true;
-		if (!File::Exists(basePath / upperCase)) {
-			flags |= FileSystemFlags::CASE_SENSITIVE;
+	// Check for case sensitivity. TODO: Add more special cases to avoid the file creation dance.
+#if !PPSSPP_PLATFORM(WINDOWS)
+	if (basePath.Type() == PathType::CONTENT_URI) {
+		// Android: Is not case sensitive.
+	} else {
+		bool checkSucceeded = false;
+		File::CreateEmptyFile(basePath / mixedCase);
+		if (File::Exists(basePath / mixedCase)) {
+			checkSucceeded = true;
+			if (!File::Exists(basePath / upperCase)) {
+				flags |= FileSystemFlags::CASE_SENSITIVE;
+			}
 		}
+		File::Delete(basePath / mixedCase);
+		INFO_LOG(Log::IO, "Is file system case sensitive? %s (base: '%s') (checkOK: %d)", (flags & FileSystemFlags::CASE_SENSITIVE) ? "yes" : "no", _basePath.c_str(), checkSucceeded);
 	}
-	File::Delete(basePath / mixedCase);
-
-	INFO_LOG(Log::IO, "Is file system case sensitive? %s (base: '%s') (checkOK: %d)", (flags & FileSystemFlags::CASE_SENSITIVE) ? "yes" : "no", _basePath.c_str(), checkSucceeded);
+#endif
 
 	hAlloc = _hAlloc;
 }
@@ -126,6 +132,27 @@ Path DirectoryFileSystem::GetLocalPath(std::string_view internalPath) const {
 	return basePath / internalPath;
 }
 
+// FixPathCase walks the path component by component under basePath, so with STRIP_PSP
+// it has to skip the leading "PSP/" the same way GetLocalPath does. Otherwise it looks
+// for <memstick>/PSP/... (which doesn't exist), and every write fails with "not found"
+// on case-sensitive storage - games then report the memory stick as full.
+static bool FixPathCaseStripPSP(const Path &basePath, std::string &path, FixPathCaseBehavior behavior, FileSystemFlags flags) {
+	if (flags & FileSystemFlags::STRIP_PSP) {
+		size_t start = !path.empty() && path[0] == '/' ? 1 : 0;
+		std::string_view rest = std::string_view(path).substr(start);
+		if (equalsNoCase(rest, "PSP") || equalsNoCase(rest, "PSP/"))
+			return true;
+		if (startsWithNoCase(rest, "PSP/")) {
+			std::string sub = path.substr(start + 4);
+			if (!FixPathCase(basePath, sub, behavior))
+				return false;
+			path = path.substr(0, start + 4) + sub;
+			return true;
+		}
+	}
+	return FixPathCase(basePath, path, behavior);
+}
+
 bool DirectoryFileHandle::Open(const Path &basePath, std::string &fileName, FileAccess access, u32 &error) {
 	error = 0;
 
@@ -137,7 +164,7 @@ bool DirectoryFileHandle::Open(const Path &basePath, std::string &fileName, File
 	if (fileSystemFlags_ & FileSystemFlags::CASE_SENSITIVE) {
 		if (access & (FILEACCESS_APPEND | FILEACCESS_CREATE | FILEACCESS_WRITE)) {
 			DEBUG_LOG(Log::FileSystem, "Checking case for path %s", fileName.c_str());
-			if (!FixPathCase(basePath, fileName, FPC_PATH_MUST_EXIST)) {
+			if (!FixPathCaseStripPSP(basePath, fileName, FPC_PATH_MUST_EXIST, fileSystemFlags_)) {
 				error = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
 				return false;  // or go on and attempt (for a better error code than just 0?)
 			}
@@ -145,6 +172,7 @@ bool DirectoryFileHandle::Open(const Path &basePath, std::string &fileName, File
 	}
 	// else we try fopen first (in case we're lucky) before simulating case insensitivity
 
+	append_ = (access & FILEACCESS_APPEND) != 0;
 	Path fullName = GetLocalPath(basePath, fileName);
 
 	// On the PSP, truncating doesn't lose data.  If you seek later, you'll recover it.
@@ -255,14 +283,20 @@ bool DirectoryFileHandle::Open(const Path &basePath, std::string &fileName, File
 			inGameDir_ = true;
 		}
 		hFile = fd;
-		if (fd != -1) {
+		// Content URI opens fail with any negative StorageError, not just -1.
+		if (fd >= 0) {
 			// Success
 			return true;
 		} else {
-			ERROR_LOG(Log::FileSystem, "File::OpenFD returned an error");
-			// TODO: Need better error codes from OpenFD so we can distinguish
-			// disk full. Just set not found for now.
-			error = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
+			ERROR_LOG(Log::FileSystem, "File::OpenFD returned an error: %s", strerror(errno));
+			// OpenFD sets errno, like the native path below.
+			if (errno == ENOSPC) {
+				auto err = GetI18NCategory(I18NCat::ERRORS);
+				g_OSD.Show(OSDType::MESSAGE_ERROR, err->T("Disk full while writing data"), 0.0f, "diskfull");
+				error = SCE_KERNEL_ERROR_ERRNO_NO_PERM;
+			} else {
+				error = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
+			}
 			return false;
 		}
 	}
@@ -291,7 +325,7 @@ bool DirectoryFileHandle::Open(const Path &basePath, std::string &fileName, File
 
 	if (fileSystemFlags_ & FileSystemFlags::CASE_SENSITIVE) {
 		if (!success && !(access & FILEACCESS_CREATE)) {
-			if (!FixPathCase(basePath, fileName, FPC_PATH_MUST_EXIST)) {
+			if (!FixPathCaseStripPSP(basePath, fileName, FPC_PATH_MUST_EXIST, fileSystemFlags_)) {
 				error = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
 				return false;
 			}
@@ -386,6 +420,12 @@ size_t DirectoryFileHandle::Write(const u8* pointer, s64 size)
 	size_t bytesWritten = 0;
 	bool diskFull = false;
 
+#if defined(_WIN32) || defined(HAVE_LIBRETRO_VFS)
+	// No O_APPEND here, so every write goes to the end by hand (io/file/file).
+	if (append_) {
+		Seek(0, FILEMOVE_END);
+	}
+#endif
 #ifdef HAVE_LIBRETRO_VFS
 	bytesWritten = fwrite(pointer, 1, size, hFile);
 #elif defined(_WIN32)
@@ -431,14 +471,14 @@ size_t DirectoryFileHandle::Write(const u8* pointer, s64 size)
 	return bytesWritten;
 }
 
-size_t DirectoryFileHandle::Seek(s32 position, FileMove type)
+size_t DirectoryFileHandle::Seek(s64 position, FileMove type)
 {
 	if (needsTrunc_ != -1) {
 		// If the file is "currently truncated" move to the end based on that position.
 		// The actual, underlying file hasn't been truncated (yet.)
 		if (type == FILEMOVE_END) {
 			type = FILEMOVE_BEGIN;
-			position = (s32)(needsTrunc_ + position);
+			position = needsTrunc_ + position;
 		}
 	}
 
@@ -461,8 +501,10 @@ size_t DirectoryFileHandle::Seek(s32 position, FileMove type)
 
 	LARGE_INTEGER distance;
 	distance.QuadPart = position;
-	LARGE_INTEGER cursor;
-	SetFilePointerEx(hFile, distance, &cursor, moveMethod);
+	LARGE_INTEGER cursor{};
+	if (!SetFilePointerEx(hFile, distance, &cursor, moveMethod)) {
+		ERROR_LOG(Log::IO, "DirectoryFileHandle::Seek(%lld, %d) failed", (long long)position, (int)type);
+	}
 	result = (size_t)cursor.QuadPart;
 #else
 	int moveMethod = 0;
@@ -484,7 +526,7 @@ void DirectoryFileHandle::Close() {
 			ERROR_LOG(Log::FileSystem, "Failed to truncate file to %d bytes", (int)needsTrunc_);
 		}
 #elif defined(_WIN32)
-		Seek((s32)needsTrunc_, FILEMOVE_BEGIN);
+		Seek(needsTrunc_, FILEMOVE_BEGIN);
 		if (SetEndOfFile(hFile) == 0) {
 			ERROR_LOG(Log::FileSystem, "Failed to truncate file to %d bytes", (int)needsTrunc_);
 		}
@@ -522,7 +564,7 @@ bool DirectoryFileSystem::MkDir(const std::string &dirname) {
 		// Must fix case BEFORE attempting, because MkDir would create
 		// duplicate (different case) directories
 		std::string fixedCase = dirname;
-		if (!FixPathCase(basePath, fixedCase, FPC_PARTIAL_ALLOWED)) {
+		if (!FixPathCaseStripPSP(basePath, fixedCase, FPC_PARTIAL_ALLOWED, this->flags)) {
 			result = false;
 		} else {
 			result = File::CreateFullPath(GetLocalPath(fixedCase));
@@ -546,7 +588,7 @@ bool DirectoryFileSystem::RmDir(const std::string &dirname) {
 
 		// Nope, fix case and try again.  Should we try again?
 		std::string fullPath = dirname;
-		if (!FixPathCase(basePath, fullPath, FPC_FILE_MUST_EXIST))
+		if (!FixPathCaseStripPSP(basePath, fullPath, FPC_FILE_MUST_EXIST, this->flags))
 			return (bool)ReplayApplyDisk(ReplayAction::RMDIR, false, CoreTiming::GetGlobalTimeUs());
 
 		fullName = GetLocalPath(fullPath);
@@ -570,6 +612,24 @@ int DirectoryFileSystem::RenameFile(const std::string &from, const std::string &
 	if (dirname_end != from.npos)
 		fullTo = from.substr(0, dirname_end + 1) + fullTo;
 
+	return MoveFileToPath(from, fullTo);
+}
+
+// Content URIs can move a file to another directory or rename it, but not both in one go.
+static bool MoveLocalFile(const Path &from, const Path &to) {
+	if (from.Type() == PathType::CONTENT_URI && from.NavigateUp() != to.NavigateUp()) {
+		const Path moved = to.NavigateUp() / from.GetFilename();
+		if (!File::MoveIfFast(from, moved)) {
+			return false;
+		}
+		return moved == to || File::Rename(moved, to);
+	}
+	return File::Rename(from, to);
+}
+
+int DirectoryFileSystem::MoveFileToPath(const std::string &from, const std::string &to) {
+	std::string fullTo = to;
+
 	// At this point, we should check if the paths match and give an already exists error.
 	if (from == fullTo)
 		return ReplayApplyDisk(ReplayAction::FILE_RENAME, SCE_KERNEL_ERROR_ERRNO_FILE_ALREADY_EXISTS, CoreTiming::GetGlobalTimeUs());
@@ -578,23 +638,23 @@ int DirectoryFileSystem::RenameFile(const std::string &from, const std::string &
 
 	if (flags & FileSystemFlags::CASE_SENSITIVE) {
 		// In case TO should overwrite a file with different case.  Check error code?
-		if (!FixPathCase(basePath, fullTo, FPC_PATH_MUST_EXIST))
+		if (!FixPathCaseStripPSP(basePath, fullTo, FPC_PATH_MUST_EXIST, this->flags))
 			return ReplayApplyDisk(ReplayAction::FILE_RENAME, -1, CoreTiming::GetGlobalTimeUs());
 	}
 
 	Path fullToPath = GetLocalPath(fullTo);
 
-	bool retValue = File::Rename(fullFrom, fullToPath);
+	bool retValue = MoveLocalFile(fullFrom, fullToPath);
 
 	if (flags & FileSystemFlags::CASE_SENSITIVE) {
 		if (!retValue) {
 			// May have failed due to case sensitivity on FROM, so try again.  Check error code?
 			std::string fullFromPath = from;
-			if (!FixPathCase(basePath, fullFromPath, FPC_FILE_MUST_EXIST))
+			if (!FixPathCaseStripPSP(basePath, fullFromPath, FPC_FILE_MUST_EXIST, this->flags))
 				return ReplayApplyDisk(ReplayAction::FILE_RENAME, -1, CoreTiming::GetGlobalTimeUs());
 			fullFrom = GetLocalPath(fullFromPath);
 
-			retValue = File::Rename(fullFrom, fullToPath);
+			retValue = MoveLocalFile(fullFrom, fullToPath);
 		}
 	}
 
@@ -605,15 +665,17 @@ int DirectoryFileSystem::RenameFile(const std::string &from, const std::string &
 }
 
 bool DirectoryFileSystem::RemoveFile(const std::string &filename) {
-	Path localPath = GetLocalPath(filename);
+	std::string resolved = filename;
+	ResolveShortNames(resolved);
+	Path localPath = GetLocalPath(resolved);
 
 	bool retValue = File::Delete(localPath);
 
 	if (flags & FileSystemFlags::CASE_SENSITIVE) {
 		if (!retValue) {
 			// May have failed due to case sensitivity, so try again.  Try even if it fails?
-			std::string fullNamePath = filename;
-			if (!FixPathCase(basePath, fullNamePath, FPC_FILE_MUST_EXIST))
+			std::string fullNamePath = resolved;
+			if (!FixPathCaseStripPSP(basePath, fullNamePath, FPC_FILE_MUST_EXIST, this->flags))
 				return (bool)ReplayApplyDisk(ReplayAction::FILE_REMOVE, false, CoreTiming::GetGlobalTimeUs());
 			localPath = GetLocalPath(fullNamePath);
 
@@ -625,7 +687,58 @@ bool DirectoryFileSystem::RemoveFile(const std::string &filename) {
 	return ReplayApplyDisk(ReplayAction::FILE_REMOVE, retValue, CoreTiming::GetGlobalTimeUs()) != 0;
 }
 
+bool DirectoryFileSystem::SetFileWritable(const std::string &filename, bool writable) {
+	Path fullName = GetLocalPath(filename);
+	return File::SetFileWritable(fullName, writable);
+}
+
+// Note that this runs *before* the literal path is tried, not as a fallback after it fails. That's
+// deliberate: on Windows the host resolves its own 8.3 aliases, which are generated by a different
+// rule than ours, so opening the literal name can quietly land on a different file than the one we
+// handed the game in sceIoDread. Everywhere else the literal name simply wouldn't exist.
+void DirectoryFileSystem::ResolveShortNames(std::string &path) {
+	// Only the memory stick is FAT, and only a name with a counter in it can be a short name, so
+	// ordinary paths cost one character scan and nothing more.
+	if (!(flags & FileSystemFlags::SIMULATE_FAT32) || path.find('~') == std::string::npos) {
+		return;
+	}
+	if (resolvingShortNames_) {
+		return;
+	}
+	resolvingShortNames_ = true;
+
+	std::vector<std::string_view> parts;
+	SplitString(path, '/', parts);
+
+	std::string resolved;
+	for (std::string_view rawPart : parts) {
+		std::string part(rawPart);
+		if (part.find('~') != std::string::npos) {
+			bool exists = false;
+			std::vector<PSPFileInfo> listing = GetDirListing(resolved, &exists);
+			if (exists) {
+				std::vector<std::string> shortNames;
+				GenerateFatShortNames(listing, &shortNames);
+				for (size_t i = 0; i < shortNames.size(); i++) {
+					if (equalsNoCase(shortNames[i], part)) {
+						part = listing[i].name;
+						break;
+					}
+				}
+			}
+		}
+		if (!resolved.empty()) {
+			resolved += "/";
+		}
+		resolved += part;
+	}
+
+	resolvingShortNames_ = false;
+	path = resolved;
+}
+
 int DirectoryFileSystem::OpenFile(std::string filename, FileAccess access, const char *devicename) {
+	ResolveShortNames(filename);
 	OpenFileEntry entry;
 	entry.hFile.fileSystemFlags_ = flags;
 	u32 err = 0;
@@ -731,7 +844,7 @@ size_t DirectoryFileSystem::WriteFile(u32 handle, const u8 *pointer, s64 size, i
 	}
 }
 
-size_t DirectoryFileSystem::SeekFile(u32 handle, s32 position, FileMove type) {
+size_t DirectoryFileSystem::SeekFile(u32 handle, s64 position, FileMove type) {
 	EntryMap::iterator iter = entries.find(handle);
 	if (iter != entries.end()) {
 		return iter->second.hFile.Seek(position,type);
@@ -742,7 +855,20 @@ size_t DirectoryFileSystem::SeekFile(u32 handle, s32 position, FileMove type) {
 	}
 }
 
+// The PSP has no host permission bits to report. Its FAT driver makes a mode up from the entry
+// type and whether it can be written, so a file that happens to be 0644 on the host still looks
+// like 0664 to the game, and a 0755 directory looks like 0777. Passing the host's bits through
+// meant games saw different modes on Windows and Linux - see io/directory and io/file.
+static u32 PspAccessBits(bool isDirectory, bool isWritable) {
+	if (isDirectory) {
+		return 0777;
+	}
+	return isWritable ? 0664 : 0444;
+}
+
 PSPFileInfo DirectoryFileSystem::GetFileInfo(std::string filename) {
+	ResolveShortNames(filename);
+
 	PSPFileInfo x;
 	x.name = filename;
 
@@ -750,7 +876,7 @@ PSPFileInfo DirectoryFileSystem::GetFileInfo(std::string filename) {
 	Path fullName = GetLocalPath(filename);
 	if (!File::GetFileInfo(fullName, &info)) {
 		if (flags & FileSystemFlags::CASE_SENSITIVE) {
-			if (!FixPathCase(basePath, filename, FPC_FILE_MUST_EXIST))
+			if (!FixPathCaseStripPSP(basePath, filename, FPC_FILE_MUST_EXIST, this->flags))
 				return ReplayApplyDiskFileInfo(x, CoreTiming::GetGlobalTimeUs());
 			fullName = GetLocalPath(filename);
 
@@ -767,7 +893,7 @@ PSPFileInfo DirectoryFileSystem::GetFileInfo(std::string filename) {
 	if (x.type != FILETYPE_DIRECTORY) {
 		x.size = info.size;
 	}
-	x.access = info.access;
+	x.access = PspAccessBits(info.isDirectory, info.isWritable);
 	time_t atime = info.atime;
 	time_t ctime = info.ctime;
 	time_t mtime = info.mtime;
@@ -876,6 +1002,11 @@ bool DirectoryFileSystem::ComputeRecursiveDirSizeIfFast(const std::string &path,
 std::vector<PSPFileInfo> DirectoryFileSystem::GetDirListing(std::string_view path, bool *exists) {
 	std::vector<PSPFileInfo> myVector;
 
+	// A game can open a subdirectory by its short name too.
+	std::string resolvedPath(path);
+	ResolveShortNames(resolvedPath);
+	path = resolvedPath;
+
 	std::vector<File::FileInfo> files;
 	Path localPath = GetLocalPath(path);
 	const int flags = File::GETFILES_GETHIDDEN | File::GETFILES_GET_NAVIGATION_ENTRIES;
@@ -885,7 +1016,7 @@ std::vector<PSPFileInfo> DirectoryFileSystem::GetDirListing(std::string_view pat
 		if (!success) {
 			// TODO: Case sensitivity should be checked on a file system basis, right?
 			std::string fixedPath(path);
-			if (FixPathCase(basePath, fixedPath, FPC_FILE_MUST_EXIST)) {
+			if (FixPathCaseStripPSP(basePath, fixedPath, FPC_FILE_MUST_EXIST, this->flags)) {
 				// May have failed due to case sensitivity, try again
 				localPath = GetLocalPath(fixedPath);
 				success = File::GetFilesInDir(localPath, &files, nullptr, flags);
@@ -927,7 +1058,10 @@ std::vector<PSPFileInfo> DirectoryFileSystem::GetDirListing(std::string_view pat
 			}
 		}
 		if (file.name == "..") {
+			// The PSP reports a size for the parent entry, but not for directories in general.
 			entry.size = 4096;
+		} else if (file.isDirectory) {
+			entry.size = 0;
 		} else {
 			entry.size = file.size;
 		}
@@ -936,7 +1070,7 @@ std::vector<PSPFileInfo> DirectoryFileSystem::GetDirListing(std::string_view pat
 		} else {
 			entry.type = FILETYPE_NORMAL;
 		}
-		entry.access = file.access;
+		entry.access = PspAccessBits(file.isDirectory, file.isWritable);
 		entry.exists = file.exists;
 
 		localtime_r((time_t*)&file.atime, &entry.atime);
@@ -953,7 +1087,7 @@ std::vector<PSPFileInfo> DirectoryFileSystem::GetDirListing(std::string_view pat
 			pspInfo.name = "PSP";
 			pspInfo.type = FILETYPE_DIRECTORY;
 			pspInfo.size = 4096;
-			pspInfo.access = 0x777;
+			pspInfo.access = 0777;
 			pspInfo.exists = true;
 			myVector.push_back(pspInfo);
 		}
@@ -972,7 +1106,7 @@ u64 DirectoryFileSystem::FreeDiskSpace(const std::string &path) {
 
 	if (flags & FileSystemFlags::CASE_SENSITIVE) {
 		std::string fixedCase = path;
-		if (FixPathCase(basePath, fixedCase, FPC_FILE_MUST_EXIST)) {
+		if (FixPathCaseStripPSP(basePath, fixedCase, FPC_FILE_MUST_EXIST, this->flags)) {
 			// May have failed due to case sensitivity, try again.
 			if (free_disk_space(GetLocalPath(fixedCase), result)) {
 				return ReplayApplyDisk64(ReplayAction::FREESPACE, result, CoreTiming::GetGlobalTimeUs());
@@ -1003,32 +1137,48 @@ void DirectoryFileSystem::DoState(PointerWrap &p) {
 
 	if (p.mode == p.MODE_READ) {
 		CloseAll();
-		u32 key;
-		OpenFileEntry entry;
-		entry.hFile.fileSystemFlags_ = flags;
 		for (u32 i = 0; i < num; i++) {
+			u32 key;
+			// A fresh one each time: Open can fail without touching the handle.
+			OpenFileEntry entry;
+			entry.hFile.fileSystemFlags_ = flags;
 			Do(p, key);
 			Do(p, entry.guestFilename);
 			Do(p, entry.access);
+			// Guest paths never contain "..", the file system resolves them before they get here.
+			// One from a savestate would be opened (and possibly created or truncated) outside basePath.
+			if (HasParentDirComponent(entry.guestFilename)) {
+				ERROR_LOG(Log::FileSystem, "Savestate has a file name with a parent directory reference");
+				p.SetError(p.ERROR_FAILURE);
+				return;
+			}
 			u32 err;
-			bool brokenFile = false;
-			if (!entry.hFile.Open(basePath,entry.guestFilename,entry.access, err)) {
+			// The original open created the file, so an exclusive create would fail now.
+			bool opened = entry.hFile.Open(basePath, entry.guestFilename, (FileAccess)(entry.access & ~FILEACCESS_EXCL), err);
+			bool brokenFile = !opened;
+			if (!opened) {
 				ERROR_LOG(Log::FileSystem, "Failed to reopen file while loading state: %s", entry.guestFilename.c_str());
-				brokenFile = true;
 			}
 			u32 position;
 			Do(p, position);
-			if (position != entry.hFile.Seek(position, FILEMOVE_BEGIN)) {
+			if (opened && position != entry.hFile.Seek(position, FILEMOVE_BEGIN)) {
 				ERROR_LOG(Log::FileSystem, "Failed to restore seek position while loading state: %s", entry.guestFilename.c_str());
 				brokenFile = true;
 			}
 			if (s >= 2) {
 				Do(p, entry.hFile.needsTrunc_);
+			} else {
+				// Open() set it up for a file opened with TRUNCATE, which was truncated long before the save.
+				entry.hFile.needsTrunc_ = -1;
 			}
 			// Let's hope that things don't go that badly with the file mysteriously auto-closed.
 			// Better than not loading the save state at all, hopefully.
 			if (!brokenFile) {
 				entries[key] = entry;
+			} else if (opened) {
+				// Don't truncate a file we couldn't restore.
+				entry.hFile.needsTrunc_ = -1;
+				entry.hFile.Close();
 			}
 		}
 	} else {
@@ -1165,12 +1315,18 @@ size_t VFSFileSystem::ReadFile(u32 handle, u8 *pointer, s64 size, int &usec) {
 	EntryMap::iterator iter = entries.find(handle);
 	if (iter != entries.end())
 	{
-		if(iter->second.seekPos + size > iter->second.size)
-			size = iter->second.size - iter->second.seekPos;
-		if(size < 0) size = 0;
-		size_t bytesRead = size;
-		memcpy(pointer, iter->second.fileData + iter->second.seekPos, size);
-		iter->second.seekPos += size;
+		// Guard against a seekPos at or past the end of the file. Without
+		// this, a wrapped seekPos (near 2^64) makes the clamp arithmetic
+		// below wrap too, leading to an out-of-bounds memcpy.
+		if (iter->second.seekPos >= iter->second.size)
+			return 0;
+
+		size_t bytesRead = (size_t)size;
+		size_t remaining = iter->second.size - iter->second.seekPos;
+		if (bytesRead > remaining)
+			bytesRead = remaining;
+		memcpy(pointer, iter->second.fileData + iter->second.seekPos, bytesRead);
+		iter->second.seekPos += bytesRead;
 		return bytesRead;
 	} else {
 		ERROR_LOG(Log::FileSystem,"Cannot read file that hasn't been opened: %08x", handle);
@@ -1188,14 +1344,20 @@ size_t VFSFileSystem::WriteFile(u32 handle, const u8 *pointer, s64 size, int &us
 	return 0;
 }
 
-size_t VFSFileSystem::SeekFile(u32 handle, s32 position, FileMove type) {
+size_t VFSFileSystem::SeekFile(u32 handle, s64 position, FileMove type) {
 	EntryMap::iterator iter = entries.find(handle);
 	if (iter != entries.end()) {
+		s64 newPos = 0;
 		switch (type) {
-		case FILEMOVE_BEGIN:    iter->second.seekPos = position; break;
-		case FILEMOVE_CURRENT:  iter->second.seekPos += position;  break;
-		case FILEMOVE_END:      iter->second.seekPos = iter->second.size + position; break;
+		case FILEMOVE_BEGIN:    newPos = position; break;
+		case FILEMOVE_CURRENT:  newPos = (s64)iter->second.seekPos + position; break;
+		case FILEMOVE_END:      newPos = (s64)iter->second.size + position; break;
 		}
+		// Clamp to 0 so a negative position can't wrap the unsigned seekPos
+		// to a huge value (which would then read out of bounds).
+		if (newPos < 0)
+			newPos = 0;
+		iter->second.seekPos = (size_t)newPos;
 		return iter->second.seekPos;
 	} else {
 		//This shouldn't happen...

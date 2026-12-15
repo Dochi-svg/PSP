@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "Common/Data/Convert/SmallDataConvert.h"
 #include "Core/ConfigValues.h"
 #include "Core/System.h"
 #include "Core/Config.h"
@@ -42,6 +43,7 @@ bool IsStencilTestOutputDisabled() {
 	return true;
 }
 
+// This is used to figure out when we can replace discard with alpha blending.
 bool NeedsTestDiscard() {
 	// We assume this is called only when enabled and not trivially true (may also be for color testing.)
 	if (gstate.isStencilTestEnabled() && (gstate.pmska & 0xFF) != 0xFF)
@@ -74,7 +76,7 @@ bool IsAlphaTestTriviallyTrue() {
 		return true;
 
 	case GE_COMP_GEQUAL:
-		if (gstate_c.vertexFullAlpha && (gstate_c.textureFullAlpha || !gstate.isTextureAlphaUsed()))
+		if (gstate_c.vertexFullAlpha && (gstate_c.textureSolidAlpha || !gstate.isTextureAlphaUsed()))
 			return true;  // If alpha is full, it doesn't matter what the ref value is.
 		return gstate.getAlphaTestRef() == 0;
 
@@ -91,7 +93,7 @@ bool IsAlphaTestTriviallyTrue() {
 	case GE_COMP_GREATER:
 	{
 		// If the texture and vertex only use 1.0 alpha, then the ref value doesn't matter.
-		if (gstate_c.vertexFullAlpha && (gstate_c.textureFullAlpha || !gstate.isTextureAlphaUsed()))
+		if (gstate_c.vertexFullAlpha && (gstate_c.textureSolidAlpha || !gstate.isTextureAlphaUsed()))
 			return true;
 		return gstate.getAlphaTestRef() == 0 && !NeedsTestDiscard();
 	}
@@ -130,6 +132,15 @@ bool IsColorTestTriviallyTrue() {
 	default:
 		return false;
 	}
+}
+
+int GetTextureFilteringSetting() {
+	// A game that compares filtered colors exactly gets the filtering it asks for. Forced filtering or anisotropy changes
+	// the values, even on a texture it samples nearest.
+	if (PSP_CoreParameter().compat.flags().TruncateBilinear) {
+		return TEX_FILTER_AUTO;
+	}
+	return g_Config.iTexFiltering;
 }
 
 bool IsDepthTestEffectivelyDisabled() {
@@ -179,20 +190,46 @@ const bool nonAlphaDestFactors[16] = {
 	true,
 };
 
+// Whether the color blend uses the source alpha, so the stencil can only be written as alpha with a second output.
+static bool StencilToAlphaNeedsDualSource(ReplaceBlendType replaceBlend) {
+	if (IsStencilTestOutputDisabled() || gstate.isModeClear()) {
+		return false;
+	}
+	if (replaceBlend == REPLACE_BLEND_NO || replaceBlend == REPLACE_BLEND_READ_FRAMEBUFFER) {
+		return false;
+	}
+	// PRE_SRC applies the src factor in the shader, so the hardware blend doesn't see it.
+	const bool srcUsesAlpha = !nonAlphaSrcFactors[gstate.getBlendFuncA()] && replaceBlend != REPLACE_BLEND_PRE_SRC;
+	if (!srcUsesAlpha && nonAlphaDestFactors[gstate.getBlendFuncB()]) {
+		return false;
+	}
+	// With no color written, the color blend can't need the source alpha (WipEout Pure writes only the stencil
+	// this way, then blends with it as the destination alpha).
+	return (gstate.getColorMask() & 0x00FFFFFF) != 0x00FFFFFF;
+}
+
+// Whether the blend uses the src alpha (or src color) only in the src factor, which the shader can then apply.
+static bool SrcAlphaOnlyInSrcFactor() {
+	const GEBlendSrcFactor funcA = gstate.getBlendFuncA();
+	const GEBlendDstFactor funcB = gstate.getBlendFuncB();
+	if (funcA != GE_SRCBLEND_SRCALPHA && funcA != GE_SRCBLEND_INVSRCALPHA) {
+		return false;
+	}
+	return funcB == GE_DSTBLEND_DSTALPHA || funcB == GE_DSTBLEND_INVDSTALPHA || funcB >= GE_DSTBLEND_FIXB;
+}
+
 ReplaceAlphaType ReplaceAlphaWithStencil(ReplaceBlendType replaceBlend) {
 	if (IsStencilTestOutputDisabled() || gstate.isModeClear()) {
 		return REPLACE_ALPHA_NO;
 	}
 
 	if (replaceBlend != REPLACE_BLEND_NO && replaceBlend != REPLACE_BLEND_READ_FRAMEBUFFER) {
-		if (nonAlphaSrcFactors[gstate.getBlendFuncA()] && nonAlphaDestFactors[gstate.getBlendFuncB()]) {
+		if (!StencilToAlphaNeedsDualSource(replaceBlend)) {
 			return REPLACE_ALPHA_YES;
+		} else if (gstate_c.Use(GPU_USE_DUALSOURCE_BLEND)) {
+			return REPLACE_ALPHA_DUALSOURCE;
 		} else {
-			if (gstate_c.Use(GPU_USE_DUALSOURCE_BLEND)) {
-				return REPLACE_ALPHA_DUALSOURCE;
-			} else {
-				return REPLACE_ALPHA_NO;
-			}
+			return REPLACE_ALPHA_NO;
 		}
 	}
 
@@ -234,9 +271,7 @@ StencilValueType ReplaceAlphaWithStencilType() {
 
 	case GE_FORMAT_4444:
 	case GE_FORMAT_8888:
-	case GE_FORMAT_INVALID:
-	case GE_FORMAT_DEPTH16:
-	case GE_FORMAT_CLUT8:
+	default:
 		switch (gstate.getStencilOpZPass()) {
 		case GE_STENCILOP_REPLACE:
 			// TODO: Could detect zero here and force ZERO - less uniform updates?
@@ -246,10 +281,10 @@ StencilValueType ReplaceAlphaWithStencilType() {
 			return STENCIL_VALUE_ZERO;
 
 		case GE_STENCILOP_DECR:
-			return gstate_c.framebufFormat == GE_FORMAT_4444 ? STENCIL_VALUE_DECR_4 : STENCIL_VALUE_DECR_8;
+			return gstate_c.framebufFormat == GE_FORMAT_4444 ? STENCIL_VALUE_DECR_4BIT : STENCIL_VALUE_DECR_8BIT;
 
 		case GE_STENCILOP_INCR:
-			return gstate_c.framebufFormat == GE_FORMAT_4444 ? STENCIL_VALUE_INCR_4 : STENCIL_VALUE_INCR_8;
+			return gstate_c.framebufFormat == GE_FORMAT_4444 ? STENCIL_VALUE_INCR_4BIT : STENCIL_VALUE_INCR_8BIT;
 
 		case GE_STENCILOP_INVERT:
 			return STENCIL_VALUE_INVERT;
@@ -261,6 +296,16 @@ StencilValueType ReplaceAlphaWithStencilType() {
 	}
 
 	return STENCIL_VALUE_KEEP;
+}
+
+void GenericBlendState::blendColorToFloat4(float out[4]) const {
+	Uint8x4ToFloat4(out, blendColor);
+	if (blendColorGE) {
+		for (int i = 0; i < 3; i++) {
+			const int c = (blendColor >> (i * 8)) & 0xFF;
+			out[i] = (2 * c + 1) / 512.0f;
+		}
+	}
 }
 
 ReplaceBlendType ReplaceBlendWithShader(GEBufferFormat bufferFormat) {
@@ -324,6 +369,10 @@ ReplaceBlendType ReplaceBlendWithShader(GEBufferFormat bufferFormat) {
 			// We can't technically do this correctly (due to clamping) without reading the dst color.
 			// Using a copy isn't accurate either, though, when there's overlap.
 			if (gstate_c.Use(GPU_USE_FRAMEBUFFER_FETCH))
+				return REPLACE_BLEND_READ_FRAMEBUFFER;
+			// Through mode is mostly full screen passes that don't overlap themselves, so a copy is safe there.
+			// Super Stardust composites its bloom at alpha 0xFF, doubling the dst, which 2x alpha clamps to 1x.
+			if (gstate.isModeThrough())
 				return REPLACE_BLEND_READ_FRAMEBUFFER;
 			return REPLACE_BLEND_PRE_SRC_2X_ALPHA;
 
@@ -451,6 +500,11 @@ ReplaceBlendType ReplaceBlendWithShader(GEBufferFormat bufferFormat) {
 			if (gstate.getFixA() == 0xFFFFFF && gstate.getFixB() == 0x000000) {
 				// Some games specify this. Some GPUs may prefer blending off entirely.
 				return REPLACE_BLEND_NO;
+			} else if (IsGEExactFixedBlend(funcB, gstate.getBlendEq())) {
+				// 0 and 0xFFFFFF are exact as blend factors. Other fixed colors need the GE's math, see ConvertBlendState.
+				const bool trivialA = gstate.getFixA() == 0xFFFFFF || gstate.getFixA() == 0x000000;
+				const bool trivialB = gstate.getFixB() == 0xFFFFFF || gstate.getFixB() == 0x000000;
+				return trivialA && trivialB ? REPLACE_BLEND_STANDARD : REPLACE_BLEND_PRE_SRC;
 			} else if (gstate.getFixA() == 0xFFFFFF || gstate.getFixA() == 0x000000 || gstate.getFixB() == 0xFFFFFF || gstate.getFixB() == 0x000000) {
 				// We can represent this with standard factors.
 				return REPLACE_BLEND_STANDARD;
@@ -489,8 +543,12 @@ ReplaceBlendType ReplaceBlendWithShader(GEBufferFormat bufferFormat) {
 				// We will just hope that doubling alpha for the dst factor will not clamp too badly.
 				if (gstate_c.Use(GPU_USE_FRAMEBUFFER_FETCH))
 					return REPLACE_BLEND_READ_FRAMEBUFFER;
+				// Through mode is mostly full screen passes that don't overlap themselves, so a copy is safe there.
+				// MotorStorm brightens its frame with DSTCOLOR + DOUBLESRCALPHA at alpha 0xFE, which is up to 3x the dst,
+				// and doubling alpha in the shader clamps that to 2x.
+				if (gstate.isModeThrough())
+					return REPLACE_BLEND_READ_FRAMEBUFFER;
 				// Hm, this is similar to the L.A. Rush case above. This will not be accurate.
-				// Wonder in which games we encounter this? One example is MotorStorm.
 				return REPLACE_BLEND_2X_ALPHA;
 			}
 
@@ -518,311 +576,64 @@ ReplaceBlendType ReplaceBlendWithShader(GEBufferFormat bufferFormat) {
 	return REPLACE_BLEND_STANDARD;
 }
 
-static const float DEPTH_SLICE_FACTOR_HIGH = 4.0f;
-static const float DEPTH_SLICE_FACTOR_16BIT = 256.0f;
-
-// The supported flag combinations. TODO: Maybe they should be distilled down into an enum.
-//
-// 0 - "Old"-style GL depth.
-//     Or "Non-accurate depth" : effectively ignore minz / maxz. Map Z values based on viewport, which clamps.
-//     This skews depth in many instances. Depth can be inverted in this mode if viewport says.
-//     This is completely wrong, but works in some cases (probably because some game devs assumed it was how it worked)
-//     and avoids some depth clamp issues.
-//
-// GPU_USE_ACCURATE_DEPTH:
-//     Accurate depth: Z in the framebuffer matches the range of Z used on the PSP linearly in some way. We choose
-//     a centered range, to simulate clamping by letting otherwise out-of-range pixels survive the 0 and 1 cutoffs.
-//     Clip depth based on minz/maxz, and viewport is just a means to scale and center the value, not clipping or mapping to stored values.
-//
-// GPU_USE_ACCURATE_DEPTH | GPU_USE_DEPTH_CLAMP:
-//     Variant of GPU_USE_ACCURATE_DEPTH, just the range is the nice and convenient 0-1 since we can use
-//     hardware depth clamp. only viable in accurate depth mode, clamps depth and therefore uses the full 0-1 range. Using the full 0-1 range is not what accurate means, it's implied by depth clamp (which also means we're clamping.)
-//
-// GPU_USE_ACCURATE_DEPTH | GPU_SCALE_DEPTH_FROM_24BIT_TO_16BIT:
-// GPU_USE_ACCURATE_DEPTH | GPU_SCALE_DEPTH_FROM_24BIT_TO_16BIT | GPU_USE_DEPTH_CLAMP:
-//     Only viable in accurate depth mode, means to use a range of the 24-bit depth values available
-//     from the GPU to represent the 16-bit values the PSP had, to try to make everything round and
-//     z-fight (close to) the same way as on hardware, cheaply (cheaper than rounding depth in fragment shader).
-//     We automatically switch to this if Z tests for equality are used.
-//     Depth clamp has no effect on the depth scaling here if set, though will still be enabled
-//     and clamp wildly out of line values.
-//
-// Any other combinations of these particular flags are bogus (like for example a lonely GPU_USE_DEPTH_CLAMP).
-
-float DepthSliceFactor(u32 useFlags) {
-	if (!(useFlags & GPU_USE_ACCURATE_DEPTH)) {
-		// Old style depth.
-		return 1.0f;
-	}
-	if (useFlags & GPU_SCALE_DEPTH_FROM_24BIT_TO_16BIT) {
-		// Accurate depth but 16-bit resolution, so squish.
-		return DEPTH_SLICE_FACTOR_16BIT;
-	}
-	if (useFlags & GPU_USE_DEPTH_CLAMP) {
-		// Accurate depth, but we can use the full range since clamping is available.
-		return 1.0f;
-	}
-
-	// Standard accurate depth.
-	return DEPTH_SLICE_FACTOR_HIGH;
-}
-
-// See class DepthScaleFactors for how to apply.
-DepthScaleFactors GetDepthScaleFactors(u32 useFlags) {
-	if (!(useFlags & GPU_USE_ACCURATE_DEPTH)) {
-		return DepthScaleFactors(0.0f, 65535.0f);
-	}
-
-	if (useFlags & GPU_SCALE_DEPTH_FROM_24BIT_TO_16BIT) {
-		const double offset = 0.5 * (DEPTH_SLICE_FACTOR_16BIT - 1.0) / DEPTH_SLICE_FACTOR_16BIT;
-		// Use one bit for each value, rather than 1.0 / (65535.0 * 256.0).
-		const double scale = 16777215.0;
-		return DepthScaleFactors(offset, scale);
-	} else if (useFlags & GPU_USE_DEPTH_CLAMP) {
-		return DepthScaleFactors(0.0f, 65535.0f);
-	} else {
-		const double offset = 0.5f * (DEPTH_SLICE_FACTOR_HIGH - 1.0f) * (1.0f / DEPTH_SLICE_FACTOR_HIGH);
-		return DepthScaleFactors(offset, (float)(DEPTH_SLICE_FACTOR_HIGH * 65535.0));
-	}
-}
-
+// Viewport and scissor really could be treated entirely separately, but the non-buffered case is nicer by doing them "together".
 void ConvertViewportAndScissor(const DisplayLayoutConfig &config, bool useBufferedRendering, float renderWidth, float renderHeight, int bufferWidth, int bufferHeight, ViewportAndScissor &out) {
-	out.throughMode = gstate.isModeThrough();
+	// Scissor. The scissor needs to be offset by the framebuffer offset.
+	const int scissorX1 = gstate.getScissorX1();
+	const int scissorY1 = gstate.getScissorY1();
+	const int scissorW = gstate.getScissorX2() + 1 - scissorX1;
+	const int scissorH = gstate.getScissorY2() + 1 - scissorY1;
 
-	float renderWidthFactor, renderHeightFactor;
-	float renderX = 0.0f, renderY = 0.0f;
-	float displayOffsetX, displayOffsetY;
 	if (useBufferedRendering) {
-		displayOffsetX = 0.0f;
-		displayOffsetY = 0.0f;
-		renderWidthFactor = (float)renderWidth / (float)bufferWidth;
-		renderHeightFactor = (float)renderHeight / (float)bufferHeight;
+		const float renderWidthFactor = (float)renderWidth / (float)bufferWidth;
+		const float renderHeightFactor = (float)renderHeight / (float)bufferHeight;
+
+		if (scissorW < 0 || scissorH < 0) {
+			// Bad scissor, kill all drawing with a valid scissor setup.
+			out.scissorX = 0;
+			out.scissorY = 0;
+			out.scissorW = 0;
+			out.scissorH = 0;
+		} else {
+			out.scissorX = (scissorX1 + gstate_c.curRTOffsetX) * renderWidthFactor;
+			out.scissorY = (scissorY1 + gstate_c.curRTOffsetY) * renderHeightFactor;
+			out.scissorW = scissorW * renderWidthFactor;
+			out.scissorH = scissorH * renderHeightFactor;
+		}
+		out.viewportX = 0.0f;
+		out.viewportY = 0.0f;
+		out.viewportW = gstate_c.curRTWidth * renderWidthFactor;
+		out.viewportH = gstate_c.curRTHeight * renderHeightFactor;
 	} else {
+		// Hacky path for non-buffered rendering.
 		float pixelW = PSP_CoreParameter().pixelWidth;
 		float pixelH = PSP_CoreParameter().pixelHeight;
 		FRect frame = GetScreenFrame(config.bIgnoreScreenInsets, pixelW, pixelH);
 		FRect rc;
 		CalculateDisplayOutputRect(config, &rc, 480, 272, frame, ROTATION_LOCKED_HORIZONTAL);
-		displayOffsetX = rc.x;
-		displayOffsetY = rc.y;
+		const float displayOffsetX = rc.x;
+		const float displayOffsetY = rc.y;
 		renderWidth = rc.w;
 		renderHeight = rc.h;
-		renderWidthFactor = renderWidth / 480.0f;
-		renderHeightFactor = renderHeight / 272.0f;
-	}
-
-	// We take care negative offsets of in the projection matrix.
-	// These come from split framebuffers (Killzone).
-	// TODO: Might be safe to do get rid of this here and do the same for positive offsets?
-	renderX = std::max(gstate_c.curRTOffsetX, 0);
-	renderY = std::max(gstate_c.curRTOffsetY, 0);
-
-	// Scissor
-	int scissorX1 = gstate.getScissorX1();
-	int scissorY1 = gstate.getScissorY1();
-	int scissorX2 = gstate.getScissorX2() + 1;
-	int scissorY2 = gstate.getScissorY2() + 1;
-
-	if (scissorX2 < scissorX1 || scissorY2 < scissorY1) {
-		out.scissorX = 0;
-		out.scissorY = 0;
-		out.scissorW = 0;
-		out.scissorH = 0;
-	} else {
-		out.scissorX = (renderX * renderWidthFactor) + displayOffsetX + scissorX1 * renderWidthFactor;
-		out.scissorY = (renderY * renderHeightFactor) + displayOffsetY + scissorY1 * renderHeightFactor;
-		out.scissorW = (scissorX2 - scissorX1) * renderWidthFactor;
-		out.scissorH = (scissorY2 - scissorY1) * renderHeightFactor;
-	}
-
-	int curRTWidth = gstate_c.curRTWidth;
-	int curRTHeight = gstate_c.curRTHeight;
-
-	float offsetX = gstate.getOffsetX();
-	float offsetY = gstate.getOffsetY();
-
-	DepthScaleFactors depthScale = GetDepthScaleFactors(gstate_c.UseFlags());
-
-	if (out.throughMode) {
-		// If renderX/renderY are offset to compensate for a split framebuffer,
-		// applying the offset to the viewport isn't enough, since the viewport clips.
-		// We need to apply either directly to the vertices, or to the "through" projection matrix.
-		out.viewportX = renderX * renderWidthFactor + displayOffsetX;
-		out.viewportY = renderY * renderHeightFactor + displayOffsetY;
-		out.viewportW = curRTWidth * renderWidthFactor;
-		out.viewportH = curRTHeight * renderHeightFactor;
-		out.depthRangeMin = depthScale.EncodeFromU16(0.0f);
-		out.depthRangeMax = depthScale.EncodeFromU16(65536.0f);
-	} else {
-		// These we can turn into a glViewport call, offset by offsetX and offsetY. Math after.
-		float vpXScale = gstate.getViewportXScale();
-		float vpXCenter = gstate.getViewportXCenter();
-		float vpYScale = gstate.getViewportYScale();
-		float vpYCenter = gstate.getViewportYCenter();
-
-		// The viewport transform appears to go like this:
-		// Xscreen = -offsetX + vpXCenter + vpXScale * Xview
-		// Yscreen = -offsetY + vpYCenter + vpYScale * Yview
-		// Zscreen = vpZCenter + vpZScale * Zview
-
-		// The viewport is normally centered at 2048,2048 but can also be centered at other locations.
-		// Offset is subtracted from the viewport center and is also set to values in those ranges, and is set so that the viewport will cover
-		// the desired screen area ([0-480)x[0-272)), so 1808,1912.
-
-		// This means that to get the analogue glViewport we must:
-		float vpX0 = vpXCenter - offsetX - fabsf(vpXScale);
-		float vpY0 = vpYCenter - offsetY - fabsf(vpYScale);
-		gstate_c.vpWidth = vpXScale * 2.0f;
-		gstate_c.vpHeight = vpYScale * 2.0f;
-
-		float vpWidth = fabsf(gstate_c.vpWidth);
-		float vpHeight = fabsf(gstate_c.vpHeight);
-
-		float left = renderX + vpX0;
-		float top = renderY + vpY0;
-		float right = left + vpWidth;
-		float bottom = top + vpHeight;
-
-		out.widthScale = 1.0f;
-		out.xOffset = 0.0f;
-		out.heightScale = 1.0f;
-		out.yOffset = 0.0f;
-
-		// If we're within the bounds, we want clipping the viewport way.  So leave it be.
-		{
-			float overageLeft = std::max(-left, 0.0f);
-			float overageRight = std::max(right - bufferWidth, 0.0f);
-
-			// Expand viewport to cover scissor region. The viewport doesn't clip on the PSP.
-			if (right < scissorX2) {
-				overageRight -= scissorX2 - right;
-			}
-			if (left > scissorX1) {
-				overageLeft += scissorX1 - left;
-			}
-
-			// Our center drifted by the difference in overages.
-			float drift = overageRight - overageLeft;
-
-			if (overageLeft != 0.0f || overageRight != 0.0f) {
-				left += overageLeft;
-				right -= overageRight;
-
-				// Protect against the viewport being entirely outside the scissor.
-				// Emit a tiny but valid viewport. Really, we should probably emit a flag to ignore draws.
-				if (right <= left) {
-					right = left + 1.0f;
-				}
-
-				out.widthScale = vpWidth / (right - left);
-				out.xOffset = drift / (right - left);
-			}
-		}
-
-		{
-			float overageTop = std::max(-top, 0.0f);
-			float overageBottom = std::max(bottom - bufferHeight, 0.0f);
-
-			// Expand viewport to cover scissor region. The viewport doesn't clip on the PSP.
-			if (bottom < scissorY2) {
-				overageBottom -= scissorY2 - bottom;
-			}
-			if (top > scissorY1) {
-				overageTop += scissorY1 - top;
-			}
-			// Our center drifted by the difference in overages.
-			float drift = overageBottom - overageTop;
-
-			if (overageTop != 0.0f || overageBottom != 0.0f) {
-				top += overageTop;
-				bottom -= overageBottom;
-
-				// Protect against the viewport being entirely outside the scissor.
-				// Emit a tiny but valid  viewport. Really, we should probably emit a flag to ignore draws.
-				if (bottom <= top) {
-					bottom = top + 1.0f;
-				}
-
-				out.heightScale = vpHeight / (bottom - top);
-				out.yOffset = drift / (bottom - top);
-			}
-		}
-
-		out.viewportX = left * renderWidthFactor + displayOffsetX;
-		out.viewportY = top * renderHeightFactor + displayOffsetY;
-		out.viewportW = (right - left) * renderWidthFactor;
-		out.viewportH = (bottom - top) * renderHeightFactor;
-
-		// The depth viewport parameters are the same, but we handle it a bit differently.
-		// When clipping is enabled, depth is clamped to [0, 65535].  And minz/maxz discard.
-		// So, we apply the depth range as minz/maxz, and transform for the viewport.
-		float vpZScale = gstate.getViewportZScale();
-		float vpZCenter = gstate.getViewportZCenter();
-		// TODO: This clip the entire draw if minz > maxz.
-		float minz = gstate.getDepthRangeMin();
-		float maxz = gstate.getDepthRangeMax();
-
-		if (gstate.isDepthClampEnabled() && (minz == 0 || maxz == 65535)) {
-			// Here, we should "clamp."  But clamping per fragment would be slow.
-			// So, instead, we just increase the available range and hope.
-			// If depthSliceFactor is 4, it means (75% / 2) of the depth lies in each direction.
-			float fullDepthRange = 65535.0f * (depthScale.Scale() - 1.0f) * (1.0f / 2.0f);
-			if (minz == 0) {
-				minz -= fullDepthRange;
-			}
-			if (maxz == 65535) {
-				maxz += fullDepthRange;
-			}
-		} else if (maxz == 65535) {
-			// This means clamp isn't enabled, but we still want to allow values up to 65535.99.
-			// If DepthSliceFactor() is 1.0, though, this would make out.depthRangeMax exceed 1.
-			// Since that would clamp, it would make Z=1234 not match between draws when maxz changes.
-			if (depthScale.Scale() > 1.0f)
-				maxz = 65535.99f;
-		}
-
-		// Okay.  So, in our shader, -1 will map to minz, and +1 will map to maxz.
-		float halfActualZRange = (maxz - minz) * (1.0f / 2.0f);
-		out.depthScale = halfActualZRange < std::numeric_limits<float>::epsilon() ? 1.0f : vpZScale / halfActualZRange;
-		// This adjusts the center from halfActualZRange to vpZCenter.
-		out.zOffset = halfActualZRange < std::numeric_limits<float>::epsilon() ? 0.0f : (vpZCenter - (minz + halfActualZRange)) / halfActualZRange;
-
-		if (!gstate_c.Use(GPU_USE_ACCURATE_DEPTH)) {
-			out.depthScale = 1.0f;
-			out.zOffset = 0.0f;
-			out.depthRangeMin = depthScale.EncodeFromU16(vpZCenter - vpZScale);
-			out.depthRangeMax = depthScale.EncodeFromU16(vpZCenter + vpZScale);
+		const float renderWidthFactor = renderWidth / 480.0f;
+		const float renderHeightFactor = renderHeight / 272.0f;
+		if (scissorW < 0 || scissorH < 0) {
+			// Bad scissor, kill all drawing with a valid scissor setup.
+			out.scissorX = 0;
+			out.scissorY = 0;
+			out.scissorW = 0;
+			out.scissorH = 0;
 		} else {
-			out.depthRangeMin = depthScale.EncodeFromU16(minz);
-			out.depthRangeMax = depthScale.EncodeFromU16(maxz);
+			out.scissorX = displayOffsetX + (scissorX1 + gstate_c.curRTOffsetX) * renderWidthFactor;
+			out.scissorY = displayOffsetY + (scissorY1 + gstate_c.curRTOffsetY) * renderHeightFactor;
+			out.scissorW = scissorW * renderWidthFactor;
+			out.scissorH = scissorH * renderHeightFactor;
 		}
 
-		// OpenGL will clamp these for us anyway, and Direct3D will error if not clamped.
-		// Of course, if this happens we've skewed out.depthScale/out.zOffset and may get z-fighting.
-		out.depthRangeMin = std::max(out.depthRangeMin, 0.0f);
-		out.depthRangeMax = std::min(out.depthRangeMax, 1.0f);
-	}
-}
-
-void UpdateCachedViewportState(const ViewportAndScissor &vpAndScissor) {
-	if (vpAndScissor.throughMode)
-		return;
-
-	bool scaleChanged = gstate_c.vpWidthScale != vpAndScissor.widthScale || gstate_c.vpHeightScale != vpAndScissor.heightScale;
-	bool offsetChanged = gstate_c.vpXOffset != vpAndScissor.xOffset || gstate_c.vpYOffset != vpAndScissor.yOffset;
-	bool depthChanged = gstate_c.vpDepthScale != vpAndScissor.depthScale || gstate_c.vpZOffset != vpAndScissor.zOffset;
-	if (scaleChanged || offsetChanged || depthChanged) {
-		gstate_c.vpWidthScale = vpAndScissor.widthScale;
-		gstate_c.vpHeightScale = vpAndScissor.heightScale;
-		gstate_c.vpDepthScale = vpAndScissor.depthScale;
-		gstate_c.vpXOffset = vpAndScissor.xOffset;
-		gstate_c.vpYOffset = vpAndScissor.yOffset;
-		gstate_c.vpZOffset = vpAndScissor.zOffset;
-
-		gstate_c.Dirty(DIRTY_PROJMATRIX);
-		if (depthChanged) {
-			gstate_c.Dirty(DIRTY_DEPTHRANGE);
-		}
+		out.viewportX = displayOffsetX;
+		out.viewportY = displayOffsetY;
+		out.viewportW = gstate_c.curRTWidth * renderWidthFactor;
+		out.viewportH = gstate_c.curRTHeight * renderHeightFactor;
 	}
 }
 
@@ -936,7 +747,6 @@ static bool SimulateLogicOpIfNeeded(BlendFactor &srcBlend, BlendFactor &dstBlend
 			return true;
 		case GE_LOGIC_AND:
 		case GE_LOGIC_AND_REVERSE:
-			WARN_LOG_REPORT_ONCE(d3dLogicOpAnd, Log::G3D, "Unsupported AND logic op: %x", gstate.getLogicOp());
 			break;
 		case GE_LOGIC_COPY:
 			// This is the same as off.
@@ -949,13 +759,11 @@ static bool SimulateLogicOpIfNeeded(BlendFactor &srcBlend, BlendFactor &dstBlend
 		case GE_LOGIC_NAND:
 		case GE_LOGIC_EQUIV:
 			// Handled in the shader.
-			WARN_LOG_REPORT_ONCE(d3dLogicOpAndInverted, Log::G3D, "Attempted invert for logic op: %x", gstate.getLogicOp());
 			break;
 		case GE_LOGIC_INVERTED:
 			srcBlend = BlendFactor::ONE;
 			dstBlend = BlendFactor::ONE;
 			blendEq = BlendEq::SUBTRACT;
-			WARN_LOG_REPORT_ONCE(d3dLogicOpInverted, Log::G3D, "Attempted inverse for logic op: %x", gstate.getLogicOp());
 			return true;
 		case GE_LOGIC_NOOP:
 			srcBlend = BlendFactor::ZERO;
@@ -963,7 +771,6 @@ static bool SimulateLogicOpIfNeeded(BlendFactor &srcBlend, BlendFactor &dstBlend
 			blendEq = BlendEq::ADD;
 			return true;
 		case GE_LOGIC_XOR:
-			WARN_LOG_REPORT_ONCE(d3dLogicOpOrXor, Log::G3D, "Unsupported XOR logic op: %x", gstate.getLogicOp());
 			break;
 		case GE_LOGIC_OR:
 		case GE_LOGIC_OR_INVERTED:
@@ -971,16 +778,13 @@ static bool SimulateLogicOpIfNeeded(BlendFactor &srcBlend, BlendFactor &dstBlend
 			srcBlend = BlendFactor::ONE;
 			dstBlend = BlendFactor::ONE;
 			blendEq = BlendEq::ADD;
-			WARN_LOG_REPORT_ONCE(d3dLogicOpOr, Log::G3D, "Attempted or for logic op: %x", gstate.getLogicOp());
 			return true;
 		case GE_LOGIC_OR_REVERSE:
-			WARN_LOG_REPORT_ONCE(d3dLogicOpOrReverse, Log::G3D, "Unsupported OR REVERSE logic op: %x", gstate.getLogicOp());
 			break;
 		case GE_LOGIC_SET:
 			srcBlend = BlendFactor::ONE;
 			dstBlend = BlendFactor::ONE;
 			blendEq = BlendEq::ADD;
-			WARN_LOG_REPORT_ONCE(d3dLogicOpSet, Log::G3D, "Attempted set for logic op: %x", gstate.getLogicOp());
 			return true;
 		}
 	} else {
@@ -1042,16 +846,16 @@ void ApplyStencilReplaceAndLogicOpIgnoreBlend(ReplaceAlphaType replaceAlphaWithS
 	// We're not blending, but we may still want to "blend" for stencil.
 	// This is only useful for INCR/DECR/INVERT.  Others can write directly.
 	switch (stencilType) {
-	case STENCIL_VALUE_INCR_4:
-	case STENCIL_VALUE_INCR_8:
+	case STENCIL_VALUE_INCR_4BIT:
+	case STENCIL_VALUE_INCR_8BIT:
 		// We'll add the incremented value output by the shader.
 		blendState.blendEnabled = true;
 		blendState.setFactors(srcBlend, dstBlend, BlendFactor::ONE, BlendFactor::ONE);
 		blendState.setEquation(blendEq, BlendEq::ADD);
 		break;
 
-	case STENCIL_VALUE_DECR_4:
-	case STENCIL_VALUE_DECR_8:
+	case STENCIL_VALUE_DECR_4BIT:
+	case STENCIL_VALUE_DECR_8BIT:
 		// We'll subtract the incremented value output by the shader.
 		blendState.blendEnabled = true;
 		blendState.setFactors(srcBlend, dstBlend, BlendFactor::ONE, BlendFactor::ONE);
@@ -1083,6 +887,20 @@ enum class FBReadSetting {
 	Disallowed,
 };
 
+// The channels a clear writes (1, 2, 4, 8 for R, G, B, A). The pixel masks apply to clears too
+// (gpu/stencil/writemask); a partly masked channel goes by the same heuristic as drawing.
+int ClearModeChannelMask() {
+	const u32 writable = ~gstate.getColorMask();
+	int mask = 0;
+	for (int i = 0; i < 4; i++) {
+		const bool cleared = i < 3 ? gstate.isClearModeColorMask() : gstate.isClearModeAlphaMask();
+		if (cleared && ((writable >> (i * 8)) & 0xFF) >= 0x80) {
+			mask |= 1 << i;
+		}
+	}
+	return mask;
+}
+
 // If we can we emulate the colorMask by simply toggling the full R G B A masks offered
 // by modern hardware, we do that. This is 99.9% of the time.
 // When that's not enough, we fall back on a technique similar to shader blending,
@@ -1112,8 +930,10 @@ static void ConvertMaskState(GenericMaskState &maskState, FBReadSetting useShade
 			maskState.channelMask |= 1 << i;
 			break;
 		default:
-			if (useShader != FBReadSetting::Disallowed && PSP_CoreParameter().compat.flags().ShaderColorBitmask) {
-				// Shaders can emulate masking accurately. Let's make use of that.
+			// Shaders can emulate masking accurately. Alpha is the stencil, whose mask the stencil buffer applies
+			// itself; doing it to the alpha copy in the shader too costs a framebuffer read per draw (Gangs of
+			// London has thousands), so alpha keeps the heuristic, which is exact for 5551.
+			if (useShader != FBReadSetting::Disallowed && i < 3) {
 				maskState.applyFramebufferRead = true;
 				maskState.channelMask |= 1 << i;
 			} else {
@@ -1175,6 +995,15 @@ static void ConvertBlendState(GenericBlendState &blendState, FBReadSetting useFB
 	if (useFBRead == FBReadSetting::Forced) {
 		// Enforce blend replacement if enabled. If not, shouldn't do anything of course.
 		replaceBlend = gstate.isAlphaBlendEnabled() ? REPLACE_BLEND_READ_FRAMEBUFFER : REPLACE_BLEND_NO;
+	} else if (replaceBlend == REPLACE_BLEND_STANDARD && StencilToAlphaNeedsDualSource(replaceBlend) && SrcAlphaOnlyInSrcFactor()) {
+		// Apply the src factor in the shader, which leaves the alpha output free for the stencil without dual
+		// source blending (WipEout Pure's additive glows, SRCALPHA + FIXB).
+		replaceBlend = REPLACE_BLEND_PRE_SRC;
+	} else if (useFBRead == FBReadSetting::Allowed && replaceBlend != REPLACE_BLEND_BLUE_TO_ALPHA && !gstate_c.Use(GPU_USE_DUALSOURCE_BLEND) &&
+		gstate_c.Use(GPU_USE_FRAMEBUFFER_FETCH) && StencilToAlphaNeedsDualSource(replaceBlend)) {
+		// Blend in the shader, which can then write the stencil as alpha. Only with fetch: elsewhere a framebuffer
+		// copy per draw costs too much for something this common, so the alpha stays wrong (WipEout Pure).
+		replaceBlend = REPLACE_BLEND_READ_FRAMEBUFFER;
 	}
 
 	blendState.replaceBlend = replaceBlend;
@@ -1244,13 +1073,13 @@ static void ConvertBlendState(GenericBlendState &blendState, FBReadSetting useFB
 			constantAlpha = gstate.getStencilTestRef();
 			break;
 
-		case STENCIL_VALUE_INCR_4:
-		case STENCIL_VALUE_DECR_4:
+		case STENCIL_VALUE_INCR_4BIT:
+		case STENCIL_VALUE_DECR_4BIT:
 			constantAlpha = 16;
 			break;
 
-		case STENCIL_VALUE_INCR_8:
-		case STENCIL_VALUE_DECR_8:
+		case STENCIL_VALUE_INCR_8BIT:
+		case STENCIL_VALUE_DECR_8BIT:
 			constantAlpha = 1;
 			break;
 
@@ -1300,7 +1129,19 @@ static void ConvertBlendState(GenericBlendState &blendState, FBReadSetting useFB
 		glBlendFuncB = toDualSource(glBlendFuncB);
 	}
 
-	if (blendFuncA == GE_SRCBLEND_FIXA || blendFuncB == GE_DSTBLEND_FIXB) {
+	if (usePreSrc && replaceBlend == REPLACE_BLEND_PRE_SRC && blendFuncA == GE_SRCBLEND_FIXA && IsGEExactFixedBlend(blendFuncB, blendFuncEq)) {
+		// The shader computed the src term like the GE and lowered it so that the hardware's rounding of the
+		// sum lands on the GE's floor of it, given the dst factor (2B+1)/512 the GE multiplies with.
+		if (fixB == 0 || fixB == 0xFFFFFF) {
+			glBlendFuncB = fixB == 0 ? BlendFactor::ZERO : BlendFactor::ONE;
+			if (constantAlphaGL == BlendFactor::CONSTANT_ALPHA) {
+				blendState.defaultBlendColor(constantAlpha);
+			}
+		} else {
+			glBlendFuncB = BlendFactor::CONSTANT_COLOR;
+			blendState.setBlendColorGE(fixB, constantAlpha);
+		}
+	} else if (blendFuncA == GE_SRCBLEND_FIXA || blendFuncB == GE_DSTBLEND_FIXB) {
 		if (glBlendFuncA == BlendFactor::INVALID && glBlendFuncB != BlendFactor::INVALID) {
 			// Can use blendcolor trivially.
 			blendState.setBlendColor(fixA, constantAlpha);
@@ -1380,14 +1221,14 @@ static void ConvertBlendState(GenericBlendState &blendState, FBReadSetting useFB
 	if (replaceAlphaWithStencil != REPLACE_ALPHA_NO) {
 		// Let the fragment shader take care of it.
 		switch (ReplaceAlphaWithStencilType()) {
-		case STENCIL_VALUE_INCR_4:
-		case STENCIL_VALUE_INCR_8:
+		case STENCIL_VALUE_INCR_4BIT:
+		case STENCIL_VALUE_INCR_8BIT:
 			// We'll add the increment value.
 			blendState.setFactors(glBlendFuncA, glBlendFuncB, BlendFactor::ONE, BlendFactor::ONE);
 			break;
 
-		case STENCIL_VALUE_DECR_4:
-		case STENCIL_VALUE_DECR_8:
+		case STENCIL_VALUE_DECR_4BIT:
+		case STENCIL_VALUE_DECR_8BIT:
 			// Like add with a small value, but subtracting.
 			blendState.setFactors(glBlendFuncA, glBlendFuncB, BlendFactor::ONE, BlendFactor::ONE);
 			alphaEq = BlendEq::SUBTRACT;
@@ -1425,13 +1266,13 @@ static void ConvertBlendState(GenericBlendState &blendState, FBReadSetting useFB
 			// This won't give a correct value (it multiplies) but it may be better than random values.
 			blendState.setFactors(glBlendFuncA, glBlendFuncB, constantAlphaGL, BlendFactor::ZERO);
 			break;
-		case STENCIL_VALUE_INCR_4:
-		case STENCIL_VALUE_INCR_8:
+		case STENCIL_VALUE_INCR_4BIT:
+		case STENCIL_VALUE_INCR_8BIT:
 			// This won't give a correct value always, but it will try to increase at least.
 			blendState.setFactors(glBlendFuncA, glBlendFuncB, constantAlphaGL, BlendFactor::ONE);
 			break;
-		case STENCIL_VALUE_DECR_4:
-		case STENCIL_VALUE_DECR_8:
+		case STENCIL_VALUE_DECR_4BIT:
+		case STENCIL_VALUE_DECR_8BIT:
 			// This won't give a correct value always, but it will try to decrease at least.
 			blendState.setFactors(glBlendFuncA, glBlendFuncB, constantAlphaGL, BlendFactor::ONE);
 			alphaEq = BlendEq::SUBTRACT;
@@ -1614,15 +1455,24 @@ static void ConvertStencilFunc5551(GenericStencilFuncState &state) {
 	// Decrement always zeros, so let's rewrite those to be safe (even if it's not 1.)
 	rewriteOps(GE_STENCILOP_DECR, GE_STENCILOP_ZERO);
 
+	// Where the test passed, the value is known, but not on sFail.
+	auto rewritePassOps = [&](GEStencilOp from, GEStencilOp to) {
+		if (state.zFail == from)
+			state.zFail = to;
+		if (state.zPass == from)
+			state.zPass = to;
+	};
+
 	if (state.testFunc == GE_COMP_NOTEQUAL && state.testRef == 0 && state.testMask != 0) {
 		// If it's != 0 (as optimized above), then we can rewrite INVERT to ZERO.
 		// With 1 bit of stencil, INVERT != 0 can only make it 0.
-		rewriteOps(GE_STENCILOP_INVERT, GE_STENCILOP_ZERO);
+		rewritePassOps(GE_STENCILOP_INVERT, GE_STENCILOP_ZERO);
 	}
 	if (state.testFunc == GE_COMP_EQUAL && state.testRef == 0 && state.testMask != 0) {
 		// If it's == 0 (as optimized above), then we can rewrite INCR to INVERT.
 		// Otherwise we get 1, which we mostly handle, but won't INVERT correctly.
-		rewriteOps(GE_STENCILOP_INCR, GE_STENCILOP_INVERT);
+		// On sFail it's non-zero, and INCR keeps it that way (Warriors Orochi 2 draws its sky layers once each with EQUAL 0 and INCR on both.)
+		rewritePassOps(GE_STENCILOP_INCR, GE_STENCILOP_INVERT);
 	}
 	if (!usesRef && state.testRef == 0xFF) {
 		// Safe to use REPLACE instead of INCR.

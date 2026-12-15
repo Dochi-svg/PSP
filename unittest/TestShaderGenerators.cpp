@@ -12,10 +12,11 @@
 
 #include "GPU/Common/FragmentShaderGenerator.h"
 #include "GPU/Common/VertexShaderGenerator.h"
-#include "GPU/Common/GeometryShaderGenerator.h"
 #include "GPU/Common/ReinterpretFramebuffer.h"
 #include "GPU/Common/StencilCommon.h"
 #include "GPU/Common/DepalettizeShaderCommon.h"
+
+#include "UnitTest.h"
 
 #if PPSSPP_PLATFORM(WINDOWS)
 #include <wrl/client.h>
@@ -90,38 +91,9 @@ bool GenerateVShader(VShaderID id, char *buffer, ShaderLanguage lang, Draw::Bugs
 	}
 }
 
-bool GenerateGShader(GShaderID id, char *buffer, ShaderLanguage lang, Draw::Bugs bugs, std::string *errorString) {
-	buffer[0] = '\0';
-
-	errorString->clear();
-
-	switch (lang) {
-	case ShaderLanguage::GLSL_VULKAN:
-	{
-		ShaderLanguageDesc compat(ShaderLanguage::GLSL_VULKAN);
-		return GenerateGeometryShader(id, buffer, compat, bugs, errorString);
-	}
-	/*
-	case ShaderLanguage::GLSL_3xx:
-	{
-		ShaderLanguageDesc compat(ShaderLanguage::GLSL_3xx);
-		return GenerateGeometryShader(id, buffer, compat, bugs, errorString);
-	}
-	case ShaderLanguage::HLSL_D3D11:
-	{
-		ShaderLanguageDesc compat(ShaderLanguage::HLSL_D3D11);
-		return GenerateGeometryShader(id, buffer, compat, bugs, errorString);
-	}
-	*/
-	default:
-		return false;
-	}
-}
-
 static VkShaderStageFlagBits StageToVulkan(ShaderStage stage) {
 	switch (stage) {
 	case ShaderStage::Vertex: return VK_SHADER_STAGE_VERTEX_BIT;
-	case ShaderStage::Geometry: return VK_SHADER_STAGE_GEOMETRY_BIT;
 	case ShaderStage::Compute: return VK_SHADER_STAGE_COMPUTE_BIT;
 	case ShaderStage::Fragment: return VK_SHADER_STAGE_FRAGMENT_BIT;
 	}
@@ -138,10 +110,14 @@ bool TestCompileShader(const char *buffer, ShaderLanguage lang, ShaderStage stag
 		switch (stage) {
 		case ShaderStage::Vertex: programType = "vs_4_0"; break;
 		case ShaderStage::Fragment: programType = "ps_4_0"; break;
-		case ShaderStage::Geometry: programType = "gs_4_0"; break;
-		default: return false;
+		default:
+			*errorMessage = "Unknown shader stage";
+			return false;
 		}
-		auto output = CompileShaderToBytecodeD3D11(buffer, strlen(buffer), programType, 0);
+		auto output = CompileShaderToBytecodeD3D11(buffer, strlen(buffer), programType, 0, errorMessage);
+		if (output.empty() && errorMessage->empty()) {
+			*errorMessage = "Error compiling HLSL shader: bytecode empty";
+		}
 		return !output.empty();
 	}
 #endif
@@ -153,6 +129,7 @@ bool TestCompileShader(const char *buffer, ShaderLanguage lang, ShaderStage stag
 	case ShaderLanguage::GLSL_3xx:
 		return GLSLtoSPV(StageToVulkan(stage), buffer, GLSLVariant::GLES300, spirv, errorMessage);
 	default:
+		*errorMessage = "Unknown shader language";
 		return false;
 	}
 }
@@ -214,7 +191,9 @@ bool TestReinterpretShaders() {
 	bool failed = false;
 
 	for (int k = 0; k < ARRAY_SIZE(languages); k++) {
-		printf("=== %s ===\n\n", ShaderLanguageToString(languages[k]));
+		if (g_testLog) {
+			printf("=== %s ===\n\n", ShaderLanguageToString(languages[k]));
+		}
 
 		ShaderLanguageDesc desc(languages[k]);
 
@@ -234,7 +213,9 @@ bool TestReinterpretShaders() {
 					printf("Error compiling reinterpret fragment shader %d:\n\n%s\n\n%s\n", (int)j, LineNumberString(buffer).c_str(), errorMessage.c_str());
 					failed = true;
 				} else {
-					printf("===\n%s\n===\n", buffer);
+					if (g_testLog) {
+						printf("===\n%s\n===\n", buffer);
+					}
 				}
 			}
 		}
@@ -260,7 +241,9 @@ bool TestStencilShaders() {
 	bool failed = false;
 
 	for (int k = 0; k < ARRAY_SIZE(languages); k++) {
-		printf("=== %s ===\n\n", ShaderLanguageToString(languages[k]));
+		if (g_testLog) {
+			printf("=== %s ===\n\n", ShaderLanguageToString(languages[k]));
+		}
 
 		ShaderLanguageDesc desc(languages[k]);
 		std::string errorMessage;
@@ -278,7 +261,9 @@ bool TestStencilShaders() {
 				printf("Error compiling stencil shader (useExport=%d):\n\n%s\n\n%s\n", useExport, LineNumberString(buffer).c_str(), errorMessage.c_str());
 				failed = true;
 			} else {
-				printf("===\n%s\n===\n", buffer);
+				if (g_testLog) {
+					printf("===\n%s\n===\n", buffer);
+				}
 			}
 		}
 
@@ -291,7 +276,9 @@ bool TestStencilShaders() {
 			printf("Error compiling stencil shader:\n\n%s\n\n%s\n", LineNumberString(buffer).c_str(), errorMessage.c_str());
 			failed = true;
 		} else {
-			printf("===\n%s\n===\n", buffer);
+			if (g_testLog) {
+				printf("===\n%s\n===\n", buffer);
+			}
 		}
 	}
 
@@ -314,35 +301,48 @@ bool TestDepalShaders() {
 	char *buffer = new char[65536];
 
 	for (int k = 0; k < ARRAY_SIZE(languages); k++) {
-		printf("=== %s ===\n\n", ShaderLanguageToString(languages[k]));
+		if (g_testLog) {
+			printf("=== %s ===\n\n", ShaderLanguageToString(languages[k]));
+		}
 
 		ShaderLanguageDesc desc(languages[k]);
 		std::string errorMessage;
 
-		// TODO: Try some different configurations of the fragment shader.
-		// But first just try one.
-		DepalConfig config{};
-		config.clutFormat = GE_CMODE_16BIT_ABGR4444;
-		config.shift = 8;
-		config.startPos = 64;
-		config.mask = 0xFF;
-		config.bufferFormat = GE_FORMAT_8888;
-		config.textureFormat = GE_TFMT_CLUT32;
-		config.depthUpperBits = 0;
+		// TODO: Try more configurations of the fragment shader.
+		DepalConfig configs[2]{};
+		configs[0].clutFormat = GE_CMODE_16BIT_ABGR4444;
+		configs[0].shift = 8;
+		configs[0].startPos = 64;
+		configs[0].mask = 0xFF;
+		configs[0].bufferFormat = GE_FORMAT_8888;
+		configs[0].textureFormat = GE_TFMT_CLUT32;
+		configs[0].depthUpperBits = 0;
+		// A depth read through the X swizzle, stretched into 16-bit halves (Cars Race-O-Rama).
+		configs[1].clutFormat = GE_CMODE_16BIT_BGR5650;
+		configs[1].shift = 1;
+		configs[1].mask = 0xFF;
+		configs[1].bufferFormat = GE_FORMAT_DEPTH16;
+		configs[1].textureFormat = GE_TFMT_CLUT16;
+		configs[1].depthUpperBits = 2;
+		configs[1].depthIntoHalves = true;
 
-		ShaderWriter writer(buffer, desc, ShaderStage::Fragment);
-		GenerateDepalFs(writer, config);
-		if (strlen(buffer) >= 8192) {
-			printf("Depal shader exceeded buffer:\n\n%s\n", LineNumberString(buffer).c_str());
-			delete[] buffer;
-			return false;
-		}
-		if (!TestCompileShader(buffer, languages[k], ShaderStage::Fragment, &errorMessage)) {
-			printf("Error compiling depal shader:\n\n%s\n\n%s\n", LineNumberString(buffer).c_str(), errorMessage.c_str());
-			delete[] buffer;
-			return false;
-		} else {
-			printf("===\n%s\n===\n", buffer);
+		for (const DepalConfig &config : configs) {
+			ShaderWriter writer(buffer, desc, ShaderStage::Fragment);
+			GenerateDepalFs(writer, config);
+			if (strlen(buffer) >= 8192) {
+				printf("Depal shader exceeded buffer:\n\n%s\n", LineNumberString(buffer).c_str());
+				delete[] buffer;
+				return false;
+			}
+			if (!TestCompileShader(buffer, languages[k], ShaderStage::Fragment, &errorMessage)) {
+				printf("Error compiling depal shader:\n\n%s\n\n%s\n", LineNumberString(buffer).c_str(), errorMessage.c_str());
+				delete[] buffer;
+				return false;
+			} else {
+				if (g_testLog) {
+					printf("===\n%s\n===\n", buffer);
+				}
+			}
 		}
 	}
 
@@ -360,7 +360,8 @@ const ShaderLanguage languages[] = {
 };
 const int numLanguages = ARRAY_SIZE(languages);
 
-bool TestVertexShaders() {
+// vr: GPU_USE_VIRTUAL_REALITY is set, which only Vulkan uses.
+bool TestVertexShaders(bool vr) {
 	char *buffer[numLanguages];
 
 	for (int i = 0; i < numLanguages; i++) {
@@ -375,22 +376,15 @@ bool TestVertexShaders() {
 	// Generate a bunch of random vertex shader IDs, try to generate shader source.
 	// Then compile it and check that it's ok.
 	for (int i = 0; i < count; i++) {
-		uint32_t bottom = rng.R32();
-		uint32_t top = rng.R32();
+		uint64_t id64 = rng.R64();
 		VShaderID id;
-		id.d[0] = bottom;
-		id.d[1] = top;
+		id.FromUint64(id64);
 
 		// The generated bits need some adjustment:
 
-		// We don't use these bits in the HLSL shader generator.
-		id.SetBits(VS_BIT_WEIGHT_FMTSCALE, 2, 0);
 		// If mode is through, we won't do hardware transform.
 		if (id.Bit(VS_BIT_IS_THROUGH)) {
 			id.SetBit(VS_BIT_USE_HW_TRANSFORM, 0);
-		}
-		if (!id.Bit(VS_BIT_USE_HW_TRANSFORM)) {
-			id.SetBit(VS_BIT_ENABLE_BONES, 0);
 		}
 		if (id.Bit(VS_BIT_VERTEX_RANGE_CULLING)) {
 			continue;
@@ -400,9 +394,15 @@ bool TestVertexShaders() {
 		std::string genErrorString[numLanguages];
 
 		for (int j = 0; j < numLanguages; j++) {
+			if (vr && languages[j] != ShaderLanguage::GLSL_VULKAN) {
+				buffer[j][0] = '\0';
+				continue;
+			}
 			generateSuccess[j] = GenerateVShader(id, buffer[j], languages[j], bugs, &genErrorString[j]);
 			if (!genErrorString[j].empty()) {
-				printf("%s\n", genErrorString[j].c_str());
+				if (g_testLog) {
+					printf("%s\n", genErrorString[j].c_str());
+				}
 			}
 		}
 
@@ -422,7 +422,7 @@ bool TestVertexShaders() {
 			if (generateSuccess[j]) {
 				std::string errorMessage;
 				if (!TestCompileShader(buffer[j], languages[j], ShaderStage::Vertex, &errorMessage)) {
-					printf("Error compiling vertex shader %d:\n\n%s\n\n%s\n", (int)j, LineNumberString(buffer[j]).c_str(), errorMessage.c_str());
+					printf("Error compiling vertex shader %d:\n\n%s\n\nERROR: %s\n\n(end of error)\n\n", (int)j, LineNumberString(buffer[j]).c_str(), errorMessage.c_str());
 					for (int i = 0; i < numLanguages; i++) {
 						delete[] buffer[i];
 					}
@@ -433,7 +433,9 @@ bool TestVertexShaders() {
 		}
 	}
 
-	printf("%d/%d vertex shaders generated (it's normal that it's not all, there are invalid bit combos)\n", successes, count * numLanguages);
+	if (g_testLog) {
+		printf("%d/%d vertex shaders generated (it's normal that it's not all, there are invalid bit combos)\n", successes, count * numLanguages);
+	}
 
 	for (int i = 0; i < numLanguages; i++) {
 		delete[] buffer[i];
@@ -456,14 +458,16 @@ bool TestFragmentShaders() {
 	// Generate a bunch of random fragment shader IDs, try to generate shader source.
 	// Then compile it and check that it's ok.
 	for (int i = 0; i < count; i++) {
-		uint32_t bottom = rng.R32();
-		uint32_t top = rng.R32();
+		uint64_t id64 = rng.R64();
 		FShaderID id;
-		id.d[0] = bottom;
-		id.d[1] = top;
+		id.FromUint64(id64);
 
 		// bits we don't need to test because they are irrelevant on d3d11
 		id.SetBit(FS_BIT_NO_DEPTH_CANNOT_DISCARD_STENCIL, false);
+		// CLUT8 depal always comes with the shader texture clamp, which it gets the texture size from.
+		if ((ShaderDepalMode)id.Bits(FS_BIT_SHADER_DEPAL_MODE, 2) == ShaderDepalMode::CLUT8) {
+			id.SetBit(FS_BIT_SHADER_TEX_CLAMP);
+		}
 
 		// DX9 disabling:
 		if (static_cast<ReplaceAlphaType>(id.Bits(FS_BIT_STENCIL_TO_ALPHA, 2)) == ReplaceAlphaType::REPLACE_ALPHA_DUALSOURCE)
@@ -475,7 +479,9 @@ bool TestFragmentShaders() {
 		for (int j = 0; j < numLanguages; j++) {
 			generateSuccess[j] = GenerateFShader(id, buffer[j], languages[j], bugs, &genErrorString[j]);
 			if (!genErrorString[j].empty()) {
-				printf("%s\n", genErrorString[j].c_str());
+				if (g_testLog) {
+					printf("%s\n", genErrorString[j].c_str());
+				}
 			}
 			// We ignore the contents of the error string here, not even gonna try to compile if it errors.
 		}
@@ -496,7 +502,7 @@ bool TestFragmentShaders() {
 			if (generateSuccess[j]) {
 				std::string errorMessage;
 				if (!TestCompileShader(buffer[j], languages[j], ShaderStage::Fragment, &errorMessage)) {
-					printf("Error compiling fragment shader:\n\n%s\n\n%s\n", LineNumberString(buffer[j]).c_str(), errorMessage.c_str());
+					printf("Error compiling fragment shader %d:\n\n%s\n\nERROR: %s\n\n(end of error)\n\n", (int)j, LineNumberString(buffer[j]).c_str(), errorMessage.c_str());
 					for (int i = 0; i < numLanguages; i++) {
 						delete[] buffer[i];
 					}
@@ -507,84 +513,15 @@ bool TestFragmentShaders() {
 		}
 	}
 
-	printf("%d/%d fragment shaders generated (it's normal that it's not all, there are invalid bit combos)\n", successes, count * numLanguages);
+	if (g_testLog) {
+		printf("%d/%d fragment shaders generated (it's normal that it's not all, there are invalid bit combos)\n", successes, count * numLanguages);
+	}
 
 	for (int i = 0; i < numLanguages; i++) {
 		delete[] buffer[i];
 	}
 	return true;
 }
-
-
-bool TestGeometryShaders() {
-	char *buffer[numLanguages];
-
-	for (int i = 0; i < numLanguages; i++) {
-		buffer[i] = new char[65536];
-	}
-	GMRng rng;
-	int successes = 0;
-	int count = 30;
-
-	Draw::Bugs bugs;
-
-	// Generate a bunch of random fragment shader IDs, try to generate shader source.
-	// Then compile it and check that it's ok.
-	for (int i = 0; i < count; i++) {
-		uint32_t bottom = i << 1;
-		GShaderID id;
-		id.d[0] = bottom;
-		id.d[1] = 0;
-
-		id.SetBit(GS_BIT_ENABLED, true);
-
-		bool generateSuccess[numLanguages]{};
-		std::string genErrorString[numLanguages];
-
-		for (int j = 0; j < numLanguages; j++) {
-			buffer[j][0] = 0;
-			generateSuccess[j] = GenerateGShader(id, buffer[j], languages[j], bugs, &genErrorString[j]);
-			if (!genErrorString[j].empty()) {
-				printf("%s\n", genErrorString[j].c_str());
-			}
-			// We ignore the contents of the error string here, not even gonna try to compile if it errors.
-		}
-
-		for (int j = 0; j < numLanguages; j++) {
-			if (strlen(buffer[j]) >= CODE_BUFFER_SIZE) {
-				printf("Geometry shader exceeded buffer:\n\n%s\n", LineNumberString(buffer[j]).c_str());
-				for (int i = 0; i < numLanguages; i++) {
-					delete[] buffer[i];
-				}
-				return false;
-			}
-		}
-
-		// Now that we have the strings ready for easy comparison (buffer,4 in the watch window),
-		// let's try to compile them.
-		for (int j = 0; j < numLanguages; j++) {
-			if (generateSuccess[j]) {
-				std::string errorMessage;
-				if (!TestCompileShader(buffer[j], languages[j], ShaderStage::Geometry, &errorMessage)) {
-					printf("Error compiling geometry shader:\n\n%s\n\n%s\n", LineNumberString(buffer[j]).c_str(), errorMessage.c_str());
-					for (int i = 0; i < numLanguages; i++) {
-						delete[] buffer[i];
-					}
-					return false;
-				}
-				successes++;
-			}
-		}
-	}
-
-	printf("%d/%d geometry shaders generated (it's normal that it's not all, there are invalid bit combos)\n", successes, count * numLanguages);
-
-	for (int i = 0; i < numLanguages; i++) {
-		delete[] buffer[i];
-	}
-	return true;
-}
-
 
 bool TestShaderGenerators() {
 #if PPSSPP_PLATFORM(WINDOWS)
@@ -595,10 +532,6 @@ bool TestShaderGenerators() {
 #endif
 
 	if (!TestStencilShaders()) {
-		return false;
-	}
-
-	if (!TestGeometryShaders()) {
 		return false;
 	}
 
@@ -614,7 +547,24 @@ bool TestShaderGenerators() {
 		return false;
 	}
 
-	if (!TestVertexShaders()) {
+	if (!TestVertexShaders(false)) {
+		return false;
+	}
+
+	// Again with the VR uniforms and the per-eye view (with VS_BIT_SIMPLE_STEREO on Vulkan).
+	const u32 oldFlags = gstate_c.GetUseFlags();
+	gstate_c.SetUseFlags(oldFlags | GPU_USE_VIRTUAL_REALITY);
+	const bool vrResult = TestVertexShaders(true);
+	gstate_c.SetUseFlags(oldFlags);
+	if (!vrResult) {
+		return false;
+	}
+
+	// Again with screen-linear colors (ScreenLinearColors in compat.ini), which changes the varyings.
+	gstate_c.SetUseFlags(oldFlags | GPU_USE_SCREEN_LINEAR_COLOR);
+	const bool screenLinearResult = TestFragmentShaders() && TestVertexShaders(false);
+	gstate_c.SetUseFlags(oldFlags);
+	if (!screenLinearResult) {
 		return false;
 	}
 

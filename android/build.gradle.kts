@@ -1,7 +1,3 @@
-import com.google.protobuf.gradle.*
-import org.gradle.process.ExecOperations
-import java.io.ByteArrayOutputStream
-
 plugins {
 	id("com.android.application")
 	id("com.google.protobuf")
@@ -62,17 +58,20 @@ val gitVersionCode =
 		commitsSinceTag
 
 dependencies {
-	// 1.6.1 is the newest version we can use that won't complain about minSdk version,
-	// and also doesn't collide kotlin versions with com.gladed.androidgitversion.
-	// Will replace with a different plugin soon.
+	// appcompat 1.8.0 and later need minSdk 23.
 	implementation("androidx.appcompat:appcompat:1.7.1")
 	implementation("androidx.documentfile:documentfile:1.1.0")
-	implementation("com.google.protobuf:protobuf-javalite:4.33.5")
+	// Keep the runtime and protoc versions in step.
+	implementation("com.google.protobuf:protobuf-javalite:4.36.2")
+	// Leak detection for debug builds, opt-in since its heap dumps freeze the app: ./gradlew -PleakCanary ...
+	if (project.hasProperty("leakCanary")) {
+		debugImplementation("com.squareup.leakcanary:leakcanary-android:2.14")
+	}
 }
 
 protobuf {
 	protoc {
-		artifact = "com.google.protobuf:protoc:3.25.3"
+		artifact = "com.google.protobuf:protoc:4.36.2"
 	}
 
 	generateProtoTasks {
@@ -106,12 +105,12 @@ android {
 		}
 	}
 
-	compileSdk = 36
+	compileSdk = 37
 	ndkVersion = "29.0.14206865"
 
 	compileOptions {
-		sourceCompatibility = JavaVersion.VERSION_11
-		targetCompatibility = JavaVersion.VERSION_11
+		sourceCompatibility = JavaVersion.VERSION_17
+		targetCompatibility = JavaVersion.VERSION_17
 	}
 
 	lint {
@@ -132,7 +131,7 @@ android {
 		file("versioncode.txt").writeText(gitVersionCode.toString())
 
 		minSdk = 21
-		targetSdk = 36
+		targetSdk = 37
 		if (project.hasProperty("ANDROID_VERSION_CODE") && project.hasProperty("ANDROID_VERSION_NAME")) {
 			versionCode = (project.property("ANDROID_VERSION_CODE") as String).toInt()
 			versionName = project.property("ANDROID_VERSION_NAME") as String
@@ -140,6 +139,7 @@ android {
 	}
 	buildTypes {
 		getByName("debug") {
+			isDefault = true
 			isMinifyEnabled = false
 			isJniDebuggable = true
 			signingConfig = signingConfigs.getByName("debug")
@@ -152,6 +152,7 @@ android {
 		getByName("release") {
 			isMinifyEnabled = false
 			if (project.hasProperty("RELEASE_STORE_FILE")) {
+				println("RELEASE_STORE_FILE is set. Using as signing config.")
 				signingConfig = signingConfigs.getByName("release")
 			} else {
 				println("WARNING: RELEASE_STORE_FILE is missing. Release builds will be unusable.")
@@ -191,6 +192,7 @@ android {
 	}
 	productFlavors {
 		create("normal") {
+			isDefault = true
 			applicationId = "org.ppsspp.ppsspp"
 			dimension = "variant"
 			externalNativeBuild {

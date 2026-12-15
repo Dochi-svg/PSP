@@ -37,6 +37,7 @@
 #include "Common/Data/Color/RGBAUtil.h"
 #include "Common/Data/Encoding/Utf8.h"
 #include "Common/Data/Text/I18n.h"
+#include "Common/UI/ScreenManager.h"
 #include "Common/TimeUtil.h"
 #include "Common/File/FileUtil.h"
 #include "Common/Render/ManagedTexture.h"
@@ -54,6 +55,7 @@
 #include "UI/Background.h"
 #include "UI/DisplayLayoutScreen.h"
 #include "UI/EmuScreen.h"
+#include "UI/FirmwareScreen.h"
 #include "UI/GameSettingsScreen.h"
 #include "UI/MainScreen.h"
 #include "UI/MiscScreens.h"
@@ -65,10 +67,9 @@ void HandleCommonMessages(UIMessage message, const char *value, ScreenManager *m
 
 	if (message == UIMessage::REQUEST_CLEAR_JIT && PSP_IsInited()) {
 		// TODO: This seems to clearly be the wrong place to handle this.
-		if (MIPSComp::jit) {
-			std::lock_guard<std::recursive_mutex> guard(MIPSComp::jitLock);
-			if (MIPSComp::jit)
-				MIPSComp::jit->ClearCache();
+		if (mipsr4k.jit) {
+			if (mipsr4k.jit)
+				mipsr4k.jit->ClearCache();
 		}
 		currentMIPS->UpdateCore((CPUCore)g_Config.iCpuCore);
 	} else if (message == UIMessage::SHOW_CONTROL_MAPPING && isActiveScreen && std::string(activeScreen->tag()) != "ControlMapping") {
@@ -80,6 +81,9 @@ void HandleCommonMessages(UIMessage message, const char *value, ScreenManager *m
 	} else if (message == UIMessage::SHOW_SETTINGS && isActiveScreen && std::string(activeScreen->tag()) != "GameSettings") {
 		UpdateUIState(UISTATE_MENU);
 		manager->push(new GameSettingsScreen(Path()));
+	} else if (message == UIMessage::SHOW_FIRMWARE_SCREEN && isActiveScreen && std::string(activeScreen->tag()) != "Firmware") {
+		UpdateUIState(UISTATE_MENU);
+		manager->push(new FirmwareScreen(Path()));
 	} else if (message == UIMessage::SHOW_LANGUAGE_SCREEN && isActiveScreen) {
 		auto sy = GetI18NCategory(I18NCat::SYSTEM);
 		auto langScreen = new NewLanguageScreen(sy->T("Language"));
@@ -95,6 +99,30 @@ void HandleCommonMessages(UIMessage message, const char *value, ScreenManager *m
 			gstate_c.skipDrawReason &= ~SKIPDRAW_WINDOW_MINIMIZED;
 		}
 	}
+}
+
+// Nothing on the stack shows anything there, so we're in the menus.
+bool BackgroundScreen::renderOutput(const OutputDisplay &output) {
+	if (output.role != OutputRole::Game) {
+		return false;
+	}
+	UIContext &dc = *screenManager()->getUIContext();
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+	std::string text;
+	const std::string deviceName = System_GetProperty(SYSPROP_DEVICE_NAME);
+	const std::string deviceModel = System_GetProperty(SYSPROP_DEVICE_MODEL);
+	if (!deviceName.empty()) {
+		text = ApplySafeSubstitutions(di->T("In menus on %1"), deviceName);
+	} else if (!deviceModel.empty()) {
+		text = ApplySafeSubstitutions(di->T("In menus on your %1"), deviceModel);
+	} else {
+		text = di->T("In menus on your device");
+	}
+	const Bounds &bounds = dc.GetBounds();
+	dc.Begin();
+	dc.DrawText(dc.GetTheme().uiFont, text, bounds.centerX(), bounds.centerY(), 0xFF505050, ALIGN_CENTER);
+	dc.Flush();
+	return true;
 }
 
 ScreenRenderFlags BackgroundScreen::render(ScreenRenderMode mode) {
@@ -143,12 +171,6 @@ void UIBaseDialogScreen::sendMessage(UIMessage message, const char *value) {
 
 void UIBaseScreen::sendMessage(UIMessage message, const char *value) {
 	HandleCommonMessages(message, value, screenManager(), this);
-}
-
-void UIBaseDialogScreen::AddStandardBack(UI::ViewGroup *parent) {
-	using namespace UI;
-	auto di = GetI18NCategory(I18NCat::DIALOG);
-	parent->Add(new Choice(di->T("Back"), ImageID("I_NAVIGATE_BACK"), new AnchorLayoutParams(190, WRAP_CONTENT, 10, NONE, NONE, 10)))->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
 }
 
 PromptScreen::PromptScreen(const Path &gamePath, std::string_view message, std::string_view yesButtonText, std::string_view noButtonText, std::function<void(bool)> callback)
@@ -240,13 +262,19 @@ TextureShaderScreen::TextureShaderScreen(std::string_view title) : ListPopupScre
 void TextureShaderScreen::CreateViews() {
 	auto ps = GetI18NCategory(I18NCat::TEXTURESHADERS);
 	ReloadAllPostShaderInfo(screenManager()->getDrawContext());
+	
 	shaders_ = GetAllTextureShaderInfo();
+	for (int i = 0; i < (int)shaders_.size(); ) {
+		if (shaders_[i].hidden) {
+			shaders_.erase(shaders_.begin() + i);
+		} else {
+			i++;
+		}
+	}
+
 	std::vector<std::string> items;
 	int selected = -1;
 	for (int i = 0; i < (int)shaders_.size(); i++) {
-		if (shaders_[i].hidden) {
-			continue;
-		}
 		if (shaders_[i].section == g_Config.sTextureShaderName)
 			selected = i;
 		items.emplace_back(ps->T(shaders_[i].section, shaders_[i].name));
@@ -280,9 +308,8 @@ NewLanguageScreen::NewLanguageScreen(std::string_view title) : ListPopupScreen(t
 			continue;
 		}
 
-		// We only support Arabic on platforms where we have support for the native text rendering
-		// APIs, as proper Arabic support is way too difficult to implement ourselves.
-#if !(defined(USING_QT_UI) || PPSSPP_PLATFORM(WINDOWS) || PPSSPP_PLATFORM(ANDROID))
+		// Arabic script needs a text drawer that does shaping (see TextDrawer::Create), the atlas font can't.
+#if defined(__LIBRETRO__) || !(PPSSPP_PLATFORM(WINDOWS) || PPSSPP_PLATFORM(ANDROID) || PPSSPP_PLATFORM(MAC) || PPSSPP_PLATFORM(IOS) || defined(USE_SDL3_TTF))
 		if (tempLangs[i].name.find("ar_AE") != std::string::npos) {
 			continue;
 		}
@@ -361,7 +388,7 @@ void LogoScreen::Next() {
 		switch (afterLogoScreen_) {
 		case AfterLogoScreen::TO_GAME_SETTINGS:
 			if (!gamePath.empty()) {
-				screenManager()->switchScreen(new EmuScreen(gamePath));
+				screenManager()->switchScreen(new EmuScreen(gamePath, boot_mountIso));
 			} else {
 				screenManager()->switchScreen(new MainScreen());
 			}
@@ -373,7 +400,7 @@ void LogoScreen::Next() {
 		case AfterLogoScreen::DEFAULT:
 		default:
 			if (boot_filename.size()) {
-				screenManager()->switchScreen(new EmuScreen(gamePath));
+				screenManager()->switchScreen(new EmuScreen(gamePath, boot_mountIso));
 			} else {
 				screenManager()->switchScreen(new MainScreen());
 			}
@@ -389,7 +416,7 @@ LogoScreen::LogoScreen(AfterLogoScreen afterLogoScreen)
 }
 
 void LogoScreen::update() {
-	UIScreen::update();
+	UIBaseScreen::update();
 	double rate = std::max(30.0, (double)System_GetPropertyFloat(SYSPROP_DISPLAY_REFRESH_RATE));
 
 	if ((double)frames_ / rate > logoScreenSeconds) {
@@ -413,10 +440,12 @@ bool LogoScreen::key(const KeyInput &key) {
 	return false;
 }
 
-void LogoScreen::touch(const TouchInput &touch) {
+bool LogoScreen::touch(const TouchInput &touch) {
 	if (touch.flags & TouchInputFlags::DOWN) {
 		Next();
+		return true;
 	}
+	return false;
 }
 
 void LogoScreen::DrawForeground(UIContext &dc) {
@@ -436,6 +465,37 @@ void LogoScreen::DrawForeground(UIContext &dc) {
 		alphaText = 3.0f - t;
 	uint32_t textColor = colorAlpha(dc.GetTheme().infoStyle.fgColor, alphaText);
 
+	// TEMPORARY: Round rect test. Fixed seed so they stay put between frames.
+	if (false) {
+		uint32_t seed = 12345;
+		auto rnd = [&seed]() {
+			seed = seed * 1664525 + 1013904223;
+			return (float)(seed >> 8) * (1.0f / 16777216.0f);
+		};
+		for (int i = 0; i < 24; i++) {
+			const float w = 20.0f + rnd() * 200.0f;
+			const float h = 20.0f + rnd() * 120.0f;
+			const float x = bounds.x + rnd() * (bounds.w - w);
+			const float y = bounds.y + rnd() * (bounds.h - h);
+			const float radius = 2.0f + rnd() * 20.0f;
+			const RoundRectStyle style = (RoundRectStyle)(int)(rnd() * (float)RoundRectStyle::COUNT);
+			const uint32_t color = 0x80000000 | ((uint32_t)(rnd() * 16777215.0f) & 0xFFFFFF);
+			const RoundCorners corners = (RoundCorners)(int)(rnd() * 16.0f);
+			dc.Draw()->DrawRoundRect(x, y, x + w, y + h, radius, color, style, corners);
+		}
+		// Every precomputed corner at its native size, one row per corner combination.
+		const RoundCorners combos[] = { RoundCorners::All, RoundCorners::Top, RoundCorners::Left, RoundCorners::TopLeft | RoundCorners::BottomRight, RoundCorners::None };
+		for (int c = 0; c < (int)std::size(combos); c++) {
+			for (int r = 0; r < ROUND_RECT_RADIUS_COUNT; r++) {
+				for (int s = 0; s < (int)RoundRectStyle::COUNT; s++) {
+					const float x = bounds.x + 10.0f + (r * (int)RoundRectStyle::COUNT + s) * 75.0f;
+					const float y = bounds.y + 10.0f + c * 80.0f;
+					dc.Draw()->DrawRoundRect(x, y, x + 70.0f, y + 70.0f, ROUND_RECT_RADII[r], 0xFFFFFFFF, (RoundRectStyle)s, combos[c]);
+				}
+			}
+		}
+	}
+
 	auto cr = GetI18NCategory(I18NCat::PSPCREDITS);
 	auto gr = GetI18NCategory(I18NCat::GRAPHICS);
 	char temp[256];
@@ -453,11 +513,10 @@ void LogoScreen::DrawForeground(UIContext &dc) {
 	dc.Draw()->DrawImage(ImageID("I_LOGO"), bounds.centerX() + 45, startY, 1.5f, 0xFFFFFFFF, ALIGN_CENTER);
 	//dc.Draw()->DrawTextShadow(UBUNTU48, "PPSSPP", bounds.w / 2, bounds.h / 2 - 30, textColor, ALIGN_CENTER);
 	dc.SetFontScale(1.0f, 1.0f);
-	dc.SetFontStyle(dc.GetTheme().uiFont);
-	dc.DrawText(temp, bounds.centerX(), startY + 70, textColor, ALIGN_CENTER);
-	dc.DrawText(cr->T_cstr("license", "Free Software under GPL 2.0+"), bounds.centerX(), startY + 110, textColor, ALIGN_CENTER);
+	dc.DrawText(dc.GetTheme().uiFont, temp, bounds.centerX(), startY + 70, textColor, ALIGN_CENTER);
+	dc.DrawText(dc.GetTheme().uiFont, cr->T_cstr("license", "Free Software under GPL 2.0+"), bounds.centerX(), startY + 110, textColor, ALIGN_CENTER);
 
-	dc.DrawText("www.ppsspp.org", bounds.centerX(), startY + 160, textColor, ALIGN_CENTER);
+	dc.DrawText(dc.GetTheme().uiFont, "www.ppsspp.org", bounds.centerX(), startY + 160, textColor, ALIGN_CENTER);
 
 #if !PPSSPP_PLATFORM(UWP) || defined(_DEBUG)
 	// Draw the graphics API, except on UWP where it's always D3D11
@@ -467,7 +526,7 @@ void LogoScreen::DrawForeground(UIContext &dc) {
 	// Add some emoji for testing.
 	apiName += CodepointToUTF8(0x1F41B) + CodepointToUTF8(0x1F41C) + CodepointToUTF8(0x1F914);
 #endif
-	dc.DrawText(apiName, bounds.centerX(), startY + 200, textColor, ALIGN_CENTER);
+	dc.DrawText(dc.GetTheme().uiFont, apiName, bounds.centerX(), startY + 200, textColor, ALIGN_CENTER);
 #endif
 
 	dc.Flush();
@@ -526,24 +585,28 @@ void CreditsScreen::CreateDialogViews(UI::ViewGroup *parent) {
 
 	constexpr float columnWidth = 265.0f;
 
-	LinearLayout *left;
-	LinearLayout *right;
+	ChoiceGroupList *left;
+	ChoiceGroupList *right;
 	if (portrait) {
 		parent->Add(new CreditsScroller(new LinearLayoutParams(1.0f)));
 
 		LinearLayout *columns = parent->Add(new LinearLayout(ORIENT_HORIZONTAL));
 
-		left = columns->Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(columnWidth, WRAP_CONTENT, Margins(10))));
+		left = columns->Add(new ChoiceGroupList());
+		left->GetLayoutParams()->width = columnWidth;
 		columns->Add(new Spacer(ORIENT_VERTICAL, new LinearLayoutParams(1.0f)));
-		right = columns->Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(columnWidth, WRAP_CONTENT, Margins(10))));
+		right = columns->Add(new ChoiceGroupList());
+		right->GetLayoutParams()->width = columnWidth;
 	} else {
 		LinearLayout *columns = parent->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(1.0f)));
 
-		left = columns->Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(columnWidth, FILL_PARENT, Margins(10))));
+		left = columns->Add(new ChoiceGroupList());
 		left->Add(new Spacer(0.0f, new LinearLayoutParams(1.0f)));
+		left->GetLayoutParams()->width = columnWidth;
 		columns->Add(new CreditsScroller(new LinearLayoutParams(WRAP_CONTENT, FILL_PARENT, 1.0f)));
-		right = columns->Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(columnWidth, FILL_PARENT, Margins(10))));
+		right = columns->Add(new ChoiceGroupList());
 		right->Add(new Spacer(0.0f, new LinearLayoutParams(1.0f)));
+		right->GetLayoutParams()->width = columnWidth;
 	}
 
 	int rightYOffset = 0;
@@ -554,29 +617,33 @@ void CreditsScreen::CreateDialogViews(UI::ViewGroup *parent) {
 		gold->SetImageScale(0.6f);  // for the left-icon in case of vertical.
 		gold->SetShine(true);
 
-		left->Add(gold)->OnClick.Add([sm](UI::EventParams) {
+		left->Add(new ChoiceGroup())->Add(gold)->OnClick.Add([sm](UI::EventParams) {
 			LaunchBuyGold(sm);
 		});
 		rightYOffset = 74;
 	}
-	left->Add(new Choice(cr->T("PPSSPP Forums"), ImageID("I_LINK_OUT")))->OnClick.Add([](UI::EventParams &e) {
+
+	ChoiceGroup *social = right->Add(new ChoiceGroup());
+	social->Add(new Choice(cr->T("PPSSPP Forums"), ImageID("I_LINK_OUT")))->OnClick.Add([](UI::EventParams &e) {
 		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://forums.ppsspp.org");
 	});
-	left->Add(new Choice(cr->T("Discord"), ImageID("I_LOGO_DISCORD")))->OnClick.Add([](UI::EventParams &e) {
+	social->Add(new Choice(cr->T("Discord"), ImageID("I_LOGO_DISCORD")))->OnClick.Add([](UI::EventParams &e) {
 		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://discord.gg/5NJB6dD");
 	});
-	left->Add(new Choice("www.ppsspp.org", ImageID("I_LINK_OUT")))->OnClick.Add([](UI::EventParams &e) {
-		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org");
-	});
-	right->Add(new Choice(cr->T("Privacy Policy"), ImageID("I_LINK_OUT")))->OnClick.Add([](UI::EventParams &e) {
-		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/privacy");
-	});
-	right->Add(new Choice(cr->T("@PPSSPP_emu"), ImageID("I_LOGO_X")))->OnClick.Add([](UI::EventParams &e) {
+	social->Add(new Choice(cr->T("@PPSSPP_emu"), ImageID("I_LOGO_X")))->OnClick.Add([](UI::EventParams &e) {
 		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://x.com/PPSSPP_emu");
 	});
 
+	ChoiceGroup *site = left->Add(new ChoiceGroup());
+	site->Add(new Choice("www.ppsspp.org", ImageID("I_LINK_OUT")))->OnClick.Add([](UI::EventParams &e) {
+		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org");
+	});
+	site->Add(new Choice(cr->T("Privacy Policy"), ImageID("I_LINK_OUT")))->OnClick.Add([](UI::EventParams &e) {
+		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/privacy/");
+	});
+	
 	if (System_GetPropertyBool(SYSPROP_SUPPORTS_SHARE_TEXT)) {
-		right->Add(new Choice(cr->T("Share PPSSPP"), ImageID("I_SHARE")))->OnClick.Add([](UI::EventParams &e) {
+		site->Add(new Choice(cr->T("Share PPSSPP"), ImageID("I_SHARE")))->OnClick.Add([](UI::EventParams &e) {
 			auto cr = GetI18NCategory(I18NCat::PSPCREDITS);
 			System_ShareText(cr->T("CheckOutPPSSPP", "Check out PPSSPP, the awesome PSP emulator: https://www.ppsspp.org/"));
 		});
@@ -584,7 +651,7 @@ void CreditsScreen::CreateDialogViews(UI::ViewGroup *parent) {
 }
 
 void CreditsScreen::update() {
-	UIScreen::update();
+	UISimpleBaseDialogScreen::update();
 	UpdateUIState(UISTATE_MENU);
 }
 
@@ -695,9 +762,6 @@ void CreditsScroller::Draw(UIContext &dc) {
 #if PPSSPP_PLATFORM(ANDROID)
 		"Android SDK + NDK",
 #endif
-#if defined(USING_QT_UI)
-		"Qt",
-#endif
 #if defined(SDL)
 		"SDL",
 #endif
@@ -712,7 +776,6 @@ void CreditsScroller::Draw(UIContext &dc) {
 		"zstd",
 		"glew",
 		"libchdr",
-		"minimp3",
 		"xxhash",
 		"naett-http",
 		"PSP SDK",
@@ -769,7 +832,7 @@ void CreditsScroller::Draw(UIContext &dc) {
 
 		if (alpha > 0.0f) {
 			dc.SetFontScale(ease(alpha), ease(alpha));
-			dc.DrawText(credits[i], bounds.centerX(), y + bounds.y, textColor, ALIGN_HCENTER);
+			dc.DrawText(dc.GetTheme().uiFont, credits[i], bounds.centerX(), y + bounds.y, textColor, ALIGN_HCENTER);
 			dc.SetFontScale(1.0f, 1.0f);
 		}
 	}

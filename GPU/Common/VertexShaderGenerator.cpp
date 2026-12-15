@@ -16,6 +16,14 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include "Common/StringUtils.h"
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <string>
+#include "Common/File/FileUtil.h"
+#include "Common/File/Path.h"
 #include "Common/GPU/OpenGL/GLFeatures.h"
 #include "Common/GPU/ShaderWriter.h"
 #include "Common/GPU/thin3d.h"
@@ -32,53 +40,98 @@
 
 #define WRITE(p, ...) p.F(__VA_ARGS__)
 
-static const char * const boneWeightAttrDecl[9] = {
-	"#ERROR#",
-	"attribute mediump float w1;\n",
-	"attribute mediump vec2 w1;\n",
-	"attribute mediump vec3 w1;\n",
-	"attribute mediump vec4 w1;\n",
-	"attribute mediump vec4 w1;\nattribute mediump float w2;\n",
-	"attribute mediump vec4 w1;\nattribute mediump vec2 w2;\n",
-	"attribute mediump vec4 w1;\nattribute mediump vec3 w2;\n",
-	"attribute mediump vec4 w1, w2;\n",
-};
+#ifdef __VERTEXT_GLSL_FILE__
+// ---- Shader dump & replace (OpenGL only) ----
+// File shader dibaca/ditulis di GLSL_REPLACE_DIR (Android: /storage/emulated/0/PSP/glsl/) atau <memstick>/glsl/vs001.glsl, vs002.glsl, dst (nomor urut).
+// Kalau file belum ada: hasil generator ditulis ke file (dump).
+// Kalau file ada: isinya menggantikan seluruh kode shader (replace).
+#if !defined(GLSL_REPLACE_DIR) && defined(__ANDROID__)
+// Folder dump & replace shader di Android.
+#define GLSL_REPLACE_DIR "/storage/emulated/0/PSP/glsl"
+#endif
+#ifndef GLSL_REPLACE_BUFFER_SIZE
+// Samakan dengan ukuran buffer kode shader di ShaderManagerGLES (versi lama: 16384).
+#define GLSL_REPLACE_BUFFER_SIZE 16384
+#endif
 
-static const char * const boneWeightInDecl[9] = {
-	"#ERROR#",
-	"in mediump float w1;\n",
-	"in mediump vec2 w1;\n",
-	"in mediump vec3 w1;\n",
-	"in mediump vec4 w1;\n",
-	"in mediump vec4 w1;\nin mediump float w2;\n",
-	"in mediump vec4 w1;\nin mediump vec2 w2;\n",
-	"in mediump vec4 w1;\nin mediump vec3 w2;\n",
-	"in mediump vec4 w1, w2;\n",
-};
+// Nomor urut tetap untuk tiap shader. Peta hash -> nomor disimpan di <glsl>/vs_index.txt
+// (satu baris per shader: "<hash hex> <nomor>"), jadi nomornya sama di setiap sesi.
+// Jangan hapus vs_index.txt tanpa menghapus semua vs*.glsl, karena nomornya akan berubah.
+static int VsGlslIndex(uint64_t hash, const Path &dir) {
+	static std::mutex mtx;
+	static bool loaded = false;
+	static std::map<uint64_t, int> indexOf;
+	static int nextIndex = 1;
+	std::lock_guard<std::mutex> lock(mtx);
+	const std::string mapFile = (dir / std::string("vs_index.txt")).ToString();
+	if (!loaded) {
+		loaded = true;
+		std::ifstream in(mapFile);
+		unsigned long long h = 0;
+		int idx = 0;
+		while (in >> std::hex >> h >> std::dec >> idx) {
+			indexOf[(uint64_t)h] = idx;
+			if (idx >= nextIndex) {
+				nextIndex = idx + 1;
+			}
+		}
+	}
+	auto it = indexOf.find(hash);
+	if (it != indexOf.end()) {
+		return it->second;
+	}
+	const int idx = nextIndex++;
+	indexOf[hash] = idx;
+	File::CreateDir(dir);
+	std::ofstream out(mapFile, std::ios::app);
+	if (out.is_open()) {
+		out << std::hex << (unsigned long long)hash << std::dec << " " << idx << "\n";
+	}
+	return idx;
+}
 
-const char *boneWeightAttrDeclHLSL[9] = {
-	"#ERROR boneWeightAttrDecl#\n",
-	"float  a_w1:TEXCOORD1;\n",
-	"vec2 a_w1:TEXCOORD1;\n",
-	"vec3 a_w1:TEXCOORD1;\n",
-	"vec4 a_w1:TEXCOORD1;\n",
-	"vec4 a_w1:TEXCOORD1;\n  float a_w2:TEXCOORD2;\n",
-	"vec4 a_w1:TEXCOORD1;\n  vec2 a_w2:TEXCOORD2;\n",
-	"vec4 a_w1:TEXCOORD1;\n  vec3 a_w2:TEXCOORD2;\n",
-	"vec4 a_w1:TEXCOORD1;\n  vec4 a_w2:TEXCOORD2;\n",
-};
+static void VsGlslReplace(const void *idData, size_t idSize, char *buffer) {
+	// FNV-1a 64-bit atas seluruh byte ID shader.
+	uint64_t hash = 1469598103934665603ULL;
+	const uint8_t *bytes = (const uint8_t *)idData;
+	for (size_t i = 0; i < idSize; i++) {
+		hash ^= bytes[i];
+		hash *= 1099511628211ULL;
+	}
+	char name[64];
 
-const char *boneWeightAttrInitHLSL[9] = {
-	"  #ERROR#\n",
-	"  vec4 w1 = vec4(In.a_w1, 0.0, 0.0, 0.0);\n",
-	"  vec4 w1 = vec4(In.a_w1.xy, 0.0, 0.0);\n",
-	"  vec4 w1 = vec4(In.a_w1.xyz, 0.0);\n",
-	"  vec4 w1 = In.a_w1;\n",
-	"  vec4 w1 = In.a_w1;\n  vec4 w2 = vec4(In.a_w2, 0.0, 0.0, 0.0);\n",
-	"  vec4 w1 = In.a_w1;\n  vec4 w2 = vec4(In.a_w2.xy, 0.0, 0.0);\n",
-	"  vec4 w1 = In.a_w1;\n  vec4 w2 = vec4(In.a_w2.xyz, 0.0);\n",
-	"  vec4 w1 = In.a_w1;\n  vec4 w2 = In.a_w2;\n",
-};
+#ifdef GLSL_REPLACE_DIR
+	Path dir = Path(std::string(GLSL_REPLACE_DIR));
+#else
+	Path dir = g_Config.memStickDirectory / std::string("glsl");
+#endif
+	// Nama: vs001.glsl, vs002.glsl, ... (nomor urut tetap dari vs_index.txt).
+	snprintf(name, sizeof(name), "vs%03d.glsl", VsGlslIndex(hash, dir));
+	std::string file = (dir / std::string(name)).ToString();
+
+	std::ifstream in(file, std::ios::binary);
+	if (in.is_open()) {
+		in.seekg(0, std::ios::end);
+		std::streamoff size = in.tellg();
+		in.seekg(0, std::ios::beg);
+		if (size > 0 && size < (std::streamoff)GLSL_REPLACE_BUFFER_SIZE) {
+			std::string code((size_t)size, '\0');
+			in.read(&code[0], size);
+			if (in.gcount() == size) {
+				memcpy(buffer, code.data(), (size_t)size);
+				buffer[size] = '\0';
+			}
+		}
+		return;
+	}
+
+	File::CreateDir(dir);
+	std::ofstream out(file, std::ios::binary);
+	if (out.is_open()) {
+		out.write(buffer, (std::streamsize)strlen(buffer));
+	}
+}
+#endif
 
 // Depth range and viewport
 //
@@ -111,25 +164,23 @@ const char *boneWeightAttrInitHLSL[9] = {
 // TODO: Skip all this if we can actually get a 16-bit depth buffer along with stencil, which
 // is a bit of a rare configuration, although quite common on mobile.
 
-static const char * const boneWeightDecl[9] = {
-	"#ERROR#",
-	"layout(location = 3) in float w1;\n",
-	"layout(location = 3) in vec2 w1;\n",
-	"layout(location = 3) in vec3 w1;\n",
-	"layout(location = 3) in vec4 w1;\n",
-	"layout(location = 3) in vec4 w1;\nlayout(location = 4) in float w2;\n",
-	"layout(location = 3) in vec4 w1;\nlayout(location = 4) in vec2 w2;\n",
-	"layout(location = 3) in vec4 w1;\nlayout(location = 4) in vec3 w2;\n",
-	"layout(location = 3) in vec4 w1;\nlayout(location = 4) in vec4 w2;\n",
-};
-
 bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguageDesc &compat, Draw::Bugs bugs, uint32_t *attrMask, uint64_t *uniformMask, VertexShaderFlags *vertexShaderFlags, std::string *errorString) {
 	*attrMask = 0;
 	*uniformMask = 0;
 	*vertexShaderFlags = (VertexShaderFlags)0;
 
 	bool highpFog = false;
-	bool highpTexcoord = false;
+	// Highp costs nothing here, and the fragment shader can then pick it up where it needs it (CLUT8 depal).
+	bool highpTexcoord = gstate_c.Use(GPU_USE_FULL_PRECISION_IN_FRAGMENT);
+
+	const bool isModeThrough = id.Bit(VS_BIT_IS_THROUGH);
+	const bool useHWTransform = id.Bit(VS_BIT_USE_HW_TRANSFORM);
+
+	const bool clipNearPlane = gstate_c.Use(GPU_USE_CLIP_DISTANCE) && useHWTransform;
+	const bool clipMinMax = gstate_c.Use(GPU_USE_CLIP_DISTANCE) && !isModeThrough;  // If clip planes are available, we want to use them for min/max. We skip the min/max culling in software transform (not yet implemented).
+
+	const bool rangeCulling = id.Bit(VS_BIT_VERTEX_RANGE_CULLING);
+	const bool depthCullEnable = gstate_c.Use(GPU_USE_CULL_DISTANCE) && !isModeThrough && rangeCulling && useHWTransform;  // Range culling is gated on draw type, we don't want to do this culling for splines apparently.
 
 	std::vector<const char*> extensions;
 	extensions.reserve(6);
@@ -137,14 +188,13 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		if (gl_extensions.EXT_gpu_shader4) {
 			extensions.push_back("#extension GL_EXT_gpu_shader4 : enable");
 		}
-		bool useClamp = gstate_c.Use(GPU_USE_DEPTH_CLAMP) && !id.Bit(VS_BIT_IS_THROUGH);
-		if (gl_extensions.EXT_clip_cull_distance && (id.Bit(VS_BIT_VERTEX_RANGE_CULLING) || useClamp)) {
+		if (gl_extensions.EXT_clip_cull_distance && (depthCullEnable || clipMinMax || clipNearPlane)) {
 			extensions.push_back("#extension GL_EXT_clip_cull_distance : enable");
 		}
-		if (gl_extensions.APPLE_clip_distance && (id.Bit(VS_BIT_VERTEX_RANGE_CULLING) || useClamp)) {
+		if (gl_extensions.APPLE_clip_distance && (clipMinMax || clipNearPlane)) {
 			extensions.push_back("#extension GL_APPLE_clip_distance : enable");
 		}
-		if (gl_extensions.ARB_cull_distance && id.Bit(VS_BIT_VERTEX_RANGE_CULLING)) {
+		if (gl_extensions.ARB_cull_distance && depthCullEnable) {
 			extensions.push_back("#extension GL_ARB_cull_distance : enable");
 		}
 	}
@@ -161,9 +211,8 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 
 	ShaderWriter p(buffer, compat, ShaderStage::Vertex, extensions);
 
-	p.F("// %s\n", VertexShaderDesc(id).c_str());
+	p.C("// %").W(id.Description()).endl();
 
-	bool isModeThrough = id.Bit(VS_BIT_IS_THROUGH);
 	bool lmode = id.Bit(VS_BIT_LMODE);
 
 	GETexMapMode uvGenMode = static_cast<GETexMapMode>(id.Bits(VS_BIT_UVGEN_MODE, 2));
@@ -174,48 +223,61 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 	bool doShadeMapping = uvGenMode == GE_TEXMAP_ENVIRONMENT_MAP;
 
 	bool flatBug = bugs.Has(Draw::Bugs::BROKEN_FLAT_IN_SHADER) && g_Config.bVendorBugChecksEnabled;
-	bool needsZWHack = bugs.Has(Draw::Bugs::EQUAL_WZ_CORRUPTS_DEPTH) && g_Config.bVendorBugChecksEnabled;
+	bool nanBug = bugs.Has(Draw::Bugs::BROKEN_NAN_IN_CONDITIONAL) && g_Config.bVendorBugChecksEnabled;
+
 	bool doFlatShading = id.Bit(VS_BIT_FLATSHADE) && !flatBug;
 
-	bool useHWTransform = id.Bit(VS_BIT_USE_HW_TRANSFORM);
-	bool hasColor = id.Bit(VS_BIT_HAS_COLOR) || !useHWTransform;
+	bool hasColor = id.Bit(VS_BIT_HAS_COLOR);
 	bool hasNormal = id.Bit(VS_BIT_HAS_NORMAL) && useHWTransform;
 	bool hasTexcoord = id.Bit(VS_BIT_HAS_TEXCOORD) || !useHWTransform;
 	bool flipNormal = id.Bit(VS_BIT_NORM_REVERSE);
 	int ls0 = id.Bits(VS_BIT_LS0, 2);
 	int ls1 = id.Bits(VS_BIT_LS1, 2);
-	bool enableBones = id.Bit(VS_BIT_ENABLE_BONES) && useHWTransform;
 	bool enableLighting = id.Bit(VS_BIT_LIGHTING_ENABLE);
+
+	// Flag jenis draw, dikirim ke fragment shader (flat int flag):
+	//   0 = LAIN  (software transform / through: partikel, 2D, UI)
+	//   1 = MODEL (HW transform + ada normal: karakter 3D dll)
+	//   2 = DUNIA (HW transform tanpa normal: bangunan / tanah)
+	// Ditentukan otomatis dari ID shader, jadi tidak perlu edit manual di file glsl.
+	const bool vsHwNotThroughFlag = useHWTransform && !isModeThrough;
+	const int vsFlag = vsHwNotThroughFlag ? (hasNormal ? 1 : 2) : 0;
+	const bool useFlagVarying = ShaderLanguageIsOpenGL(compat.shaderLanguage) && compat.glslES30;
+	// Colors lit on the CPU come in cpulit0 and cpulit1, and are used where cpulit1.a is set.
+	const bool cpuLit = id.Bit(VS_BIT_CPU_LIT) && useHWTransform && enableLighting;
+	// See PVR_UNUSED_DYNAMIC_UBO_OVERRUN: every vertex shader reads the lights UBO, which is bound as dynamic either way.
+	const bool readUnusedLights = compat.shaderLanguage == GLSL_VULKAN && !enableLighting && !doShadeMapping && bugs.Has(Draw::Bugs::PVR_UNUSED_DYNAMIC_UBO_OVERRUN);
 	int matUpdate = id.Bits(VS_BIT_MATERIAL_UPDATE, 3);
 
 	bool lightUberShader = id.Bit(VS_BIT_LIGHT_UBERSHADER) && enableLighting;  // checking lighting here for the shader test's benefit, in reality if ubershader is set, lighting is set.
-	if (lightUberShader && !compat.bitwiseOps) {
+	// With the ubershader, shade mapping reads its lights' type and computation from u_lightControl.
+	bool shadeUberShader = id.Bit(VS_BIT_LIGHT_UBERSHADER) && doShadeMapping;
+	if ((lightUberShader || shadeUberShader) && !compat.bitwiseOps) {
 		*errorString = "Light ubershader requires bitwise ops in shader language";
 		return false;
 	}
 
-	// Apparently we don't support bezier/spline together with bones.
-	bool doBezier = id.Bit(VS_BIT_BEZIER) && !enableBones && useHWTransform;
-	bool doSpline = id.Bit(VS_BIT_SPLINE) && !enableBones && useHWTransform;
-	if (doBezier || doSpline) {
-		if (!hasNormal) {
-			// Bad usage.
-			*errorString = "Invalid flags - tess requires normal.";
-			return false;
-		}
-		if (compat.texelFetch == nullptr) {
-			*errorString = "Tess not supported on this shader language version";
-			return false;
-		}
-	}
-	bool hasColorTess = id.Bit(VS_BIT_HAS_COLOR_TESS);
-	bool hasTexcoordTess = id.Bit(VS_BIT_HAS_TEXCOORD_TESS);
-	bool hasNormalTess = id.Bit(VS_BIT_HAS_NORMAL_TESS);
-	bool flipNormalTess = id.Bit(VS_BIT_NORM_REVERSE_TESS);
+	// Should we do the min/max discard in the shader and/or or use depth clamping?
+	// In both cases we need to just forward
+	const bool fsMinmaxDiscard = id.Bit(VS_BIT_FS_MINMAX_DISCARD);
+	const bool fsDepthClamp = id.Bit(VS_BIT_FS_DEPTH_CLAMP);
 
 	const char *shading = "";
 	if (compat.glslES30 || compat.shaderLanguage == GLSL_VULKAN)
 		shading = doFlatShading ? "flat " : "";
+
+	// The GE interpolates colors and fog linearly in screen space (GE probes exp54 and exp20-24; the
+	// software renderer does the same). Perspective-correct varyings give that when they carry value * w and w
+	// (v_fogdepth.y), which the fragment shader divides: both are linear in clip space, so it also holds where the
+	// GPU clips. Not at the near plane, where the GE gives the vertices clipping makes colors interpolated in clip
+	// space, so draws crossing it keep perspective-correct colors (w = 1). Only in the games flagged
+	// ScreenLinearColors: Spider-Man 3 has bogus colors on vertices far off screen and close to the camera
+	// (apparently from clipping them itself), which perspective correction pulls into view.
+	const bool screenLinearVaryings = gstate_c.Use(GPU_USE_SCREEN_LINEAR_COLOR);
+	const bool scaleByW = screenLinearVaryings && id.Bit(VS_BIT_SCREEN_LINEAR);
+	// Must match the fragment shader.
+	const char *colorPrecision = screenLinearVaryings ? "highp" : "lowp";
+	const char *fogType = screenLinearVaryings ? "vec2" : "float";
 
 	DoLightComputation doLight[4] = { LIGHT_OFF, LIGHT_OFF, LIGHT_OFF, LIGHT_OFF };
 	if (useHWTransform) {
@@ -229,30 +291,21 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		}
 	}
 
-	int numBoneWeights = 0;
-	int boneWeightScale = id.Bits(VS_BIT_WEIGHT_FMTSCALE, 2);
-	if (enableBones) {
-		numBoneWeights = 1 + id.Bits(VS_BIT_BONES, 3);
-	}
 	bool texCoordInVec3 = false;
 
-	bool vertexRangeCulling = id.Bit(VS_BIT_VERTEX_RANGE_CULLING) && !isModeThrough;
-	bool clipClampedDepth = !isModeThrough && gstate_c.Use(GPU_USE_DEPTH_CLAMP) && gstate_c.Use(GPU_USE_CLIP_DISTANCE);
-	const char *clipClampedDepthSuffix = "[0]";
-	const char *vertexRangeClipSuffix = clipClampedDepth ? "[1]" : "[0]";
+	const char *minZClipPlaneSuffix = "[0]";
+	const char *maxZClipPlaneSuffix = "[1]";
+	const char *zClipPlaneSuffix = "[2]";
+
+	const char *cullDistanceNearSuffix = "[0]";
+	const char *cullDistanceFarSuffix = "[1]";
 
 	if (compat.shaderLanguage == GLSL_VULKAN) {
 		WRITE(p, "\n");
 
-		WRITE(p, "layout (std140, set = 0, binding = %d) uniform baseVars {\n%s};\n", DRAW_BINDING_DYNUBO_BASE, ub_baseStr);
-		if (enableLighting || doShadeMapping)
+		WRITE(p, "layout (std140, set = 0, binding = %d) uniform baseVars {\n%s%s};\n", DRAW_BINDING_DYNUBO_BASE, ub_baseStr, gstate_c.Use(GPU_USE_VIRTUAL_REALITY) ? ub_vrStr : "");
+		if (enableLighting || doShadeMapping || readUnusedLights)
 			WRITE(p, "layout (std140, set = 0, binding = %d) uniform lightVars {\n%s};\n", DRAW_BINDING_DYNUBO_LIGHT, ub_vs_lightsStr);
-		if (enableBones)
-			WRITE(p, "layout (std140, set = 0, binding = %d) uniform boneVars {\n%s};\n", DRAW_BINDING_DYNUBO_BONE, ub_vs_bonesStr);
-
-		if (enableBones) {
-			WRITE(p, "%s", boneWeightDecl[numBoneWeights]);
-		}
 
 		if (useHWTransform)
 			WRITE(p, "layout (location = %d) in vec3 position;\n", (int)PspAttributeLocation::POSITION);
@@ -272,42 +325,50 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				WRITE(p, "layout (location = %d) in vec2 texcoord;\n", (int)PspAttributeLocation::TEXCOORD);
 			}
 		}
-		if (hasColor) {
+		if (hasColor || !useHWTransform) {
 			WRITE(p, "layout (location = %d) in vec4 color0;\n", (int)PspAttributeLocation::COLOR0);
 			if (lmode && !useHWTransform)  // only software transform supplies color1 as vertex data
 				WRITE(p, "layout (location = %d) in vec3 color1;\n", (int)PspAttributeLocation::COLOR1);
 		}
-
-		WRITE(p, "layout (location = 1) %sout lowp vec4 v_color0;\n", shading);
-		if (lmode) {
-			WRITE(p, "layout (location = 2) %sout lowp vec3 v_color1;\n", shading);
+		if (cpuLit) {
+			WRITE(p, "layout (location = %d) in vec4 cpulit0;\n", (int)PspAttributeLocation::CPU_LIT0);
+			WRITE(p, "layout (location = %d) in vec4 cpulit1;\n", (int)PspAttributeLocation::CPU_LIT1);
 		}
 
-		WRITE(p, "layout (location = 0) out highp vec3 v_texcoord;\n");
+		// Centroid keeps them inside the primitive on pixels it only partly covers with MSAA, so that
+		// textures aren't sampled from outside the UV range. Without MSAA, it's the same as center.
+		const char *colorQualifier = *shading ? shading : "centroid ";
+		WRITE(p, "layout (location = 1) %sout %s vec4 v_color0;\n", colorQualifier, colorPrecision);
+		if (lmode) {
+			WRITE(p, "layout (location = 2) %sout %s vec3 v_color1;\n", colorQualifier, colorPrecision);
+		}
 
-		WRITE(p, "layout (location = 3) out highp float v_fogdepth;\n");
+		WRITE(p, "layout (location = 0) centroid out highp vec3 v_texcoord;\n");
+
+		WRITE(p, "layout (location = 3) out highp %s v_fogdepth;\n", fogType);
+
+		if (fsMinmaxDiscard || fsDepthClamp) {
+			WRITE(p, "layout (location = 4) out highp vec2 v_zw;\n");
+		}
 
 		WRITE(p, "invariant gl_Position;\n");
 	} else if (compat.shaderLanguage == HLSL_D3D11) {
 		// Note: These two share some code after this hellishly large if/else.
 		WRITE(p, "cbuffer base : register(b0) {\n%s};\n", ub_baseStr);
 		WRITE(p, "cbuffer lights: register(b1) {\n%s};\n", ub_vs_lightsStr);
-		WRITE(p, "cbuffer bones : register(b2) {\n%s};\n", ub_vs_bonesStr);
 
 		// And the "varyings".
 		if (useHWTransform) {
-			WRITE(p, "struct VS_IN {                              \n");
-			if ((doSpline || doBezier) && compat.shaderLanguage == HLSL_D3D11) {
-				WRITE(p, "  uint instanceId : SV_InstanceID;\n");
-			}
-			if (enableBones) {
-				WRITE(p, "  %s", boneWeightAttrDeclHLSL[numBoneWeights]);
-			}
+			WRITE(p, "struct VS_IN {\n");
 			if (hasTexcoord) {
 				WRITE(p, "  vec2 texcoord : TEXCOORD0;\n");
 			}
-			if (hasColor) {
+			if (hasColor || !useHWTransform) {
 				WRITE(p, "  vec4 color0 : COLOR0;\n");
+			}
+			if (cpuLit) {
+				WRITE(p, "  vec4 cpulit0 : COLOR2;\n");
+				WRITE(p, "  vec4 cpulit1 : COLOR3;\n");
 			}
 			if (hasNormal) {
 				WRITE(p, "  vec3 normal : NORMAL;\n");
@@ -325,7 +386,7 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 					WRITE(p, "  vec2 texcoord : TEXCOORD0;\n");
 				}
 			}
-			if (hasColor) {
+			if (hasColor || !useHWTransform) {
 				WRITE(p, "  vec4 color0 : COLOR0;\n");
 			}
 			// only software transform supplies color1 as vertex data
@@ -338,46 +399,36 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 
 		WRITE(p, "struct VS_OUT {\n");
 		WRITE(p, "  vec3 v_texcoord : TEXCOORD0;\n");
-		const char *colorInterpolation = doFlatShading && compat.shaderLanguage == HLSL_D3D11 ? "nointerpolation " : "";
+		const char *colorInterpolation = (doFlatShading && compat.shaderLanguage == HLSL_D3D11) ? "nointerpolation " : "";
 		WRITE(p, "  %svec4 v_color0    : COLOR0;\n", colorInterpolation);
 		if (lmode) {
-			WRITE(p, "  vec3 v_color1    : COLOR1;\n");
+			WRITE(p, "  %svec3 v_color1    : COLOR1;\n", colorInterpolation);
 		}
 
-		WRITE(p, "  float v_fogdepth : TEXCOORD1;\n");
-		{
-			WRITE(p, "  vec4 gl_Position   : SV_Position;\n");
-			bool clipRange = vertexRangeCulling && gstate_c.Use(GPU_USE_CLIP_DISTANCE);
-			if (clipClampedDepth && clipRange) {
-				WRITE(p, "  float2 gl_ClipDistance : SV_ClipDistance;\n");
-				clipClampedDepthSuffix = ".x";
-				vertexRangeClipSuffix = ".y";
-			} else if (clipClampedDepth || clipRange) {
-				WRITE(p, "  float gl_ClipDistance : SV_ClipDistance;\n");
-				clipClampedDepthSuffix = "";
-				vertexRangeClipSuffix = "";
-			}
-			if (vertexRangeCulling && gstate_c.Use(GPU_USE_CULL_DISTANCE)) {
-				WRITE(p, "  float2 gl_CullDistance : SV_CullDistance0;\n");
-			}
+		WRITE(p, "  %s v_fogdepth : TEXCOORD1;\n", fogType);
+		if (fsMinmaxDiscard || fsDepthClamp) {
+			WRITE(p, "  highp vec2 v_zw : TEXCOORD2;\n");
+		}
+		// gl_Position must be last for D3D11.
+		WRITE(p, "  vec4 gl_Position   : SV_Position;\n");
+		if (clipMinMax && clipNearPlane) {
+			WRITE(p, "  float3 gl_ClipDistance : SV_ClipDistance;\n");
+		} else if (clipMinMax) {
+			WRITE(p, "  float2 gl_ClipDistance : SV_ClipDistance;\n");
+		} else if (clipNearPlane) {
+			_dbg_assert_(false);  // not an allowed combination
+		}
+		if (depthCullEnable) {
+			WRITE(p, "  float2 gl_CullDistance : SV_CullDistance0;\n");
 		}
 		WRITE(p, "};\n");
 	} else {
-		if (enableBones) {
-			const char * const * boneWeightDecl = boneWeightAttrDecl;
-			if (!strcmp(compat.attribute, "in")) {
-				boneWeightDecl = boneWeightInDecl;
-			}
-			WRITE(p, "%s", boneWeightDecl[numBoneWeights]);
-			*attrMask |= 1 << ATTR_W1;
-			if (numBoneWeights >= 5)
-				*attrMask |= 1 << ATTR_W2;
-		}
+		// Non-Vulkan GLSL
 
 		if (useHWTransform)
 			WRITE(p, "%s vec3 position;\n", compat.attribute);
 		else
-			WRITE(p, "%s vec4 position;\n", compat.attribute);  // need to pass the fog coord in w
+			WRITE(p, "%s vec4 position;\n", compat.attribute);  // XYZW clip space coordinate.
 		*attrMask |= 1 << ATTR_POSITION;
 
 		if (useHWTransform && hasNormal) {
@@ -399,7 +450,7 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 			*attrMask |= 1 << ATTR_TEXCOORD;
 		}
 
-		if (hasColor) {
+		if (hasColor || !useHWTransform) {
 			WRITE(p, "%s lowp vec4 color0;\n", compat.attribute);
 			*attrMask |= 1 << ATTR_COLOR0;
 			if (lmode && !useHWTransform) { // only software transform supplies color1 as vertex data
@@ -407,21 +458,31 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				*attrMask |= 1 << ATTR_COLOR1;
 			}
 		}
+		if (cpuLit) {
+			WRITE(p, "%s lowp vec4 cpulit0;\n", compat.attribute);
+			WRITE(p, "%s lowp vec4 cpulit1;\n", compat.attribute);
+			*attrMask |= (1 << ATTR_CPU_LIT0) | (1 << ATTR_CPU_LIT1);
+		}
 
-		if (isModeThrough) {
-			WRITE(p, "uniform mat4 u_proj_through;\n");
-			*uniformMask |= DIRTY_PROJTHROUGHMATRIX;
-		} else if (useHWTransform) {
-			if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
-				WRITE(p, "uniform mat4 u_proj_lens;\n");
-			}
-			WRITE(p, "uniform mat4 u_proj;\n");
-			*uniformMask |= DIRTY_PROJMATRIX;
+		WRITE(p, "uniform vec4 u_xywh;\n");
+		WRITE(p, "uniform float u_NaN;\n");
+		*uniformMask |= DIRTY_FRAMEBUFFER_DIM;
+
+		// highp to match the fragment shader's (see there).
+		WRITE(p, "uniform highp vec2 u_minZmaxZ;\n");
+		*uniformMask |= DIRTY_RASTER_OFFSET;  // this flag is shared with raster offset.
+
+		if (!isModeThrough) {
+			WRITE(p, "uniform vec2 u_rasterOffset;\n");
+			*uniformMask |= DIRTY_RASTER_OFFSET;
 		}
 
 		if (useHWTransform) {
-			// When transforming by hardware, we need a great deal more uniforms...
-			// TODO: Use 4x3 matrices where possible. Though probably doesn't matter much.
+			WRITE(p, "uniform vec3 u_vpScale;\n");
+			WRITE(p, "uniform vec3 u_vpOffset;\n");
+			WRITE(p, "uniform mat4 u_proj;\n");
+			*uniformMask |= DIRTY_VIEWPORT_UNIFORMS | DIRTY_PROJMATRIX;
+			// TODO: Use 4x3 matrices where possible (world and view and maybe tex, not proj).
 			WRITE(p, "uniform mat4 u_world;\n");
 			WRITE(p, "uniform mat4 u_view;\n");
 			*uniformMask |= DIRTY_WORLDMATRIX | DIRTY_VIEWMATRIX;
@@ -429,16 +490,10 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				WRITE(p, "uniform mediump mat4 u_texmtx;\n");
 				*uniformMask |= DIRTY_TEXMATRIX;
 			}
-			if (enableBones) {
-				for (int i = 0; i < numBoneWeights; i++) {
-					WRITE(p, "uniform mat4 u_bone%i;\n", i);
-					*uniformMask |= DIRTY_BONEMATRIX0 << i;
-				}
-			}
 			WRITE(p, "uniform vec4 u_uvscaleoffset;\n");
 			*uniformMask |= DIRTY_UVSCALEOFFSET;
 
-			if (lightUberShader) {
+			if (lightUberShader || shadeUberShader) {
 				p.C("uniform uint u_lightControl;\n");
 				*uniformMask |= DIRTY_LIGHT_CONTROL;
 			}
@@ -479,216 +534,69 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				WRITE(p, "uniform lowp vec3 u_matemissive;\n");
 				*uniformMask |= DIRTY_MATSPECULAR | DIRTY_MATEMISSIVE;
 			}
-		} else {
-			WRITE(p, "uniform lowp float u_rotation;\n");
 		}
 
-		if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
-			WRITE(p, "uniform lowp float u_scaleX;\n");
-			WRITE(p, "uniform lowp float u_scaleY;\n");
-		}
-
-		if (useHWTransform || !hasColor) {
+		if (useHWTransform) {
 			WRITE(p, "uniform lowp vec4 u_matambientalpha;\n");  // matambient + matalpha
 			*uniformMask |= DIRTY_MATAMBIENTALPHA;
 		}
 		WRITE(p, "uniform highp vec2 u_fogcoef;\n");
 		*uniformMask |= DIRTY_FOGCOEF;
+		// Waktu (detik) untuk efek animasi. Diupdate tiap frame dari ShaderManagerGLES (bukan lewat uniformMask).
+		WRITE(p, "uniform highp float u_time;\n");
 
-		if (!isModeThrough) {
-			WRITE(p, "uniform highp vec4 u_depthRange;\n");
-			WRITE(p, "uniform highp vec4 u_cullRangeMin;\n");
-			WRITE(p, "uniform highp vec4 u_cullRangeMax;\n");
-			*uniformMask |= DIRTY_DEPTHRANGE | DIRTY_CULLRANGE;
-		}
-
-		WRITE(p, "%s%s lowp vec4 v_color0;\n", shading, compat.varying_vs);
+		WRITE(p, "%s%s %s vec4 v_color0;\n", shading, compat.varying_vs, colorPrecision);
 		if (lmode) {
-			WRITE(p, "%s%s lowp vec3 v_color1;\n", shading, compat.varying_vs);
+			WRITE(p, "%s%s %s vec3 v_color1;\n", shading, compat.varying_vs, colorPrecision);
 		}
 
 		WRITE(p, "%s %s vec3 v_texcoord;\n", compat.varying_vs, highpTexcoord ? "highp" : "mediump");
 
 		// See the fragment shader generator
-		if (highpFog) {
-			WRITE(p, "%s highp float v_fogdepth;\n", compat.varying_vs);
+		if (highpFog || screenLinearVaryings) {
+			WRITE(p, "%s highp %s v_fogdepth;\n", compat.varying_vs, fogType);
 		} else {
 			WRITE(p, "%s mediump float v_fogdepth;\n", compat.varying_vs);
 		}
-	}
 
-	// See comment above this function (GenerateVertexShader).
-	if (!isModeThrough && gstate_c.Use(GPU_ROUND_DEPTH_TO_16BIT)) {
-		// Apply the projection and viewport to get the Z buffer value, floor to integer, undo the viewport and projection.
-		WRITE(p, "\nvec4 depthRoundZVP(vec4 v) {\n");
-		WRITE(p, "  float z = v.z / v.w;\n");
-		WRITE(p, "  z = z * u_depthRange.x + u_depthRange.y;\n");
-		WRITE(p, "  z = floor(z);\n");
-		WRITE(p, "  z = (z - u_depthRange.y) / u_depthRange.x;\n");
-		WRITE(p, "  return vec4(v.x, v.y, z * v.w, v.w);\n");
-		WRITE(p, "}\n\n");
-	}
-
-	// Hardware tessellation
-	if (doBezier || doSpline) {
-		*uniformMask |= DIRTY_BEZIERSPLINE;
-
-		if (compat.shaderLanguage == GLSL_VULKAN) {
-			WRITE(p, "struct TessData {\n");
-			WRITE(p, "  vec4 pos;\n");
-			WRITE(p, "  vec4 tex;\n");
-			WRITE(p, "  vec4 col;\n");
-			WRITE(p, "};\n");
-			WRITE(p, "layout (std430, set = 0, binding = %d) readonly buffer s_tess_data {\n", DRAW_BINDING_TESS_STORAGE_BUF);
-			WRITE(p, "  TessData tess_data[];\n");
-			WRITE(p, "};\n");
-
-			WRITE(p, "struct TessWeight {\n");
-			WRITE(p, "  vec4 basis;\n");
-			WRITE(p, "  vec4 deriv;\n");
-			WRITE(p, "};\n");
-			WRITE(p, "layout (std430, set = 0, binding = %d) readonly buffer s_tess_weights_u {\n", DRAW_BINDING_TESS_STORAGE_BUF_WU);
-			WRITE(p, "  TessWeight tess_weights_u[];\n");
-			WRITE(p, "};\n");
-			WRITE(p, "layout (std430, set = 0, binding = %d) readonly buffer s_tess_weights_v {\n", DRAW_BINDING_TESS_STORAGE_BUF_WV);
-			WRITE(p, "  TessWeight tess_weights_v[];\n");
-			WRITE(p, "};\n");
-		} else if (ShaderLanguageIsOpenGL(compat.shaderLanguage)) {
-			WRITE(p, "uniform sampler2D u_tess_points;\n"); // Control Points
-			WRITE(p, "uniform sampler2D u_tess_weights_u;\n");
-			WRITE(p, "uniform sampler2D u_tess_weights_v;\n");
-
-			WRITE(p, "uniform int u_spline_counts;\n");
-		} else if (compat.shaderLanguage == HLSL_D3D11) {
-			WRITE(p, "struct TessData {\n");
-			WRITE(p, "  vec3 pos; float pad1;\n");
-			WRITE(p, "  vec2 tex; vec2 pad2;\n");
-			WRITE(p, "  vec4 col;\n");
-			WRITE(p, "};\n");
-			WRITE(p, "StructuredBuffer<TessData> tess_data : register(t0);\n");
-
-			WRITE(p, "struct TessWeight {\n");
-			WRITE(p, "  vec4 basis;\n");
-			WRITE(p, "  vec4 deriv;\n");
-			WRITE(p, "};\n");
-			WRITE(p, "StructuredBuffer<TessWeight> tess_weights_u : register(t1);\n");
-			WRITE(p, "StructuredBuffer<TessWeight> tess_weights_v : register(t2);\n");
+		if (fsMinmaxDiscard || fsDepthClamp) {
+			WRITE(p, "%s highp vec2 v_zw;\n", compat.varying_vs);
 		}
 
-		const char *init[3] = { "0.0, 0.0", "0.0, 0.0, 0.0", "0.0, 0.0, 0.0, 0.0" };
-		for (int i = 2; i <= 4; i++) {
-			// Define 3 types vec2, vec3, vec4
-			WRITE(p, "vec%d tess_sample(in vec%d points[16], mat4 weights) {\n", i, i);
-			WRITE(p, "  vec%d pos = vec%d(%s);\n", i, i, init[i - 2]);
-			for (int v = 0; v < 4; ++v) {
-				for (int u = 0; u < 4; ++u) {
-					WRITE(p, "  pos += weights[%i][%i] * points[%i];\n", v, u, v * 4 + u);
-				}
-			}
-			WRITE(p, "  return pos;\n");
-			WRITE(p, "}\n");
+		// Varying bebas v_1..v_4 (highp vec4). Default 0 dan tidak mengubah render apa pun.
+		// Isi dan pakai sesukamu dengan mengedit dump vs_*.glsl dan fs_*.glsl secara manual
+		// (misalnya v_1 = vec4(worldnormal, 1.0) sebagai flag, v_2 = vec4(worldpos, 0.0), dst).
+		WRITE(p, "%s highp vec4 v_1;\n", compat.varying_vs);
+		WRITE(p, "%s highp vec4 v_2;\n", compat.varying_vs);
+		WRITE(p, "%s highp vec4 v_3;\n", compat.varying_vs);
+		WRITE(p, "%s highp vec4 v_4;\n", compat.varying_vs);
+		if (useFlagVarying) {
+			// Urutan qualifier harus: flat out <precision> int. Precision sama dengan di FS.
+			WRITE(p, "flat %s mediump int flag;\n", compat.varying_vs);
 		}
-
-		if (ShaderLanguageIsOpenGL(compat.shaderLanguage) && compat.glslVersionNumber < 130) { // For glsl version 1.10
-			WRITE(p, "mat4 outerProduct(vec4 u, vec4 v) {\n");
-			WRITE(p, "  return mat4(u * v[0], u * v[1], u * v[2], u * v[3]);\n");
-			WRITE(p, "}\n");
-		} else if (compat.shaderLanguage == HLSL_D3D11) {
-			WRITE(p, "mat4 outerProduct(vec4 u, vec4 v) {\n");
-			WRITE(p, "  return mul((float4x1)v, (float1x4)u);\n");
-			WRITE(p, "}\n");
-		}
-
-		WRITE(p, "struct Tess {\n");
-		WRITE(p, "  vec3 pos;\n");
-		WRITE(p, "  vec2 tex;\n");
-		WRITE(p, "  vec4 col;\n");
-		if (hasNormalTess)
-			WRITE(p, "  vec3 nrm;\n");
-		WRITE(p, "};\n");
-
-		if (compat.shaderLanguage == HLSL_D3D11) {
-			WRITE(p, "void tessellate(in VS_IN In, out Tess tess) {\n");
-			WRITE(p, "  vec3 position = In.position;\n");
-			WRITE(p, "  vec3 normal = In.normal;\n");
-		} else {
-			WRITE(p, "void tessellate(out Tess tess) {\n");
-		}
-		WRITE(p, "  ivec2 point_pos = ivec2(position.z, normal.z)%s;\n", doBezier ? " * 3" : "");
-		WRITE(p, "  ivec2 weight_idx = ivec2(position.xy);\n");
-
-		// Load 4x4 control points
-		WRITE(p, "  vec3 _pos[16];\n");
-		WRITE(p, "  vec2 _tex[16];\n");
-		WRITE(p, "  vec4 _col[16];\n");
-		if (compat.coefsFromBuffers) {
-			WRITE(p, "  int index;\n");
-			for (int i = 0; i < 4; i++) {
-				for (int j = 0; j < 4; j++) {
-					WRITE(p, "  index = (%i + point_pos.y) * int(u_spline_counts) + (%i + point_pos.x);\n", i, j);
-					WRITE(p, "  _pos[%i] = tess_data[index].pos.xyz;\n", i * 4 + j);
-					if (hasTexcoordTess)
-						WRITE(p, "  _tex[%i] = tess_data[index].tex.xy;\n", i * 4 + j);
-					if (hasColorTess)
-						WRITE(p, "  _col[%i] = tess_data[index].col;\n", i * 4 + j);
-				}
-			}
-
-			// Basis polynomials as weight coefficients
-			WRITE(p, "  vec4 basis_u = tess_weights_u[weight_idx.x].basis;\n");
-			WRITE(p, "  vec4 basis_v = tess_weights_v[weight_idx.y].basis;\n");
-			WRITE(p, "  mat4 basis = outerProduct(basis_u, basis_v);\n");
-		} else {
-			WRITE(p, "  int index_u, index_v;\n");
-			for (int i = 0; i < 4; i++) {
-				for (int j = 0; j < 4; j++) {
-					WRITE(p, "  index_u = (%i + point_pos.x);\n", j);
-					WRITE(p, "  index_v = (%i + point_pos.y);\n", i);
-					WRITE(p, "  _pos[%i] = %s(u_tess_points, ivec2(index_u, index_v), 0).xyz;\n", i * 4 + j, compat.texelFetch);
-					if (hasTexcoordTess)
-						WRITE(p, "  _tex[%i] = %s(u_tess_points, ivec2(index_u + u_spline_counts, index_v), 0).xy;\n", i * 4 + j, compat.texelFetch);
-					if (hasColorTess)
-						WRITE(p, "  _col[%i] = %s(u_tess_points, ivec2(index_u + u_spline_counts * 2, index_v), 0).rgba;\n", i * 4 + j, compat.texelFetch);
-				}
-			}
-
-			// Basis polynomials as weight coefficients
-			WRITE(p, "  vec4 basis_u = %s(u_tess_weights_u, %s, 0);\n", compat.texelFetch, "ivec2(weight_idx.x * 2, 0)");
-			WRITE(p, "  vec4 basis_v = %s(u_tess_weights_v, %s, 0);\n", compat.texelFetch, "ivec2(weight_idx.y * 2, 0)");
-			WRITE(p, "  mat4 basis = outerProduct(basis_u, basis_v);\n");
-		}
-
-		// Tessellate
-		WRITE(p, "  tess.pos = tess_sample(_pos, basis);\n");
-		if (hasTexcoordTess)
-			WRITE(p, "  tess.tex = tess_sample(_tex, basis);\n");
-		else
-			WRITE(p, "  tess.tex = normal.xy;\n");
-		if (hasColorTess)
-			WRITE(p, "  tess.col = tess_sample(_col, basis);\n");
-		else
-			WRITE(p, "  tess.col = u_matambientalpha;\n");
-		if (hasNormalTess) {
-			if (compat.coefsFromBuffers) {
-				// Derivatives as weight coefficients
-				WRITE(p, "  vec4 deriv_u = tess_weights_u[weight_idx.x].deriv;\n");
-				WRITE(p, "  vec4 deriv_v = tess_weights_v[weight_idx.y].deriv;\n");
-			} else {
-				// Derivatives as weight coefficients
-				WRITE(p, "  vec4 deriv_u = %s(u_tess_weights_u, %s, 0);\n", compat.texelFetch, "ivec2(weight_idx.x * 2 + 1, 0)");
-				WRITE(p, "  vec4 deriv_v = %s(u_tess_weights_v, %s, 0);\n", compat.texelFetch, "ivec2(weight_idx.y * 2 + 1, 0)");
-			}
-
-			WRITE(p, "  vec3 du = tess_sample(_pos, outerProduct(deriv_u, basis_v));\n");
-			WRITE(p, "  vec3 dv = tess_sample(_pos, outerProduct(basis_u, deriv_v));\n");
-			WRITE(p, "  tess.nrm = normalize(cross(du, dv));\n");
-		}
-		WRITE(p, "}\n");
 	}
 
 	if (useHWTransform) {
 		WRITE(p, "vec3 normalizeOr001(vec3 v) {\n");
-		WRITE(p, "   return length(v) == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(v);\n");
+		WRITE(p, "   float len2 = dot(v, v);\n");
+		WRITE(p, "   return len2 == 0.0 ? vec3(0.0, 0.0, 1.0) : (v * inversesqrt(len2));\n");
+		WRITE(p, "}\n");
+		WRITE(p, "vec3 normalizeOr000(vec3 v) {\n");
+		WRITE(p, "   float len2 = dot(v, v);\n");
+		WRITE(p, "   return len2 == 0.0 ? splat3(0.0) : (v * inversesqrt(len2));\n");
+		WRITE(p, "}\n");
+		// The GE's pow for lighting: 1 for e <= 0, else 0 for x <= 0. Otherwise exp2(e * log2(x)) with
+		// log2 and exp2 each a straight line between powers of two, which is what reading a float's
+		// bits as an integer gives: exponent plus mantissa, scaled by 2^23. Without integers, a true
+		// pow is close enough.
+		WRITE(p, "float pspPow(float x, float e) {\n");
+		if (compat.bitwiseOps) {
+			// 1065353216 is 1.0's bits. Not written in hex: HLSL makes 0x3F800000 a uint, and the subtraction wraps.
+			WRITE(p, "   float t = max(e, 0.0) * float(floatBitsToInt(max(x, 1e-30)) - 1065353216) + 1065353216.0;\n");
+			WRITE(p, "   return x > 0.0 || e <= 0.0 ? intBitsToFloat(int(max(t, 0.0))) : 0.0;\n");
+		} else {
+			WRITE(p, "   return e <= 0.0 ? 1.0 : pow(max(x, 0.0), e);\n");
+		}
 		WRITE(p, "}\n");
 	}
 
@@ -704,11 +612,15 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				WRITE(p, "  vec2 texcoord = In.texcoord;\n");
 			}
 		}
-		if (hasColor) {
+		if (hasColor || !useHWTransform) {
 			WRITE(p, "  vec4 color0 = In.color0;\n");
 			if (lmode && !useHWTransform) {
 				WRITE(p, "  vec3 color1 = In.color1;\n");
 			}
+		}
+		if (cpuLit) {
+			WRITE(p, "  vec4 cpulit0 = In.cpulit0;\n");
+			WRITE(p, "  vec4 cpulit1 = In.cpulit1;\n");
 		}
 		if (hasNormal) {
 			WRITE(p, "  vec3 normal = In.normal;\n");
@@ -721,10 +633,9 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		if (!useHWTransform) {
 			WRITE(p, "  float fog = In.fog;\n");
 		}
-		if (enableBones) {
-			WRITE(p, "%s", boneWeightAttrInitHLSL[numBoneWeights]);
-		}
 	}
+
+	WRITE(p, "  bool zClipped = false;\n");
 
 	if (!useHWTransform) {
 		// Simple pass-through of vertex data to fragment shader
@@ -733,110 +644,76 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		} else {
 			WRITE(p, "  %sv_texcoord = vec3(texcoord, 1.0);\n", compat.vsOutPrefix);
 		}
-		if (hasColor) {
-			WRITE(p, "  %sv_color0 = color0;\n", compat.vsOutPrefix);
-			if (lmode) {
-				WRITE(p, "  %sv_color1 = color1;\n", compat.vsOutPrefix);
-			}
-		} else {
-			WRITE(p, "  %sv_color0 = u_matambientalpha;\n", compat.vsOutPrefix);
-			if (lmode) {
-				WRITE(p, "  %sv_color1 = splat3(0.0);\n", compat.vsOutPrefix);
+		WRITE(p, "  %sv_color0 = color0;\n", compat.vsOutPrefix);
+		if (lmode) {
+			WRITE(p, "  %sv_color1 = color1;\n", compat.vsOutPrefix);
+		}
+		WRITE(p, "  %sv_fogdepth = %s;\n", compat.vsOutPrefix, screenLinearVaryings ? "vec2(fog, 1.0)" : "fog");
+		if (ShaderLanguageIsOpenGL(compat.shaderLanguage)) {
+			WRITE(p, "  %sv_1 = vec4(0.0);\n", compat.vsOutPrefix);
+			WRITE(p, "  %sv_2 = vec4(0.0);\n", compat.vsOutPrefix);
+			WRITE(p, "  %sv_3 = vec4(0.0);\n", compat.vsOutPrefix);
+			WRITE(p, "  %sv_4 = vec4(0.0);\n", compat.vsOutPrefix);
+			if (useFlagVarying) {
+				WRITE(p, "  %sflag = %d;\n", compat.vsOutPrefix, vsFlag);
 			}
 		}
-		WRITE(p, "  %sv_fogdepth = fog;\n", compat.vsOutPrefix);
-		if (isModeThrough)	{
-			// The proj_through matrix already has the rotation, if needed.
-			WRITE(p, "  vec4 outPos = mul(u_proj_through, vec4(position.xyz, 1.0));\n");
-		} else {
-			if (compat.shaderLanguage == GLSL_VULKAN) {
-				// Apply rotation from the uniform.
-				WRITE(p, "  mat2 displayRotation = mat2(\n");
-				WRITE(p, "    u_rotation == 0.0 ? 1.0 : (u_rotation == 2.0 ? -1.0 : 0.0), u_rotation == 1.0 ? 1.0 : (u_rotation == 3.0 ? -1.0 : 0.0),\n");
-				WRITE(p, "    u_rotation == 3.0 ? 1.0 : (u_rotation == 1.0 ? -1.0 : 0.0), u_rotation == 0.0 ? 1.0 : (u_rotation == 2.0 ? -1.0 : 0.0)\n");
-				WRITE(p, "  );\n");
 
-				WRITE(p, "  vec4 pos = position;\n");
-				WRITE(p, "  pos.xy = mul(displayRotation, pos.xy);\n");
-			} else {
-				WRITE(p, "  vec4 pos = position;\n");
-			}
+		// If non-through, the viewport has already been applied here.
+		WRITE(p, "  vec4 outPos = position;\n");
 
-			// The viewport is used in this case, so need to compensate for that.
-			if (gstate_c.Use(GPU_ROUND_DEPTH_TO_16BIT)) {
-				WRITE(p, "  vec4 outPos = depthRoundZVP(pos);\n");
-			} else {
-				WRITE(p, "  vec4 outPos = pos;\n");
-			}
+		if (fsMinmaxDiscard) {
+			WRITE(p, "  %sv_zw = vec2(outPos.z * outPos.w, outPos.w);\n", compat.vsOutPrefix);
 		}
 	} else {
-		// Step 1: World Transform / Skinning
-		if (!enableBones) {
-			if (doBezier || doSpline) {
-				// Hardware tessellation
-				WRITE(p, "  Tess tess;\n");
-				if (compat.shaderLanguage == HLSL_D3D11) {
-					WRITE(p, "  tessellate(In, tess);\n");
-				} else {
-					WRITE(p, "  tessellate(tess);\n");
-				}
-
-				WRITE(p, "  vec3 worldpos = mul(vec4(tess.pos.xyz, 1.0), u_world).xyz;\n");
-				if (hasNormalTess) {
-					WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(%stess.nrm, 0.0), u_world).xyz);\n", flipNormalTess ? "-" : "");
-				} else {
-					WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(0.0, 0.0, %s1.0, 0.0), u_world).xyz);\n", flipNormalTess ? "-" : "");
-				}
-			} else {
-				// No skinning, just standard T&L.
-				WRITE(p, "  vec3 worldpos = mul(vec4(position, 1.0), u_world).xyz;\n");
-				if (hasNormal)
-					WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(%snormal, 0.0), u_world).xyz);\n", flipNormal ? "-" : "");
-				else
-					WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(0.0, 0.0, %s1.0, 0.0), u_world).xyz);\n", flipNormal ? "-" : "");
-			}
+		// Step 1: World Transform (bones/skinning is now always handled in decode)
+		WRITE(p, "  vec3 worldpos = mul(vec4(position, 1.0), u_world).xyz;\n");
+		if (hasNormal) {
+			WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(%snormal, 0.0), u_world).xyz);\n", flipNormal ? "-" : "");
 		} else {
-			static const char * const rescale[4] = {"", " * 1.9921875", " * 1.999969482421875", ""}; // 2*127.5f/128.f, 2*32767.5f/32768.f, 1.0f};
-			const char *factor = rescale[boneWeightScale];
-
-			static const char * const boneWeightAttr[8] = {
-				"w1.x", "w1.y", "w1.z", "w1.w",
-				"w2.x", "w2.y", "w2.z", "w2.w",
-			};
-
-			const char *boneMatrix = compat.forceMatrix4x4 ? "mat4" : "mat3x4";
-
-			// Uncomment this to screw up bone shaders to check the vertex shader software fallback
-			// WRITE(p, "THIS SHOULD ERROR! #error");
-			if (numBoneWeights == 1 && ShaderLanguageIsOpenGL(compat.shaderLanguage))
-				WRITE(p, "  %s skinMatrix = mul(w1, u_bone0)", boneMatrix);
-			else
-				WRITE(p, "  %s skinMatrix = mul(w1.x, u_bone0)", boneMatrix);
-			for (int i = 1; i < numBoneWeights; i++) {
-				const char *weightAttr = boneWeightAttr[i];
-				// workaround for "cant do .x of scalar" issue.
-				if (ShaderLanguageIsOpenGL(compat.shaderLanguage)) {
-					if (numBoneWeights == 1 && i == 0) weightAttr = "w1";
-					if (numBoneWeights == 5 && i == 4) weightAttr = "w2";
-				}
-				WRITE(p, " + mul(%s, u_bone%i)", weightAttr, i);
-			}
-
-			WRITE(p, ";\n");
-
-			WRITE(p, "  vec3 skinnedpos = mul(vec4(position, 1.0), skinMatrix).xyz%s;\n", factor);
-			WRITE(p, "  vec3 worldpos = mul(vec4(skinnedpos, 1.0), u_world).xyz;\n");
-
-			if (hasNormal) {
-				WRITE(p, "  mediump vec3 skinnednormal = mul(vec4(%snormal, 0.0), skinMatrix).xyz%s;\n", flipNormal ? "-" : "", factor);
+			WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(0.0, 0.0, %s1.0, 0.0), u_world).xyz);\n", flipNormal ? "-" : "");
+		}
+		if (enableLighting || doShadeMapping) {
+			// The viewer is at infinity along view space +z: in world space, the view matrix's third column.
+			if (compat.shaderLanguage == HLSL_D3D11) {
+				WRITE(p, "  mediump vec3 viewDir = normalizeOr001(vec3(u_view[0].z, u_view[1].z, u_view[2].z));\n");
 			} else {
-				WRITE(p, "  mediump vec3 skinnednormal = mul(vec4(0.0, 0.0, %s1.0, 0.0), skinMatrix).xyz%s;\n", flipNormal ? "-" : "", factor);
+				WRITE(p, "  mediump vec3 viewDir = normalizeOr001(u_view[2].xyz);\n");
 			}
-			WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(skinnednormal, 0.0), u_world).xyz);\n");
 		}
 
-		WRITE(p, "  vec4 viewPos = vec4(mul(vec4(worldpos, 1.0), u_view).xyz, 1.0);\n");
-		if (useSimpleStereo) {
+		if (useSimpleStereo && gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
+			// Each eye's view comes from the headset (multiview, Vulkan).
+			WRITE(p, "  vec4 viewPos = vec4(mul(vec4(worldpos, 1.0), gl_ViewIndex == 0 ? u_view : u_viewR).xyz, 1.0);\n");
+		} else {
+			WRITE(p, "  vec4 viewPos = vec4(mul(vec4(worldpos, 1.0), u_view).xyz, 1.0);\n");
+		}
+		if (ShaderLanguageIsOpenGL(compat.shaderLanguage)) {
+			// Normal khusus efek (TERPISAH dari worldnormal yang dipakai lighting PSP, jadi emulasi
+			// lighting tidak berubah). Bedanya dengan worldnormal:
+			//  - presisi highp (worldnormal mediump -> di Mali/Adreno bisa dihitung fp16)
+			//  - pakai normal matrix yang benar (cofactor dari u_world), jadi tetap akurat
+			//    walau world matrix punya non-uniform scale / mirror
+			// Tanpa normal di vertex (DUNIA, flag 2): normal dihitung per-pixel di FS (getFxNormal).
+			WRITE(p, "  highp vec3 fxRawN = %s;\n", hasNormal ? (flipNormal ? "-normal" : "normal") : (flipNormal ? "vec3(0.0, 0.0, -1.0)" : "vec3(0.0, 0.0, 1.0)"));
+			WRITE(p, "  highp mat3 fxW = mat3(u_world);\n");
+			WRITE(p, "  highp mat3 fxNM = mat3(cross(fxW[1], fxW[2]), cross(fxW[2], fxW[0]), cross(fxW[0], fxW[1]));\n");
+			WRITE(p, "  highp vec3 fxNormal = normalizeOr001(fxNM * fxRawN);\n");
+			WRITE(p, "  if (dot(fxW[0], fxNM[0]) < 0.0) fxNormal = -fxNormal;\n");  // koreksi tanda kalau matrix ter-mirror
+			// v_1 = normal VIEW-SPACE (xyz, w = 0): dunia -> view dengan u_view, jadi efek ikut kamera
+			//       (normal dunia tidak berubah saat kamera bergerak, normal view-space berubah).
+			// v_2 = posisi dunia
+			// v_3 = posisi view-space (untuk normal turunan di FS dan arah ke kamera)
+			// v_4 = (normal world-space, 1.0 jika draw punya normal asli else 0.0), dipakai lighting x di FS
+			WRITE(p, "  %sv_1 = vec4(normalizeOr001(mul(vec4(fxNormal, 0.0), u_view).xyz), 0.0);\n", compat.vsOutPrefix);
+			WRITE(p, "  %sv_2 = vec4(worldpos, 1.0);\n", compat.vsOutPrefix);
+			WRITE(p, "  %sv_3 = vec4(viewPos.xyz, 1.0);\n", compat.vsOutPrefix);
+			WRITE(p, "  %sv_4 = vec4(fxNormal, %s);\n", compat.vsOutPrefix, hasNormal ? "1.0" : "0.0");
+			if (useFlagVarying) {
+				WRITE(p, "  %sflag = %d;\n", compat.vsOutPrefix, vsFlag);
+			}
+		}
+		if (useSimpleStereo && !gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
 			float ipd = 0.065f;
 			float scale = 1.0f;
 			if (PSP_CoreParameter().compat.vrCompat().UnitsPerMeter > 0) {
@@ -846,30 +723,53 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		}
 
 		// Final view and projection transforms.
-		if (gstate_c.Use(GPU_ROUND_DEPTH_TO_16BIT)) {
-			if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
-				WRITE(p, "  vec4 outPos = depthRoundZVP(mul(u_proj_lens, viewPos));\n");
-				WRITE(p, "  vec4 orgPos = depthRoundZVP(mul(u_proj, viewPos));\n");
-			} else {
-				WRITE(p, "  vec4 outPos = depthRoundZVP(mul(u_proj, viewPos));\n");
-			}
+		if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
+			WRITE(p, "  vec4 outPos = mul(u_proj_lens, viewPos);\n");
+			WRITE(p, "  vec4 orgPos = mul(u_proj, viewPos);\n");
+			// Preserve game depth before clipping and viewport conversion. The VR lens
+			// changes XY, but depth must still agree with through-mode draws and clears,
+			// and go through the viewport's Z scale (often negative on the PSP).
+			WRITE(p, "  outPos.z = orgPos.z * (outPos.w / orgPos.w);\n");
 		} else {
-			if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
-				WRITE(p, "  vec4 outPos = mul(u_proj_lens, viewPos);\n");
-				WRITE(p, "  vec4 orgPos = mul(u_proj, viewPos);\n");
-			} else {
-				WRITE(p, "  vec4 outPos = mul(u_proj, viewPos);\n");
-			}
+			WRITE(p, "  vec4 outPos = mul(u_proj, viewPos);\n");
+		}
+
+		// We're in clip space, so here we check for clipping. We check if the actual hardware will clip.
+		// If so, we skip the "range culling" (x and y out-of-bounds checks) since they wouldn't have happened, most likely.
+		// NOTE: There are some games that depend on clipping already having been done when checking the range culling.
+		// We can't handle that here, we use the software transform pipeline for that.
+		WRITE(p, "  if (outPos.z < -outPos.w) {\n");
+		WRITE(p, "    zClipped = true;\n");
+		WRITE(p, "  }\n");
+		if (fsDepthClamp) {
+			// For the rasterizer's Z below: 0 at the near plane, so it still clips there, and past W only beyond
+			// 65535 * W, so nothing else is clipped. The fragment shader writes the real depth.
+			WRITE(p, "  float nearPlaneZ = (outPos.z + outPos.w) * (1.0 / 65536.0);\n");
+		}
+		// Then we actually add the clip plane.
+		if (clipNearPlane) {
+			WRITE(p, "  %sgl_ClipDistance%s = outPos.z + outPos.w;\n", compat.vsOutPrefix, zClipPlaneSuffix);
+		}
+
+		if (depthCullEnable) {
+			// Before the viewport, discard any primitives that are fully outside the clipping volume in Z.
+			// NOTE: We add a small offset to the clip distance to allow hex 0x3F8000XX (up to 1.0000304) where XX are arbitrary.
+			WRITE(p, "  %sgl_CullDistance%s = outPos.z + outPos.w + 0.0000304 / outPos.w;\n", compat.vsOutPrefix, cullDistanceNearSuffix);
+			WRITE(p, "  %sgl_CullDistance%s = outPos.w - outPos.z + 0.0000304 / outPos.w;\n", compat.vsOutPrefix, cullDistanceFarSuffix);
+		}
+
+		// Perform the perspective projection and viewport transform. (We'll have to undo the division before passing the coordinate along).
+		// In software transform mode, this is performed in on the CPU.
+		WRITE(p, "  float recip = 1.0 / outPos.w;\n");
+		WRITE(p, "  outPos.xyz = (outPos.xyz * u_vpScale.xyz) * recip + u_vpOffset.xyz;\n");
+
+		if (fsMinmaxDiscard) {
+			WRITE(p, "  %sv_zw = vec2(outPos.z * outPos.w, outPos.w);\n", compat.vsOutPrefix);
 		}
 
 		// TODO: Declare variables for dots for shade mapping if needed.
 
 		const char *srcCol = "color0";
-		if (doBezier || doSpline) {
-			// TODO: Probably, should use hasColorTess but FF4 has a problem with drawing the background.
-			srcCol = "tess.col";
-		}
-
 		if (lightUberShader && hasColor) {
 			p.F("  vec4 ambientColor = ((u_lightControl & (1u << 0x14u)) != 0x0u) ? %s : u_matambientalpha;\n", srcCol);
 			if (enableLighting) {
@@ -973,7 +873,7 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				p.C("      } else {\n");  // type must be 0x02 - GE_LIGHTTYPE_SPOT
 				p.F("        angle = dot(u_lightdir%s, toLight);\n", iStr);
 				p.F("        if (angle >= u_lightangle_spotCoef%s.x) {\n", iStr);
-				p.F("          lightScale = attenuation * (u_lightangle_spotCoef%s.y <= 0.0 ? 1.0 : pow(angle, u_lightangle_spotCoef%s.y));\n", iStr, iStr, iStr);
+				p.F("          lightScale = attenuation * pspPow(angle, u_lightangle_spotCoef%s.y);\n", iStr, iStr);
 				p.C("        } else {\n");
 				p.C("          lightScale = 0.0;\n");
 				p.C("        }\n");
@@ -983,17 +883,13 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				p.C("    }\n");
 				p.C("    ldot = dot(toLight, worldnormal);\n");
 				p.C("    if (comp == 0x2u) {\n");  // GE_LIGHTCOMP_ONLYPOWDIFFUSE
-				p.C("      ldot = u_matspecular.a > 0.0 ? pow(max(ldot, 0.0), u_matspecular.a) : 1.0;\n");
+				p.C("      ldot = pspPow(ldot, u_matspecular.a);\n");
 				p.C("    }\n");
 				p.F("    diffuse = (u_lightdiffuse%s * diffuseColor) * max(ldot, 0.0);\n", iStr);
 				p.C("    if (comp == 0x1u && ldot >= 0.0) {\n");  // do specular. note - must allow for the >= case, since the u_matspecular.a <= 0.0 case relies on it.
-				p.C("      if (u_matspecular.a > 0.0) {\n");
-				p.C("        vec3 halfVec = toLight + vec3(0.0, 0.0, 1.0);\n");
-				p.C("        float halfInvLen = inversesqrt(dot(halfVec, halfVec));\n");
-				p.C("        ldot = pow(max(dot(halfVec, worldnormal) * halfInvLen, 0.0), u_matspecular.a);\n");
-				p.C("      } else {\n");
-				p.C("        ldot = 1.0;\n");
-				p.C("      }\n");
+				p.C("      vec3 halfVec = toLight + viewDir;\n");
+				p.C("      float halfInvLen = inversesqrt(dot(halfVec, halfVec));\n");
+				p.C("      ldot = pspPow(dot(halfVec, worldnormal) * halfInvLen, u_matspecular.a);\n");
 				p.F("      lightSum1 += u_lightspecular%s * specularColor * ldot * lightScale;\n", iStr);
 				p.C("    }\n");
 				p.F("    lightSum0.rgb += (u_lightambient%s * ambientColor.rgb + diffuse) * lightScale;\n", iStr);
@@ -1033,11 +929,7 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				if (poweredDiffuse) {
 					// pow(0.0, 0.0) may be undefined, but the PSP seems to treat it as 1.0.
 					// Seen in Tales of the World: Radiant Mythology (#2424.)
-					p.C("  if (u_matspecular.a > 0.0) {\n");
-					p.C("    ldot = pow(max(ldot, 0.0), u_matspecular.a);\n");
-					p.C("  } else {\n");
-					p.C("    ldot = 1.0;\n");
-					p.C("  }\n");
+					p.C("  ldot = pspPow(ldot, u_matspecular.a);\n");
 				}
 
 				const char *timesLightScale = " * lightScale";
@@ -1054,7 +946,7 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				case GE_LIGHTTYPE_UNKNOWN:
 					p.F("  angle = dot(u_lightdir%s, toLight);\n", iStr, iStr);
 					p.F("  if (angle >= u_lightangle_spotCoef%s.x) {\n", iStr);
-					p.F("    lightScale = clamp(1.0 / dot(u_lightatt%s, vec3(1.0, distance, distSq)), 0.0, 1.0) * (u_lightangle_spotCoef%s.y <= 0.0 ? 1.0 : pow(max(angle, 0.0), u_lightangle_spotCoef%s.y));\n", iStr, iStr, iStr);
+					p.F("    lightScale = clamp(1.0 / dot(u_lightatt%s, vec3(1.0, distance, distSq)), 0.0, 1.0) * pspPow(angle, u_lightangle_spotCoef%s.y);\n", iStr, iStr);
 					p.C("  } else {\n");
 					p.C("    lightScale = 0.0;\n");
 					p.C("  }\n");
@@ -1067,13 +959,9 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				p.F("  diffuse = (u_lightdiffuse%s * diffuseColor) * max(ldot, 0.0);\n", iStr);
 				if (doSpecular) {
 					p.C("  if (ldot >= 0.0) {\n");
-					p.C("    if (u_matspecular.a > 0.0) {\n");
-					p.C("      vec3 halfVec = toLight + vec3(0.0, 0.0, 1.0);\n");
-					p.C("      float halfInvLen = inversesqrt(dot(halfVec, halfVec));\n");
-					p.C("      ldot = pow(max(dot(halfVec, worldnormal) * halfInvLen, 0.0), u_matspecular.a);\n");
-					p.C("    } else {\n");
-					p.C("      ldot = 1.0;\n");
-					p.C("    }\n");
+					p.C("    vec3 halfVec = toLight + viewDir;\n");
+					p.C("    float halfInvLen = inversesqrt(dot(halfVec, halfVec));\n");
+					p.C("    ldot = pspPow(dot(halfVec, worldnormal) * halfInvLen, u_matspecular.a);\n");
 					p.C("    if (ldot > 0.0)\n");
 					p.F("      lightSum1 += u_lightspecular%s * specularColor * ldot %s;\n", iStr, timesLightScale);
 					p.C("  }\n");
@@ -1096,16 +984,22 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 				if (specularIsZero) {
 					WRITE(p, "  %sv_color0 = clamp(lightSum0, 0.0, 1.0);\n", compat.vsOutPrefix);
 				} else {
-					WRITE(p, "  %sv_color0 = clamp(clamp(lightSum0, 0.0, 1.0) + vec4(lightSum1, 0.0), 0.0, 1.0);\n", compat.vsOutPrefix);
+					WRITE(p, "  %sv_color0 = clamp(vec4(lightSum0.rgb + lightSum1, lightSum0.a), 0.0, 1.0);\n", compat.vsOutPrefix);
 				}
+			}
+			if (cpuLit) {
+				// Without lmode, the CPU summed the specular into cpulit0.
+				WRITE(p, "  if (cpulit1.a > 0.5) {\n");
+				WRITE(p, "    %sv_color0 = cpulit0;\n", compat.vsOutPrefix);
+				if (lmode) {
+					WRITE(p, "    %sv_color1 = cpulit1.rgb;\n", compat.vsOutPrefix);
+				}
+				WRITE(p, "  }\n");
 			}
 		} else {
 			// Lighting doesn't affect color.
 			if (hasColor) {
-				if (doBezier || doSpline)
-					WRITE(p, "  %sv_color0 = tess.col;\n", compat.vsOutPrefix);
-				else
-					WRITE(p, "  %sv_color0 = color0;\n", compat.vsOutPrefix);
+				WRITE(p, "  %sv_color0 = color0;\n", compat.vsOutPrefix);
 			} else {
 				WRITE(p, "  %sv_color0 = u_matambientalpha;\n", compat.vsOutPrefix);
 				if (bugs.Has(Draw::Bugs::MALI_CONSTANT_LOAD_BUG) && g_Config.bVendorBugChecksEnabled) {
@@ -1126,19 +1020,13 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 			case GE_TEXMAP_UNKNOWN: // Not sure what this is, but Riviera uses it.  Treating as coords works.
 				if (scaleUV) {
 					if (hasTexcoord) {
-						if (doBezier || doSpline)
-							WRITE(p, "  %sv_texcoord = vec3(tess.tex.xy * u_uvscaleoffset.xy + u_uvscaleoffset.zw, 0.0);\n", compat.vsOutPrefix);
-						else
-							WRITE(p, "  %sv_texcoord = vec3(texcoord.xy * u_uvscaleoffset.xy, 0.0);\n", compat.vsOutPrefix);
+						WRITE(p, "  %sv_texcoord = vec3(texcoord.xy * u_uvscaleoffset.xy, 0.0);\n", compat.vsOutPrefix);
 					} else {
 						WRITE(p, "  %sv_texcoord = splat3(0.0);\n", compat.vsOutPrefix);
 					}
 				} else {
 					if (hasTexcoord) {
-						if (doBezier || doSpline)
-							WRITE(p, "  %sv_texcoord = vec3(tess.tex.xy * u_uvscaleoffset.xy + u_uvscaleoffset.zw, 0.0);\n", compat.vsOutPrefix);
-						else
-							WRITE(p, "  %sv_texcoord = vec3(texcoord.xy * u_uvscaleoffset.xy + u_uvscaleoffset.zw, 0.0);\n", compat.vsOutPrefix);
+						WRITE(p, "  %sv_texcoord = vec3(texcoord.xy * u_uvscaleoffset.xy + u_uvscaleoffset.zw, 0.0);\n", compat.vsOutPrefix);
 					} else {
 						WRITE(p, "  %sv_texcoord = vec3(u_uvscaleoffset.zw, 0.0);\n", compat.vsOutPrefix);
 					}
@@ -1150,39 +1038,28 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 					std::string temp_tc;
 					switch (uvProjMode) {
 					case GE_PROJMAP_POSITION:  // Use model space XYZ as source
-						if (doBezier || doSpline)
-							temp_tc = "vec4(tess.pos, 1.0)";
-						else
-							temp_tc = "vec4(position, 1.0)";
+						temp_tc = "vec4(position, 1.0)";
 						break;
 					case GE_PROJMAP_UV:  // Use unscaled UV as source
-						{
-							// prescale is false here.
-							if (hasTexcoord) {
-								if (doBezier || doSpline)
-									temp_tc = "vec4(tess.tex.xy, 0.0, 1.0)";
-								else
-									temp_tc = "vec4(texcoord.xy, 0.0, 1.0)";
-							} else {
-								temp_tc = "vec4(0.0, 0.0, 0.0, 1.0)";
-							}
+						if (hasTexcoord) {
+							temp_tc = "vec4(texcoord.xy, 0.0, 1.0)";
+						} else {
+							temp_tc = "vec4(0.0, 0.0, 0.0, 1.0)";
 						}
 						break;
 					case GE_PROJMAP_NORMALIZED_NORMAL:  // Use normalized transformed normal as source
-						if ((doBezier || doSpline) && hasNormalTess)
-							temp_tc = StringFromFormat("length(tess.nrm) == 0.0 ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(normalize(%stess.nrm), 1.0)", flipNormalTess ? "-" : "");
-						else if (hasNormal)
+						if (hasNormal) {
 							temp_tc = StringFromFormat("length(normal) == 0.0 ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(normalize(%snormal), 1.0)", flipNormal ? "-" : "");
-						else
+						} else {
 							temp_tc = "vec4(0.0, 0.0, 1.0, 1.0)";
+						}
 						break;
 					case GE_PROJMAP_NORMAL:  // Use non-normalized transformed normal as source
-						if ((doBezier || doSpline) && hasNormalTess)
-							temp_tc = flipNormalTess ? "vec4(-tess.nrm, 1.0)" : "vec4(tess.nrm, 1.0)";
-						else if (hasNormal)
+						if (hasNormal) {
 							temp_tc = flipNormal ? "vec4(-normal, 1.0)" : "vec4(normal, 1.0)";
-						else
+						} else {
 							temp_tc = "vec4(0.0, 0.0, 1.0, 1.0)";
+						}
 						break;
 					}
 					// Transform by texture matrix. XYZ as we are doing projection mapping.
@@ -1201,9 +1078,31 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 						snprintf(ls0Str, sizeof(ls0Str), "%d", ls0);
 						snprintf(ls1Str, sizeof(ls1Str), "%d", ls1);
 					}
-					std::string lightFactor0 = StringFromFormat("(length(u_lightpos%s) == 0.0 ? worldnormal.z : dot(normalize(u_lightpos%s), worldnormal))", ls0Str, ls0Str);
-					std::string lightFactor1 = StringFromFormat("(length(u_lightpos%s) == 0.0 ? worldnormal.z : dot(normalize(u_lightpos%s), worldnormal))", ls1Str, ls1Str);
-					WRITE(p, "  %sv_texcoord = vec3(u_uvscaleoffset.xy * vec2(1.0 + %s, 1.0 + %s) * 0.5, 1.0);\n", compat.vsOutPrefix, lightFactor0.c_str(), lightFactor1.c_str());
+					// N.L with L the light vector as lighting sees it (zero stays zero), or the half vector
+					// if the light does specular. Whether lighting or the light is on doesn't matter.
+					auto shadeLight = [&](int ls, const char *lsStr, const char *name) {
+						if (shadeUberShader) {
+							p.F("  vec3 %s = u_lightpos%s;\n", name, lsStr);
+							p.F("  if (((u_lightControl >> 0x%02xu) & 0x3u) != 0x0u) %s = u_lightpos%s - worldpos;\n", 4 + 4 * ls + 2, name, lsStr);
+							p.F("  %s = normalizeOr000(%s);\n", name, name);
+							p.F("  if (((u_lightControl >> 0x%02xu) & 0x3u) == 0x1u) %s = normalizeOr000(%s + viewDir);\n", 4 + 4 * ls, name, name);
+							return;
+						}
+						GELightType type = static_cast<GELightType>(id.Bits(VS_BIT_LIGHT0_TYPE + 4 * ls, 2));
+						GELightComputation comp = static_cast<GELightComputation>(id.Bits(VS_BIT_LIGHT0_COMP + 4 * ls, 2));
+						if (type == GE_LIGHTTYPE_DIRECTIONAL) {
+							// Prenormalized.
+							p.F("  vec3 %s = u_lightpos%s;\n", name, lsStr);
+						} else {
+							p.F("  vec3 %s = normalizeOr000(u_lightpos%s - worldpos);\n", name, lsStr);
+						}
+						if (comp == GE_LIGHTCOMP_BOTH) {
+							p.F("  %s = normalizeOr000(%s + viewDir);\n", name, name);
+						}
+					};
+					shadeLight(ls0, ls0Str, "shadeL0");
+					shadeLight(ls1, ls1Str, "shadeL1");
+					WRITE(p, "  %sv_texcoord = vec3(u_uvscaleoffset.xy * vec2(1.0 + dot(shadeL0, worldnormal), 1.0 + dot(shadeL1, worldnormal)) * 0.5, 1.0);\n", compat.vsOutPrefix);
 				}
 				break;
 
@@ -1214,91 +1113,157 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		}
 
 		// Compute fogdepth
-		WRITE(p, "  %sv_fogdepth = (viewPos.z + u_fogcoef.x) * u_fogcoef.y;\n", compat.vsOutPrefix);
-	}
-
-	if (clipClampedDepth) {
-		// This should clip against minz, but only when it's above zero.
-		if (ShaderLanguageIsOpenGL(compat.shaderLanguage)) {
-			// On OpenGL/GLES, these values account for the -1 -> 1 range.
-			WRITE(p, "  if (u_depthRange.y - u_depthRange.x >= 1.0) {\n");
-			WRITE(p, "    %sgl_ClipDistance%s = outPos.w + outPos.z;\n", compat.vsOutPrefix, clipClampedDepthSuffix);
+		if (screenLinearVaryings) {
+			WRITE(p, "  %sv_fogdepth = vec2((viewPos.z + u_fogcoef.x) * u_fogcoef.y, 1.0);\n", compat.vsOutPrefix);
 		} else {
-			// Everywhere else, it's 0 -> 1, simpler.
-			WRITE(p, "  if (u_depthRange.y >= 1.0) {\n");
-			WRITE(p, "    %sgl_ClipDistance%s = outPos.z;\n", compat.vsOutPrefix, clipClampedDepthSuffix);
-		}
-		// This is similar, but for maxz when it's below 65535.0.  -1/0 don't matter here.
-		WRITE(p, "  } else if (u_depthRange.x + u_depthRange.y <= 65534.0) {\n");
-		WRITE(p, "    %sgl_ClipDistance%s = outPos.w - outPos.z;\n", compat.vsOutPrefix, clipClampedDepthSuffix);
-		WRITE(p, "  } else {\n");
-		WRITE(p, "    %sgl_ClipDistance%s = 0.0;\n", compat.vsOutPrefix, clipClampedDepthSuffix);
-		WRITE(p, "  }\n");
-	}
-
-	if (vertexRangeCulling) {
-		WRITE(p, "  vec3 projPos = outPos.xyz / outPos.w;\n");
-		WRITE(p, "  float projZ = (projPos.z - u_depthRange.z) * u_depthRange.w;\n");
-
-		if (!bugs.Has(Draw::Bugs::BROKEN_NAN_IN_CONDITIONAL)) {
-			// Vertex range culling doesn't happen when Z clips, note sign of w is important.
-			WRITE(p, "  if (u_cullRangeMin.w <= 0.0 || projZ * outPos.w > -outPos.w) {\n");
-			const char *outMin = "projPos.x < u_cullRangeMin.x || projPos.y < u_cullRangeMin.y";
-			const char *outMax = "projPos.x > u_cullRangeMax.x || projPos.y > u_cullRangeMax.y";
-			WRITE(p, "    if ((%s) || (%s)) {\n", outMin, outMax);
-			WRITE(p, "      outPos.xyzw = u_cullRangeMax.wwww;\n");
-			WRITE(p, "    }\n");
-			WRITE(p, "  }\n");
-			WRITE(p, "  if (u_cullRangeMin.w <= 0.0) {\n");
-			WRITE(p, "    if (projPos.z < u_cullRangeMin.z || projPos.z > u_cullRangeMax.z) {\n");
-			WRITE(p, "      outPos.xyzw = u_cullRangeMax.wwww;\n");
-			WRITE(p, "    }\n");
-			WRITE(p, "  }\n");
-		}
-
-		const char *cull0 = compat.shaderLanguage == HLSL_D3D11 ? ".x" : "[0]";
-		const char *cull1 = compat.shaderLanguage == HLSL_D3D11 ? ".y" : "[1]";
-		if (gstate_c.Use(GPU_USE_CLIP_DISTANCE)) {
-			// TODO: Ignore triangles from GE_PRIM_RECTANGLES in transform mode, which should not clip to neg z.
-			// We add a small amount to prevent error as in #15816 (PSP Z is only 16-bit fixed point, anyway.)
-			WRITE(p, "  %sgl_ClipDistance%s = projZ * outPos.w + outPos.w + %f;\n", compat.vsOutPrefix, vertexRangeClipSuffix, 0.0625 / 65536.0);
-		}
-		if (gstate_c.Use(GPU_USE_CULL_DISTANCE)) {
-			// Cull any triangle fully outside in the same direction when depth clamp enabled.
-			// We check u_depthRange in case depthScale was zero - in that case we can't work out the cull distance.
-			WRITE(p, "  if (u_cullRangeMin.w > 0.0 && u_depthRange.w != 0.0f) {\n");
-			WRITE(p, "    %sgl_CullDistance%s = projPos.z - u_cullRangeMin.z;\n", compat.vsOutPrefix, cull0);
-			WRITE(p, "    %sgl_CullDistance%s = u_cullRangeMax.z - projPos.z;\n", compat.vsOutPrefix, cull1);
-			WRITE(p, "  } else {\n");
-			WRITE(p, "    %sgl_CullDistance%s = 0.0;\n", compat.vsOutPrefix, cull0);
-			WRITE(p, "    %sgl_CullDistance%s = 0.0;\n", compat.vsOutPrefix, cull1);
-			WRITE(p, "  }\n");
+			WRITE(p, "  %sv_fogdepth = (viewPos.z + u_fogcoef.x) * u_fogcoef.y;\n", compat.vsOutPrefix);
 		}
 	}
 
+	if (!isModeThrough) {
+		// Cull against X and Y limits (unless the GPU has a certain driver bug).
+		// It's not clear what the limits should be in through mode though, although I'm sure they exist.
+		if (!nanBug && rangeCulling) {
+			WRITE(p, "  if (!zClipped && (outPos.x < 0.0 || outPos.y < 0.0 || outPos.x >= 4096.0 || outPos.y >= 4096.0 || outPos.w < -1.0)) {\n");
+			// Discard the whole triangle by setting one vertex to NaN.
+			WRITE(p, "    outPos = vec4(u_NaN, u_NaN, u_NaN, u_NaN);\n");
+			// TODO: We could just return here. But we can also just keep going to avoid branching, the NaNs will propagate.
+			WRITE(p, "  }\n");
+		}
+
+		// Apply raster offset after the range culling.
+		WRITE(p, "  outPos.xy -= u_rasterOffset.xy;\n");
+	}
+
+	// I think we should use min/max clipping for through-mode as well, right?
+	if (clipMinMax) {
+		// NOTE: When changing this test, don't forget to change the test in the fragment shader fallback too.
+
+		// We use clipping, where available, to implement min/max Z.
+		// 1.0 is used to disable the clip plane (should we generate more shaders instead? how costly are they?)
+
+		// Note: outPos.z need to be multiplied by outPos.w to undo the division, which shouldn't be in effect here.
+		// We should probably store the undivided outPos in a variable.
+
+		// We round to nearest 15-bit value for the check - this seems to match some of [Unknown]'s test, and PSP GPU floats
+		// often have a 15-bit mantissa. TODO: should we truncate or nearest?
+		// Due to us having a bit too much precision, we round the value up for the min check and down for the max check.
+		// Will test this on hardware more carefully soon.
+		// The min check rounded down fixes the Test Drive map problem, and the max check rounded down fixes Taiko no Tatsujin.
+		WRITE(p, "  float clipZNear = floor(outPos.z * 0.5 + 0.5) * 2.0;\n");
+		WRITE(p, "  float clipZFar = floor(outPos.z * 0.5) * 2.0;\n");
+
+		WRITE(p, "  %sgl_ClipDistance%s = u_minZmaxZ.x > 0.0 ? (clipZNear - u_minZmaxZ.x) * outPos.w : 1.0;\n", compat.vsOutPrefix, minZClipPlaneSuffix);
+		WRITE(p, "  %sgl_ClipDistance%s = u_minZmaxZ.y < 65535.0 ? (u_minZmaxZ.y - clipZFar) * outPos.w : 1.0;\n", compat.vsOutPrefix, maxZClipPlaneSuffix);
+	}
+
+	// Snap screen Z to 1/8 and W to 16 significant bits. Hardware and software transform (which
+	// does the matrices on the CPU) differ by a few ulps here, which is enough to fail an
+	// equal-depth GEQUAL test when a frame mixes the two, as with draws that cross the near plane
+	// on GPUs without cull distances (DBZ Tenkaichi Tag Team's outlines, Naruto's grass). This is
+	// for the two to agree, not PSP behavior. Z steps of a whole unit break decals (Star Wars Lethal
+	// Alliance).
+	WRITE(p, "  outPos.z = floor(outPos.z * 8.0 + 0.5) * 0.125;\n");
+	if (PSP_CoreParameter().compat.flags().SnapVertexXY && !isModeThrough) {
+		// The GE puts vertices on a 1/16 pixel grid, so two draws of the same geometry rasterize the same even when their
+		// matrices round differently, and an EQUAL depth test between them passes. Rounding came out closer to the PSP
+		// than flooring like the software renderer. Not for all games: across many dumps it moved blur and glow passes
+		// further from the PSP than it brought anything closer.
+		WRITE(p, "  outPos.xy = floor(outPos.xy * 16.0 + 0.5) * 0.0625;\n");
+	}
+	if (compat.bitwiseOps) {
+		WRITE(p, "  outPos.w = uintBitsToFloat((floatBitsToUint(outPos.w) + 128u) & 4294967040u);\n");
+	}
+
+	// Convert to NDC space, using the framebuffer offset and (inverse size * 2) stored in u_xywh.
+	WRITE(p, "  outPos.xy = (((outPos.xy + u_xywh.xy) * u_xywh.zw) - vec2(1.0, 1.0)) * outPos.w;\n");
+
+	if (gstate_c.Use(GPU_ROUND_DEPTH_TO_16BIT)) {
+		// Actually 15-bit. Truncate here fixes Afterburner (similarly to the min/max clipping above).
+		// Possibly this should only be 15-bit in transformed mode? Full 16 in through? needs hardware testing.
+		WRITE(p, "  outPos.z = floor(outPos.z * 0.5) * 2.0;\n");
+	}
+
+	if (fsDepthClamp) {
+		// After the rounding, so the fragment shader clamps the Z that hardware depth clamp would. With fsMinmaxDiscard
+		// too, this replaces its unrounded Z: the same for the max side, which rounds down anyway, and up to 2 off for
+		// the min one, which only meets the clamp when max is 65535.
+		WRITE(p, "  %sv_zw = vec2(outPos.z * outPos.w, outPos.w);\n", compat.vsOutPrefix);
+	}
+
+	// It seems that depth values of 65535.6 should survive. Seen in NBA2K12 for example.
+	// So even if it seems like 65535 would make more sense, we divide by 65536 here.
+	WRITE(p, "  outPos.z *= outPos.w * (1.0 / 65536.0);\n");
+
+	if (compat.shaderLanguage == GLSL_VULKAN && gstate_c.Use(GPU_USE_PRE_ROTATION)) {
+		// Apply rotation from the uniform.
+		WRITE(p, "  mat2 displayRotation = mat2(\n");
+		WRITE(p, "    u_rotation == 0.0 ? 1.0 : (u_rotation == 2.0 ? -1.0 : 0.0), u_rotation == 1.0 ? 1.0 : (u_rotation == 3.0 ? -1.0 : 0.0),\n");
+		WRITE(p, "    u_rotation == 3.0 ? 1.0 : (u_rotation == 1.0 ? -1.0 : 0.0), u_rotation == 0.0 ? 1.0 : (u_rotation == 2.0 ? -1.0 : 0.0)\n");
+		WRITE(p, "  );\n");
+
+		WRITE(p, "  outPos.xy = mul(displayRotation, outPos.xy);\n");
+	}
+
+	bool flipY = strlen(compat.viewportYSign) > 0;
+	if (gstate_c.Use(GPU_USE_NONBUFFERED_FLIP)) {
+		flipY = !flipY;
+	}
+	if (flipY) {
+		WRITE(p, "  outPos.y *= -1.0;\n");
+	}
+
+	if (readUnusedLights) {
+		// Declaring the block isn't enough, it has to be read. The ambient alpha is never below zero.
+		WRITE(p, "  if (u_ambient.w < -1.0) outPos.x += 1.0;\n");
+	}
 	// We've named the output gl_Position in HLSL as well.
 	WRITE(p, "  %sgl_Position = outPos;\n", compat.vsOutPrefix);
 
-	if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
-		// Z correction for the depth buffer
-		if (useHWTransform) {
-			WRITE(p, "  %sgl_Position.z = orgPos.z / abs(orgPos.w) * abs(outPos.w);\n", compat.vsOutPrefix);
+	if (scaleByW) {
+		// Divided by the interpolated w in the fragment shader, for screen-linear values.
+		if (!doFlatShading) {
+			WRITE(p, "  %sv_color0 *= outPos.w;\n", compat.vsOutPrefix);
+			if (lmode) {
+				WRITE(p, "  %sv_color1 *= outPos.w;\n", compat.vsOutPrefix);
+			}
 		}
+		WRITE(p, "  %sv_fogdepth *= outPos.w;\n", compat.vsOutPrefix);
+	}
 
+	if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
 		// HUD scaling
 		WRITE(p, "  %sgl_Position.x *= u_scaleX;\n", compat.vsOutPrefix);
 		WRITE(p, "  %sgl_Position.y *= u_scaleY;\n", compat.vsOutPrefix);
 	}
 
-	if (needsZWHack) {
-		// See comment in thin3d_vulkan.cpp.
-		WRITE(p, "  if (%sgl_Position.z == %sgl_Position.w) %sgl_Position.z *= 0.999999;\n",
-			compat.vsOutPrefix, compat.vsOutPrefix, compat.vsOutPrefix);
+	if (fsDepthClamp) {
+		// Overwrite Z with a value that only the near plane clips.
+		// Then we will overwrite the Z in the fragment shader with the per-pixel value computed from the interpolated v_zw.
+		if (useHWTransform) {
+			WRITE(p, "  %sgl_Position.z = nearPlaneZ;\n", compat.vsOutPrefix);
+		} else {
+			// Software transform has clipped against the near plane already, so put it in the middle of the depth
+			// range. The middle of minz-maxz is on the near plane when both are 0 (Need for Speed Shift's sky), and
+			// Mali-T830 then clips parts of it away.
+			WRITE(p, "  %sgl_Position.z = 0.5 * outPos.w;\n", compat.vsOutPrefix);
+		}
+	}
+
+	if (compat.depthMinusOneToOne) {
+		// Convert from 0->1 to -1->1 depth range.
+		WRITE(p, "  %sgl_Position.z = %sgl_Position.z * 2.0 - %sgl_Position.w;\n", compat.vsOutPrefix, compat.vsOutPrefix, compat.vsOutPrefix);
+		// The formula takes the z component of gl_Position, which is currently in the range [0, w] (where w is the homogeneous coordinate), and transforms it to the range [-w, w]. This is done by first multiplying by 2 to scale the range from [0, w] to [0, 2w], and then subtracting w to shift the range to [-w, w]. This effectively converts the depth range from 0->1 to -1->1 after perspective division (when gl_Position is divided by w).
 	}
 
 	if (compat.shaderLanguage == HLSL_D3D11) {
 		WRITE(p, "  return Out;\n");
 	}
 	WRITE(p, "}\n");
+#ifdef __VERTEXT_GLSL_FILE__
+	if (ShaderLanguageIsOpenGL(compat.shaderLanguage)) {
+		VsGlslReplace(&id, sizeof(id), buffer);
+	}
+#endif
 	return true;
 }

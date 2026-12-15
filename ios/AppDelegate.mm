@@ -1,21 +1,30 @@
 #import "AppDelegate.h"
 #import "SceneDelegate.h"
+#import "ExternalDisplaySceneDelegate.h"
 #import "iOSCoreAudio.h"
 #import "Common/System/System.h"
 #import "Common/System/NativeApp.h"
 #import "Core/System.h"
 #import "Core/Config.h"
 #import "Core/Util/PathUtil.h"
+#import "Core/Util/RecentFiles.h"
 #import "Common/Log.h"
+#import "Common/File/Path.h"
+#import "Common/File/DirListing.h"
+#import "Common/File/FileUtil.h"
 #import "IAPManager.h"
 
 #import <AVFoundation/AVFoundation.h>
-#import <objc/runtime.h>
+
+#include <set>
+#include <string>
+#include <vector>
 
 // TODO: Unfortunate hack to force link SceneDelegate class.
 // This is necessary because otherwise classes from static libraries aren't loaded.
 // We should move all the iOS code into the main binary directly to avoid this problem.
 __attribute__((used)) static Class _forceLinkSceneDelegate = [SceneDelegate class];
+__attribute__((used)) static Class _forceLinkExternalDisplaySceneDelegate = [ExternalDisplaySceneDelegate class];
 
 @implementation AppDelegate
 
@@ -34,22 +43,18 @@ __attribute__((used)) static Class _forceLinkSceneDelegate = [SceneDelegate clas
 	switch ([interruptionType unsignedIntegerValue]) {
 		case AVAudioSessionInterruptionTypeBegan:
 			INFO_LOG(Log::System, "ios audio session interruption beginning");
-			if (g_Config.bEnableSound) {
-				iOSCoreAudioShutdown();
-			}
+			iOSCoreAudioShutdown();
 			break;
 
 		case AVAudioSessionInterruptionTypeEnded:
 			INFO_LOG(Log::System, "ios audio session interruption ending");
-			if (g_Config.bEnableSound) {
-				/*
-				 * Only try to reinit audio if in the foreground, otherwise
-				 * it may fail. Instead, trust that applicationDidBecomeActive
-				 * will do it later.
-				 */
-				if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
-					iOSCoreAudioInit();
-				}
+			/*
+			 * Only try to reinit audio if in the foreground, otherwise
+			 * it may fail. Instead, trust that sceneDidBecomeActive
+			 * will do it later.
+			 */
+			if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+				iOSCoreAudioInit();
 			}
 			break;
 
@@ -75,21 +80,20 @@ __attribute__((used)) static Class _forceLinkSceneDelegate = [SceneDelegate clas
 	 We accomplish this by shutting down and reinitializing audio
 	 */
 
-	if (g_Config.bEnableSound) {
-		iOSCoreAudioShutdown();
-		iOSCoreAudioInit();
-	}
+	iOSCoreAudioShutdown();
+	iOSCoreAudioInit();
+}
+
+// for AVAudioSessionRouteChangeNotification
+-(void) handleAudioRouteChange:(NSNotification *)notification {
+	NSNumber *reason = notification.userInfo[AVAudioSessionRouteChangeReasonKey];
+	char buf[32];
+	snprintf(buf, sizeof(buf), "change, reason %d", reason.intValue);
+	iOSCoreAudioLogRoute(buf);
 }
 
 -(BOOL) application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
 	self.launchOptions = launchOptions;
-	// Make sure SceneDelegate class is loaded
-	Class cls = objc_getClass("SceneDelegate");
-	if (!cls) {
-		NSLog(@"⚠️ SceneDelegate not found via objc_getClass");
-	} else {
-		NSLog(@"✅ SceneDelegate loaded via objc_getClass");
-	}
 
 #if PPSSPP_PLATFORM(IOS_APP_STORE)
 	[IAPManager sharedIAPManager];  // Kick off the IAPManager early.
@@ -97,6 +101,7 @@ __attribute__((used)) static Class _forceLinkSceneDelegate = [SceneDelegate clas
 
 	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleAudioSessionInterruption:) name:AVAudioSessionInterruptionNotification object:[AVAudioSession sharedInstance]];
 	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleMediaServicesWereReset:) name:AVAudioSessionMediaServicesWereResetNotification object:nil];
+	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleAudioRouteChange:) name:AVAudioSessionRouteChangeNotification object:nil];
 
 	return YES;
 }
@@ -121,13 +126,113 @@ __attribute__((used)) static Class _forceLinkSceneDelegate = [SceneDelegate clas
 	System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, gamePath.ToString());
 }
 
+// Gathers the game library as a flat list of file paths. This mirrors what the
+// user sees in the "Games" tab. Duplicates are
+// removed while preserving order.
+static std::vector<std::string> GatherGameLibrary() {
+	std::vector<std::string> paths;
+	std::set<std::string> seen;
+
+	auto addPath = [&](const std::string &p) {
+		if (p.empty()) {
+			return;
+		}
+		if (seen.insert(p).second) {
+			paths.push_back(p);
+		}
+	};
+
+	const Path &gamesDir = g_Config.currentDirectory;
+	if (!gamesDir.empty()) {
+		std::vector<File::FileInfo> fileInfo;
+		if (File::GetFilesInDir(gamesDir, &fileInfo, "iso:cso:chd:pbp:elf:prx:ppdmp:")) {
+			for (const File::FileInfo &info : fileInfo) {
+				if (info.isDirectory) {
+					// Detect installed/extracted PSP game folders.
+					if (File::Exists(info.fullName / "EBOOT.PBP") ||
+						File::Exists(info.fullName / "PSP_GAME/SYSDIR")) {
+						addPath(info.fullName.ToString());
+					}
+				} else {
+					addPath(info.fullName.ToString());
+				}
+			}
+		}
+	}
+
+	// Also include recently played games.
+	for (const std::string &recent : g_recentFiles.GetRecentFiles()) {
+		addPath(recent);
+	}
+
+	return paths;
+}
+
+- (void)exportLibraryToScheme:(NSString *)callerScheme {
+	if (callerScheme.length == 0) {
+		NSLog(@"exportLibraryToScheme: empty caller scheme, ignoring");
+		return;
+	}
+
+	// Build a list of games. Each game's "titleId" is set to the file path so
+	// the receiving app can build a "ppsspp://open?path=<path>" deep link from it.
+	std::vector<std::string> library = GatherGameLibrary();
+
+	NSMutableArray<NSDictionary *> *games = [NSMutableArray arrayWithCapacity:library.size()];
+	for (const std::string &file : library) {
+		NSString *path = [[NSString alloc] initWithBytes:file.data()
+												  length:file.length()
+												encoding:NSUTF8StringEncoding];
+		if (path.length == 0) {
+			continue;
+		}
+		// Create a human-readable title from the filename (without extension).
+		NSString *titleName = [[path lastPathComponent] stringByDeletingPathExtension];
+		if (titleName.length == 0) {
+			titleName = [path lastPathComponent];
+		}
+		[games addObject:@{
+			@"titleName": titleName ?: @"",
+			@"titleId": path,
+			@"developer": @"",
+			@"version": @"",
+		}];
+	}
+
+	NSError *error = nil;
+	NSData *jsonData = [NSJSONSerialization dataWithJSONObject:games options:0 error:&error];
+	if (!jsonData || error) {
+		NSLog(@"exportLibraryToScheme: failed to serialize library: %@", error);
+		return;
+	}
+
+	// base64url-encode (URL-safe alphabet, no padding) to keep it URL-safe.
+	NSString *encoded = [jsonData base64EncodedStringWithOptions:0];
+	encoded = [encoded stringByReplacingOccurrencesOfString:@"+" withString:@"-"];
+	encoded = [encoded stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+	encoded = [encoded stringByReplacingOccurrencesOfString:@"=" withString:@""];
+
+	NSString *urlString = [NSString stringWithFormat:@"%@://ppsspp?games=%@", callerScheme, encoded];
+	NSURL *returnURL = [NSURL URLWithString:urlString];
+	if (!returnURL) {
+		NSLog(@"exportLibraryToScheme: failed to build return URL for scheme '%@'", callerScheme);
+		return;
+	}
+
+	NSLog(@"exportLibraryToScheme: returning %lu games to scheme '%@'", (unsigned long)games.count, callerScheme);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[[UIApplication sharedApplication] openURL:returnURL options:@{} completionHandler:nil];
+	});
+}
+
+#if !PPSSPP_PLATFORM(TVOS)
 - (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window {
 	switch (g_Config.iScreenRotation) {
 	case ROTATION_LOCKED_HORIZONTAL:
 		return UIInterfaceOrientationMaskLandscapeRight;
 	case ROTATION_LOCKED_VERTICAL:
 	case ROTATION_LOCKED_VERTICAL180:
-		if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+		if (IS_IPAD()) {
 			// iPad supports both portrait orientations, so allow them.
 			return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;
 		}
@@ -141,9 +246,8 @@ __attribute__((used)) static Class _forceLinkSceneDelegate = [SceneDelegate clas
 	default:
 		return UIInterfaceOrientationMaskAll;
 	}
-
-	return UIInterfaceOrientationMaskAll; // or at least include Portrait
 }
+#endif
 
 @end
 
@@ -163,8 +267,10 @@ void copyDeepLinkForPath(std::string_view filePath) {
 	// Format: scheme://host?query
 	NSString *deepLink = [NSString stringWithFormat:@"ppsspp://open?path=%@", encodedPath];
 
-	// 4. Copy to the iOS System Clipboard (UIPasteboard)
+	// 4. Copy to the iOS System Clipboard (UIPasteboard). tvOS has none.
+#if !PPSSPP_PLATFORM(TVOS)
 	[UIPasteboard generalPasteboard].string = deepLink;
+#endif
 
 	// Optional: Log it for debugging
 	NSLog(@"Deep link copied: %@", deepLink);

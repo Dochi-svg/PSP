@@ -76,6 +76,12 @@ static void UsbWaitExecTimeout(u64 userdata, int cycleslate) {
 	u32 error;
 	SceUID threadID = (SceUID)userdata;
 
+	// The thread may have stopped waiting on USB since (for example, released), keeping the event.
+	if (__KernelGetWaitID(threadID, WAITTYPE_USB, error) == 0 || error != 0) {
+		HLEKernel::RemoveWaitingThread(waitingThreads, threadID);
+		return;
+	}
+
 	PSPPointer<int> timeout = PSPPointer<int>::Create(__KernelGetWaitTimeoutPtr(threadID, error));
 	if (timeout.IsValid())
 		*timeout = 0;
@@ -91,7 +97,8 @@ static void UsbUpdateState() {
 	for (size_t i = 0; i < waitingThreads.size(); ++i) {
 		SceUID threadID = waitingThreads[i];
 		int state = __KernelGetWaitID(threadID, WAITTYPE_USB, error);
-		if (error != 0)
+		// 0 means it's not in a USB wait anymore. Waits always have a nonzero state.
+		if (error != 0 || state == 0)
 			continue;
 
 		u32 mode = __KernelGetWaitValue(threadID, error);
@@ -103,10 +110,13 @@ static void UsbUpdateState() {
 			if (timeout.IsValid() && usbWaitTimer != -1) {
 				// Remove any event for this thread.
 				s64 cyclesLeft = CoreTiming::UnscheduleEvent(usbWaitTimer, threadID);
+				if (cyclesLeft < 0)
+					cyclesLeft = 0;
 				*timeout = (int)cyclesToUs(cyclesLeft);
 			}
 
 			__KernelResumeThreadFromWait(threadID, UsbCurrentState());
+			wokeThreads = true;
 		}
 	}
 
@@ -210,8 +220,14 @@ static int sceUsbstorBootSetCapacity(u32 capacity) {
 	return hleReportError(Log::HLE, 0, "unimplemented");
 }
 
+// Purpose unknown - JPCSP names it after its NID and returns 0.
+static int sceUsb_8BFC3DE8(u32 arg) {
+	return hleLogWarning(Log::sceMisc, 0, "UNIMPL");
+}
+
 const HLEFunction sceUsb[] =
 {
+	{0X8BFC3DE8, &WrapI_U<sceUsb_8BFC3DE8>,          "sceUsb_8BFC3DE8",                         'i', "x"  },
 	{0XAE5DE6AF, &WrapI_CUU<sceUsbStart>,            "sceUsbStart",                             'i', "sxx"},
 	{0XC2464FA0, &WrapI_CUU<sceUsbStop>,             "sceUsbStop",                              'i', "sxx"},
 	{0XC21645A4, &WrapI_V<sceUsbGetState>,           "sceUsbGetState",                          'i', ""   },

@@ -1,3 +1,5 @@
+#include <climits>
+
 #include "Common/Data/Format/JSONReader.h"
 #include "Common/File/VFS/VFS.h"
 #include "Common/File/Path.h"
@@ -106,7 +108,12 @@ bool JsonGet::getStringVector(std::vector<std::string> *vec) const {
 }
 
 double JsonGet::getFloat(const char *child_name) const {
-	return get(child_name, JSON_NUMBER)->value.toNumber();
+	const JsonNode *val = get(child_name, JSON_NUMBER);
+	if (!val) {
+		ERROR_LOG(Log::IO, "Number '%s' missing from node", child_name);
+		return 0.0;
+	}
+	return val->value.toNumber();
 }
 
 double JsonGet::getFloat(const char *child_name, double default_value) const {
@@ -116,19 +123,40 @@ double JsonGet::getFloat(const char *child_name, double default_value) const {
 	return val->value.toNumber();
 }
 
+// Casting a double that's out of range (or NaN) to int is undefined.
+static int ClampToInt(double d) {
+	if (!(d >= (double)INT_MIN)) {
+		return d != d ? 0 : INT_MIN;
+	}
+	if (d > (double)INT_MAX) {
+		return INT_MAX;
+	}
+	return (int)d;
+}
+
 int JsonGet::getInt(const char *child_name) const {
-	return (int)get(child_name, JSON_NUMBER)->value.toNumber();
+	const JsonNode *val = get(child_name, JSON_NUMBER);
+	if (!val) {
+		ERROR_LOG(Log::IO, "Number '%s' missing from node", child_name);
+		return 0;
+	}
+	return ClampToInt(val->value.toNumber());
 }
 
 int JsonGet::getInt(const char *child_name, int default_value) const {
 	const JsonNode *val = get(child_name, JSON_NUMBER);
 	if (!val)
 		return default_value;
-	return (int)val->value.toNumber();
+	return ClampToInt(val->value.toNumber());
 }
 
 bool JsonGet::getBool(const char *child_name) const {
-	return get(child_name)->value.getTag() == JSON_TRUE;
+	const JsonNode *val = get(child_name);
+	if (!val) {
+		ERROR_LOG(Log::IO, "Value '%s' missing from node", child_name);
+		return false;
+	}
+	return val->value.getTag() == JSON_TRUE;
 }
 
 bool JsonGet::getBoolOr(const char *child_name, bool default_value) const {

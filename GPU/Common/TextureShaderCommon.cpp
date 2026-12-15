@@ -53,13 +53,126 @@ void TextureShaderCache::DeviceLost() {
 	draw_ = nullptr;
 }
 
-ClutTexture TextureShaderCache::GetClutTexture(GEPaletteFormat clutFormat, const u32 clutHash, const u32 *rawClut) {
+Draw::SamplerState *TextureShaderCache::GetSampler(bool linearFilter) {
+	if (linearFilter) {
+		if (!linearSampler_) {
+			Draw::SamplerStateDesc desc{};
+			desc.magFilter = Draw::TextureFilter::LINEAR;
+			desc.minFilter = Draw::TextureFilter::LINEAR;
+			desc.wrapU = Draw::TextureAddressMode::CLAMP_TO_EDGE;
+			desc.wrapV = Draw::TextureAddressMode::CLAMP_TO_EDGE;
+			desc.wrapW = Draw::TextureAddressMode::CLAMP_TO_EDGE;
+			linearSampler_ = draw_->CreateSamplerState(desc);
+		}
+		return linearSampler_;
+	} else {
+		if (!nearestSampler_) {
+			Draw::SamplerStateDesc desc{};
+			desc.wrapU = Draw::TextureAddressMode::CLAMP_TO_EDGE;
+			desc.wrapV = Draw::TextureAddressMode::CLAMP_TO_EDGE;
+			desc.wrapW = Draw::TextureAddressMode::CLAMP_TO_EDGE;
+			nearestSampler_ = draw_->CreateSamplerState(desc);
+		}
+		return nearestSampler_;
+	}
+}
+
+void TextureShaderCache::Clear() {
+	for (auto shader = pipelineCache_.begin(); shader != pipelineCache_.end(); ++shader) {
+		shader->second->Release();
+	}
+	pipelineCache_.clear();
+	if (nearestSampler_) {
+		nearestSampler_->Release();
+		nearestSampler_ = nullptr;
+	}
+	if (linearSampler_) {
+		linearSampler_->Release();
+		linearSampler_ = nullptr;
+	}
+}
+
+Draw2DPipeline *TextureShaderCache::GetDepalettizeShader(uint32_t clutMode, GETextureFormat textureFormat, GEBufferFormat bufferFormat, bool smoothedDepal, u32 depthUpperBits, bool depthIntoHalves) {
+	using namespace Draw;
+
+	// Generate an ID for depal shaders.
+	u64 id = ((u64)smoothedDepal << 63) | ((u64)depthIntoHalves << 62) | ((u64)depthUpperBits << 32) | (clutMode & 0xFFFFFF) | (textureFormat << 24) | (bufferFormat << 28);
+
+	auto shader = pipelineCache_.find(id);
+	if (shader != pipelineCache_.end()) {
+		return shader->second;
+	}
+
+	// TODO: Parse these out of clutMode some nice way, to become a bit more stateless.
+	DepalConfig config;
+	config.clutFormat = gstate.getClutPaletteFormat();
+	config.startPos = gstate.getClutIndexStartPos();
+	config.shift = gstate.getClutIndexShift();
+	config.mask = gstate.getClutIndexMask();
+	config.bufferFormat = bufferFormat;
+	config.textureFormat = textureFormat;
+	config.smoothedDepal = smoothedDepal;
+	config.depthUpperBits = depthUpperBits;
+	config.depthIntoHalves = depthIntoHalves;
+
+	Draw2DPipeline *ts = draw2D_->Create2DPipeline([config](ShaderWriter &writer) -> Draw2DPipelineInfo {
+		GenerateDepalFs(writer, config);
+		return Draw2DPipelineInfo{
+			"depal",
+			config.bufferFormat == GE_FORMAT_DEPTH16 ? RASTER_DEPTH : RASTER_COLOR,
+			RASTER_COLOR,
+			samplers
+		};
+	});
+
+	pipelineCache_[id] = ts;
+
+	return ts->pipeline ? ts : nullptr;
+}
+
+std::vector<std::string> TextureShaderCache::DebugGetShaderIDs(DebugShaderType type) const {
+	std::vector<std::string> ids;
+	for (auto &entry : pipelineCache_) {
+		ids.push_back(StringFromFormat("%016llx", (unsigned long long)entry.first));
+	}
+	return ids;
+}
+
+std::string TextureShaderCache::DebugGetShaderString(const std::string &idstr, DebugShaderType type, DebugShaderStringType stringType) const {
+	unsigned long long id = 0;
+	if (sscanf(idstr.c_str(), "%llx", &id) != 1) {
+		return "";
+	}
+	auto iter = pipelineCache_.find(id);
+	if (iter == pipelineCache_.end())
+		return "";
+	switch (stringType) {
+	case SHADER_STRING_SHORT_DESC:
+		return idstr;
+	case SHADER_STRING_SOURCE_CODE:
+		return iter->second->code;
+	default:
+		return "";
+	}
+}
+
+void ClutTextureCache::DeviceRestore(Draw::DrawContext *draw) {
+	draw_ = draw;
+}
+
+void ClutTextureCache::DeviceLost() {
+	Clear();
+	draw_ = nullptr;
+}
+
+// TODO: We could cache many CLUTs in one big texture, might be more efficient.
+ClutTexture ClutTextureCache::GetClutTexture(GEPaletteFormat clutFormat, const u32 clutHash, const u32 *rawClut) {
 	// Simplistic, but works well enough.
 	u32 clutId = clutHash ^ (uint32_t)clutFormat;
 
 	auto oldtex = texCache_.find(clutId);
 	if (oldtex != texCache_.end()) {
-		oldtex->second->lastFrame = gpuStats.numFlips;
+		oldtex->second->lastFrame = gpuStats.totals.numFlips;
 		return *oldtex->second;
 	}
 
@@ -132,129 +245,119 @@ ClutTexture TextureShaderCache::GetClutTexture(GEPaletteFormat clutFormat, const
 	}
 
 	tex->texture = draw_->CreateTexture(desc);
-	tex->lastFrame = gpuStats.numFlips;
+	tex->lastFrame = gpuStats.totals.numFlips;
 
 	texCache_[clutId] = tex;
 	return *tex;
 }
 
-void TextureShaderCache::Clear() {
-	for (auto shader = depalCache_.begin(); shader != depalCache_.end(); ++shader) {
-		if (shader->second->pipeline) {
-			shader->second->pipeline->Release();
-		}
-		delete shader->second;
-	}
-	depalCache_.clear();
+void ClutTextureCache::Clear() {
 	for (auto tex = texCache_.begin(); tex != texCache_.end(); ++tex) {
-		tex->second->texture->Release();
+		if (tex->second->texture) {
+			tex->second->texture->Release();
+		}
 		delete tex->second;
 	}
 	texCache_.clear();
-	if (nearestSampler_) {
-		nearestSampler_->Release();
-		nearestSampler_ = nullptr;
-	}
-	if (linearSampler_) {
-		linearSampler_->Release();
-		linearSampler_ = nullptr;
-	}
 }
 
-Draw::SamplerState *TextureShaderCache::GetSampler(bool linearFilter) {
-	if (linearFilter) {
-		if (!linearSampler_) {
-			Draw::SamplerStateDesc desc{};
-			desc.magFilter = Draw::TextureFilter::LINEAR;
-			desc.minFilter = Draw::TextureFilter::LINEAR;
-			desc.wrapU = Draw::TextureAddressMode::CLAMP_TO_EDGE;
-			desc.wrapV = Draw::TextureAddressMode::CLAMP_TO_EDGE;
-			desc.wrapW = Draw::TextureAddressMode::CLAMP_TO_EDGE;
-			linearSampler_ = draw_->CreateSamplerState(desc);
-		}
-		return linearSampler_;
-	} else {
-		if (!nearestSampler_) {
-			Draw::SamplerStateDesc desc{};
-			desc.wrapU = Draw::TextureAddressMode::CLAMP_TO_EDGE;
-			desc.wrapV = Draw::TextureAddressMode::CLAMP_TO_EDGE;
-			desc.wrapW = Draw::TextureAddressMode::CLAMP_TO_EDGE;
-			nearestSampler_ = draw_->CreateSamplerState(desc);
-		}
-		return nearestSampler_;
-	}
-}
-
-void TextureShaderCache::Decimate() {
+void ClutTextureCache::Decimate() {
 	for (auto tex = texCache_.begin(); tex != texCache_.end(); ) {
-		if (tex->second->lastFrame + DEPAL_TEXTURE_OLD_AGE < gpuStats.numFlips) {
-			tex->second->texture->Release();
+		if (tex->second->lastFrame + DEPAL_TEXTURE_OLD_AGE < gpuStats.totals.numFlips) {
+			if (tex->second->texture) {
+				tex->second->texture->Release();
+			}
 			delete tex->second;
 			texCache_.erase(tex++);
 		} else {
 			++tex;
 		}
 	}
-	gpuStats.numClutTextures = (int)texCache_.size();
+	gpuStats.perFrame.numClutTextures = (int)texCache_.size();
 }
 
-Draw2DPipeline *TextureShaderCache::GetDepalettizeShader(uint32_t clutMode, GETextureFormat textureFormat, GEBufferFormat bufferFormat, bool smoothedDepal, u32 depthUpperBits) {
-	using namespace Draw;
+const char *const textureScaleUploadShader = R"(
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
 
-	// Generate an ID for depal shaders.
-	u64 id = ((u64)depthUpperBits << 32) | (clutMode & 0xFFFFFF) | (textureFormat << 24) | (bufferFormat << 28);
+// 8x8 is the most common compute shader workgroup size, and works great on all major
+// hardware vendors. TODO: However, we should probably change to 16x16, as Qualcomm now has
+// support for bigger groups...
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-	auto shader = depalCache_.find(id);
-	if (shader != depalCache_.end()) {
-		return shader->second;
-	}
+uniform layout(set = 0, binding = 0, rgba8) writeonly image2D img;
 
-	// TODO: Parse these out of clutMode some nice way, to become a bit more stateless.
-	DepalConfig config;
-	config.clutFormat = gstate.getClutPaletteFormat();
-	config.startPos = gstate.getClutIndexStartPos();
-	config.shift = gstate.getClutIndexShift();
-	config.mask = gstate.getClutIndexMask();
-	config.bufferFormat = bufferFormat;
-	config.textureFormat = textureFormat;
-	config.smoothedDepal = smoothedDepal;
-	config.depthUpperBits = depthUpperBits;
+layout(std430, set = 0, binding = 1) buffer Buf {
+	uint data[];
+} buf;
 
-	Draw2DPipeline *ts = draw2D_->Create2DPipeline([=](ShaderWriter &writer) -> Draw2DPipelineInfo {
-		GenerateDepalFs(writer, config);
-		return Draw2DPipelineInfo{
-			"depal",
-			config.bufferFormat == GE_FORMAT_DEPTH16 ? RASTER_DEPTH : RASTER_COLOR,
-			RASTER_COLOR,
-			samplers
+layout(push_constant) uniform Params {
+	int width;
+	int height;
+} params;
+
+// The cbuffer, if present, is self-declared for layout flexibility
+#define CBUFFER_SET 0
+#define CBUFFER_BINDING 4
+
+uint readColoru(uvec2 p) {
+	return buf.data[p.y * params.width + p.x];
+}
+
+vec4 readColorf(uvec2 p) {
+	// Unpack the color (we could look it up in a CLUT here if we wanted...)
+	// The imageStore repack is free.
+	return unpackUnorm4x8(readColoru(p));
+}
+
+void writeColorf(ivec2 p, vec4 c) {
+	imageStore(img, p, c);
+}
+
+%s
+
+// Note that main runs once per INPUT pixel, unlike the old model.
+void main() {
+	uvec2 xy = gl_GlobalInvocationID.xy;
+	// Kill off any out-of-image threads to avoid stray writes.
+	// Should only happen on the tiniest mipmaps as PSP textures are power-of-2,
+	// and we use a 8x8 workgroup size. Probably not really necessary.
+	if (xy.x >= params.width || xy.y >= params.height)
+		return;
+	// applyScaling will write the upscaled pixels, using writeColorf above.
+	// It's expected to write a square of scale*scale pixels, at the location xy*scale.
+	applyScaling(xy);
+}
+
+)";
+
+bool GetTextureScaleMultipassLayout(int scaleFactor, std::vector<TextureScaleScratchDesc> *scratchDescs, std::vector<TextureScaleStageDesc> *stageDescs) {
+	if (scaleFactor == 2) {
+		*scratchDescs = {
+			{ "nnedi3_vertical", 1, 2 },
+			{ "nnedi3_horizontal", 2, 2 },
 		};
-	});
-
-	depalCache_[id] = ts;
-
-	return ts->pipeline ? ts : nullptr;
-}
-
-std::vector<std::string> TextureShaderCache::DebugGetShaderIDs(DebugShaderType type) {
-	std::vector<std::string> ids;
-	for (auto &iter : depalCache_) {
-		ids.push_back(StringFromFormat("%08x", iter.first));
+		*stageDescs = {
+			{ 0, -1, 0, 1, 1, 1, 2, false },
+			{ 1, 0, 1, 1, 2, 2, 2, false },
+			{ 2, 1, -1, 2, 2, 2, 2, false },
+		};
+	} else if (scaleFactor == 4) {
+		*scratchDescs = {
+			{ "nnedi3_vertical", 1, 2 },
+			{ "nnedi3_horizontal", 2, 2 },
+			{ "nnedi3_vertical2", 2, 4 },
+			{ "nnedi3_horizontal2", 4, 4 },
+		};
+		*stageDescs = {
+			{ 0, -1, 0, 1, 1, 1, 2, false },
+			{ 2, 0, 1, 1, 2, 2, 2, false },
+			{ 1, 1, 2, 2, 2, 2, 4, false },
+			{ 2, 2, 3, 2, 4, 4, 4, false },
+			{ 3, 3, -1, 4, 4, 4, 4, true },
+		};
+	} else {
+		return false;
 	}
-	return ids;
-}
-
-std::string TextureShaderCache::DebugGetShaderString(const std::string &idstr, DebugShaderType type, DebugShaderStringType stringType) {
-	uint32_t id = 0;
-	sscanf(idstr.c_str(), "%08x", &id);
-	auto iter = depalCache_.find(id);
-	if (iter == depalCache_.end())
-		return "";
-	switch (stringType) {
-	case SHADER_STRING_SHORT_DESC:
-		return idstr;
-	case SHADER_STRING_SOURCE_CODE:
-		return iter->second->code;
-	default:
-		return "";
-	}
+	return true;
 }

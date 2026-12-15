@@ -59,6 +59,7 @@ struct VTimer : public KernelObject {
 			return;
 
 		Do(p, nvt);
+		TerminateLoadedCString(p, nvt.name);
 		if (s < 2) {
 			u32 memoryPtr;
 			Do(p, memoryPtr);
@@ -83,6 +84,17 @@ static u64 __getVTimerCurrentTime(VTimer* vt) {
 	return vt->nvt.current + __getVTimerRunningTime(vt);
 }
 
+// A timer that's cancelled, stopped or given a new handler while its interrupt is pending doesn't run
+// (threads/vtimers/pending/cancelpending). The entry stays, as an id that's never valid, for the
+// interrupt to pop: see sceKernelDeleteVTimer.
+static void __KernelForgetPendingVTimer(SceUID id) {
+	for (SceUID &pending : vtimers) {
+		if (pending == id) {
+			pending = 0;
+		}
+	}
+}
+
 static int __KernelCancelVTimer(SceUID id) {
 	u32 error;
 	VTimer *vt = kernelObjects.Get<VTimer>(id, error);
@@ -91,6 +103,7 @@ static int __KernelCancelVTimer(SceUID id) {
 	}
 
 	CoreTiming::UnscheduleEvent(vtimerTimer, id);
+	__KernelForgetPendingVTimer(id);
 	vt->nvt.handlerAddr = 0;
 	return 0;
 }
@@ -138,19 +151,27 @@ public:
 
 	bool run(PendingInterrupt &pend) override {
 		u32 error;
+		if (vtimers.empty()) {
+			return false;
+		}
 		SceUID vtimerID = vtimers.front();
 
 		VTimer *vtimer = kernelObjects.Get<VTimer>(vtimerID, error);
-
-		if (error)
+		if (error) {
+			// Deleted (or cancelled, stopped or given a new handler) while its interrupt was pending.
+			// handleResult won't run, so it's popped here.
+			WARN_LOG(Log::sceKernel, "Ignoring deleted or cancelled vtimer %08x", vtimerID);
+			vtimers.pop_front();
 			return false;
+		}
 
 		// Reserve some stack space for arguments.
 		u32 argArea = currentMIPS->r[MIPS_REG_SP];
 		currentMIPS->r[MIPS_REG_SP] -= HANDLER_STACK_SPACE;
-
-		Memory::Write_U64(vtimer->nvt.schedule, argArea - 16);
-		Memory::Write_U64(__getVTimerCurrentTime(vtimer), argArea - 8);
+		if (Memory::IsValidRange(argArea - HANDLER_STACK_SPACE, HANDLER_STACK_SPACE)) {
+			Memory::WriteUnchecked_U64(vtimer->nvt.schedule, argArea - 16);
+			Memory::WriteUnchecked_U64(__getVTimerCurrentTime(vtimer), argArea - 8);
+		}
 
 		currentMIPS->pc = vtimer->nvt.handlerAddr;
 		currentMIPS->r[MIPS_REG_A0] = vtimer->GetUID();
@@ -229,7 +250,7 @@ u32 sceKernelCreateVTimer(const char *name, u32 optParamAddr) {
 	vtimer->nvt.name[KERNELOBJECT_MAX_NAME_LENGTH] = '\0';
 
 	if (optParamAddr != 0) {
-		u32 size = Memory::Read_U32(optParamAddr);
+		u32 size = Memory::ReadOrException_U32(optParamAddr);
 		if (size > 4)
 			WARN_LOG_REPORT_ONCE(vtimeropt, Log::sceKernel, "sceKernelCreateVTimer(%s) unsupported options parameter, size = %d", name, size);
 	}
@@ -244,12 +265,9 @@ u32 sceKernelDeleteVTimer(SceUID uid) {
 		return hleLogError(Log::sceKernel, error, "bad timer ID");
 	}
 
-	for (std::list<SceUID>::iterator it = vtimers.begin(); it != vtimers.end(); ++it) {
-		if (*it == vt->GetUID()) {
-			vtimers.erase(it);
-			break;
-		}
-	}
+	// Its entry in vtimers stays: each one belongs to a pending interrupt, which pops it when it runs
+	// (or right away, finding the timer gone), so erasing it here would hand that interrupt to the
+	// next timer's entry, or to an empty list if the handler is deleting its own timer.
 
 	return hleLogDebugOrError(Log::sceKernel, kernelObjects.Destroy<VTimer>(uid));
 }
@@ -261,8 +279,9 @@ u32 sceKernelGetVTimerBase(SceUID uid, u32 baseClockAddr) {
 		return hleLogError(Log::sceKernel, error, "bad timer ID");
 	}
 
-	if (Memory::IsValidAddress(baseClockAddr))
-		Memory::Write_U64(vt->nvt.base, baseClockAddr);
+	if (Memory::IsValid4AlignedRange(baseClockAddr, 8)) {
+		Memory::WriteUnchecked_U64(vt->nvt.base, baseClockAddr);
+	}
 
 	return hleLogDebug(Log::sceKernel, 0);
 }
@@ -285,9 +304,9 @@ u32 sceKernelGetVTimerTime(SceUID uid, u32 timeClockAddr) {
 	}
 
 	u64 time = __getVTimerCurrentTime(vt);
-	if (Memory::IsValidAddress(timeClockAddr))
-		Memory::Write_U64(time, timeClockAddr);
-
+	if (Memory::IsValid4AlignedRange(timeClockAddr, 8)) {
+		Memory::WriteUnchecked_U64(time, timeClockAddr);
+	}
 	return hleLogDebug(Log::sceKernel, 0);
 }
 
@@ -319,10 +338,13 @@ u32 sceKernelSetVTimerTime(SceUID uid, u32 timeClockAddr) {
 	if (!vt) {
 		return hleLogError(Log::sceKernel, error, "bad timer ID");
 	}
-
-	u64 time = Memory::Read_U64(timeClockAddr);
-	if (Memory::IsValidAddress(timeClockAddr))
-		Memory::Write_U64(__KernelSetVTimer(vt, time), timeClockAddr);
+	
+	if (Memory::IsValid4AlignedRange(timeClockAddr, 8)) {
+		u64 time = Memory::ReadUnchecked_U64(timeClockAddr);
+		Memory::WriteUnchecked_U64(__KernelSetVTimer(vt, time), timeClockAddr);
+	} else {
+		_dbg_assert_(false);
+	}
 
 	return hleLogDebug(Log::sceKernel, 0);
 }
@@ -375,6 +397,7 @@ static void __stopVTimer(VTimer *vt) {
 	vt->nvt.current = __getVTimerCurrentTime(vt);
 	vt->nvt.active = 0;
 	vt->nvt.base = 0;
+	__KernelForgetPendingVTimer(vt->GetUID());
 }
 
 u32 sceKernelStopVTimer(SceUID uid) {
@@ -409,8 +432,15 @@ u32 sceKernelSetVTimerHandler(SceUID uid, u32 scheduleAddr, u32 handlerFuncAddr,
 	}
 
 	hleEatCycles(2000);
+	u64 schedule;
+	if (!Memory::IsValidAddress(scheduleAddr)) {
+		ERROR_LOG(Log::sceKernel, "sceKernelSetVTimerHandler: invalid schedule address %08x", scheduleAddr);
+		schedule = 0;
+	} else {
+		schedule = Memory::ReadUnchecked_U64(scheduleAddr);
+	}
 
-	u64 schedule = Memory::Read_U64(scheduleAddr);
+	__KernelForgetPendingVTimer(uid);
 	vt->nvt.handlerAddr = handlerFuncAddr;
 	if (handlerFuncAddr) {
 		vt->nvt.commonAddr = commonAddr;
@@ -434,6 +464,7 @@ u32 sceKernelSetVTimerHandlerWide(SceUID uid, u64 schedule, u32 handlerFuncAddr,
 		return hleLogError(Log::sceKernel, error, "bad timer ID");
 	}
 
+	__KernelForgetPendingVTimer(uid);
 	vt->nvt.handlerAddr = handlerFuncAddr;
 	if (handlerFuncAddr) {
 		vt->nvt.commonAddr = commonAddr;
@@ -461,9 +492,9 @@ u32 sceKernelReferVTimerStatus(SceUID uid, u32 statusAddr) {
 		return hleLogError(Log::sceKernel, error, "bad timer ID");
 	}
 
-	if (Memory::IsValidAddress(statusAddr)) {
+	if (Memory::IsValid4AlignedAddress(statusAddr)) {
 		NativeVTimer status = vt->nvt;
-		u32 size = Memory::Read_U32(statusAddr);
+		u32 size = Memory::ReadUnchecked_U32(statusAddr);
 		status.current = __getVTimerCurrentTime(vt);
 		Memory::Memcpy(statusAddr, &status, std::min(size, (u32)sizeof(status)), "VTimerStatus");
 	}
@@ -472,7 +503,7 @@ u32 sceKernelReferVTimerStatus(SceUID uid, u32 statusAddr) {
 }
 
 // Not sure why this is exposed...
-void _sceKernelReturnFromTimerHandler() {
+void _sceKernelReturnFromTimerHandler(MIPSState *mips) {
 	ERROR_LOG_REPORT(Log::sceKernel,"_sceKernelReturnFromTimerHandler - should not be called!");
 	return hleNoLogVoid();
 }

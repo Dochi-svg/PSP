@@ -131,6 +131,11 @@ struct PSPFileInfo {
 	u32 sectorSize = 0;
 };
 
+// Generates the FAT 8.3 short names for a directory listing, one per entry and in the same order.
+// Games read these out of d_private in sceIoDread and may then open files by them - see the long
+// comment in FileSystem.cpp, including what's still unverified against hardware.
+void GenerateFatShortNames(const std::vector<PSPFileInfo> &listing, std::vector<std::string> *shortNames);
+
 
 class IFileSystem {
 public:
@@ -144,14 +149,19 @@ public:
 	virtual size_t   ReadFile(u32 handle, u8 *pointer, s64 size, int &usec) = 0;
 	virtual size_t   WriteFile(u32 handle, const u8 *pointer, s64 size) = 0;
 	virtual size_t   WriteFile(u32 handle, const u8 *pointer, s64 size, int &usec) = 0;
-	virtual size_t   SeekFile(u32 handle, s32 position, FileMove type) = 0;
+	virtual size_t   SeekFile(u32 handle, s64 position, FileMove type) = 0;
 	virtual PSPFileInfo GetFileInfo(std::string filename) = 0;
 	virtual PSPFileInfo GetFileInfoByHandle(u32 handle) = 0;  // Mainly used for debugging.
 	virtual bool     OwnsHandle(u32 handle) = 0;
 	virtual bool     MkDir(const std::string &dirname) = 0;
 	virtual bool     RmDir(const std::string &dirname) = 0;
 	virtual int      RenameFile(const std::string &from, const std::string &to) = 0;
+	// Like RenameFile, but 'to' is a full path, so the file can go to another directory.
+	virtual int      MoveFileToPath(const std::string &from, const std::string &to) { return -1; }
 	virtual bool     RemoveFile(const std::string &filename) = 0;
+	// Sets or clears the FAT read-only attribute, as sceIoChstat does. Defaults to "can't", which
+	// is right for read-only filesystems and for hosts that can't express it.
+	virtual bool     SetFileWritable(const std::string &filename, bool writable) { return false; }
 	virtual int      Ioctl(u32 handle, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 outlen, int &usec) = 0;
 	virtual PSPDevType DevType(u32 handle) = 0;
 	virtual FileSystemFlags Flags() const = 0;
@@ -177,7 +187,7 @@ public:
 	size_t   ReadFile(u32 handle, u8 *pointer, s64 size, int &usec) override {return 0;}
 	size_t   WriteFile(u32 handle, const u8 *pointer, s64 size) override {return 0;}
 	size_t   WriteFile(u32 handle, const u8 *pointer, s64 size, int &usec) override {return 0;}
-	size_t   SeekFile(u32 handle, s32 position, FileMove type) override {return 0;}
+	size_t   SeekFile(u32 handle, s64 position, FileMove type) override {return 0;}
 	PSPFileInfo GetFileInfo(std::string filename) override {PSPFileInfo f; return f;}
 	PSPFileInfo GetFileInfoByHandle(u32 handle) override {PSPFileInfo f; return f;}
 	bool     OwnsHandle(u32 handle) override {return false;}

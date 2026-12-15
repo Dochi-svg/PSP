@@ -1,10 +1,12 @@
 #import "IAPManager.h"
 #import <UIKit/UIKit.h>
-#import "ViewControllerCommon.h"
+#import "ViewController.h"
 #include "Common/System/Request.h"
 #include "Common/Log.h"
 
 #include "../ppsspp_config.h"
+
+#if PPSSPP_PLATFORM(IOS_APP_STORE)
 
 // Only one operation can be in progress at once.
 @implementation IAPManager {
@@ -30,12 +32,6 @@
 	}
 #endif
 	return self;
-}
-
-- (void)startObserving {
-#ifdef USE_IAP
-	[[SKPaymentQueue defaultQueue] addTransactionObserver:self];
-#endif
 }
 
 - (BOOL)isGoldUnlocked {
@@ -128,19 +124,24 @@
 		switch (transaction.transactionState) {
 			case SKPaymentTransactionStatePurchased:
 			case SKPaymentTransactionStateRestored:
-				NSLog(transaction.transactionState == SKPaymentTransactionStatePurchased ? @"IAP Purchase" : @"IAP Restore");
+				NSLog(@"%@", transaction.transactionState == SKPaymentTransactionStatePurchased ? @"IAP Purchase" : @"IAP Restore");
 				// Perform the unlock (updaing the variable and switching the icon).
 				[self unlockGold];
 				[[SKPaymentQueue defaultQueue] finishTransaction:transaction];
-				g_requestManager.PostSystemSuccess(_pendingRequestID, "", 0);
-				_pendingRequestID = 0;
+				// The queue also delivers transactions we didn't ask for, like unfinished ones at startup.
+				if (_pendingRequestID != 0) {
+					g_requestManager.PostSystemSuccess(_pendingRequestID, "", 0);
+					_pendingRequestID = 0;
+				}
 				break;
 			case SKPaymentTransactionStateFailed:
 				NSLog(@"[IAPManager] Purchase failed (requestID: %d): %@", _pendingRequestID, transaction.error.localizedDescription);
 				[[SKPaymentQueue defaultQueue] finishTransaction:transaction];
 				// Optionally post failure callback here
-				g_requestManager.PostSystemFailure(_pendingRequestID);
-				_pendingRequestID = 0;
+				if (_pendingRequestID != 0) {
+					g_requestManager.PostSystemFailure(_pendingRequestID);
+					_pendingRequestID = 0;
+				}
 				break;
 			default:
 				break;
@@ -198,12 +199,9 @@ static bool SafeStringEqual(NSString *a, NSString *b) {
 												  completionHandler:^(NSError * _Nullable error) {
 				if (error) {
 					NSLog(@"[IAPManager] Failed to set Gold icon to %@: %@", desiredIcon, error.localizedDescription);
-					[sharedViewController hideKeyboard];
 				} else {
 					NSLog(@"Icon update succeeded.");
 					NSLog(@"Current icon name: %@", [[UIApplication sharedApplication] alternateIconName]);
-					// Here we need to call hideKeyboard.
-					[sharedViewController hideKeyboard];
 				}
 			}];
 			NSLog(@"Icon update to %@ dispatched, waiting for response.", desiredIcon);
@@ -229,3 +227,5 @@ static bool SafeStringEqual(NSString *a, NSString *b) {
 #endif
 
 @end
+
+#endif

@@ -94,6 +94,8 @@
 #define OUT_VD          0x100000000000ULL
 
 #define IS_SYSCALL      0x200000000000ULL
+// Moves the PC somewhere the compiler can't see (eret), so the block ends after it.
+#define ENDS_BLOCK      0x400000000000ULL
 
 #ifndef CDECL
 #define CDECL
@@ -122,7 +124,7 @@ struct MIPSInfo {
 };
 
 typedef void (CDECL *MIPSDisFunc)(MIPSOpcode opcode, uint32_t pc, char *out, size_t outSize);
-typedef void (CDECL *MIPSInterpretFunc)(MIPSOpcode opcode);
+typedef void (CDECL *MIPSInterpretFunc)(MIPSState *mips, MIPSOpcode opcode);
 
 namespace MIPSComp {
 	class MIPSFrontendInterface;
@@ -131,11 +133,22 @@ namespace MIPSComp {
 void MIPSCompileOp(MIPSOpcode op, MIPSComp::MIPSFrontendInterface *jit);
 void MIPSDisAsm(MIPSOpcode op, u32 pc, char *out, size_t outSize, bool tabsToSpaces = false);
 MIPSInfo MIPSGetInfo(MIPSOpcode op);
-void MIPSInterpret(MIPSOpcode op); //only for those rare ones
-int MIPSInterpret_RunUntil(u64 globalTicks);
+void MIPSInterpret(MIPSState *mips, MIPSOpcode op); //only for those rare ones
+int MIPSInterpret_RunUntil(MIPSState *mips, u64 globalTicks);
+// Runs until the downcount goes negative, without CoreTiming or breakpoints. For the Media Engine.
+void MIPSInterpret_RunDowncount(MIPSState *mips);
 MIPSInterpretFunc MIPSGetInterpretFunc(MIPSOpcode op);
+
+// MIPSInterpret for the JIT backends' interpreter fallback (CompIR_Interpret), which calls it from
+// generated code, with the opcode as a plain u32.
+void CDECL MIPSInterpretTrampoline(u32 op, MIPSState *mips);
 
 int MIPSGetInstructionCycleEstimate(MIPSOpcode op);
 int MIPSGetMemoryAccessSize(MIPSOpcode op);
 const char *MIPSGetName(MIPSOpcode op);
 std::string MIPSDisasmAt(u32 compilerPC);
+
+// Generates the full contents of Core/MIPS/InterpreterDispatch.cpp: a fast switch-tree
+// int ExecInstruction(MIPSState *mips, MIPSOpcode op) dispatcher, derived from the tables in
+// MIPSTables.cpp. See GenerateInterpreterDispatch()'s comment (in the .cpp) for details.
+std::string GenerateInterpreterDispatch();

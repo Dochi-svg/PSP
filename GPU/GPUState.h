@@ -17,6 +17,8 @@
 
 #pragma once
 
+// Note: GPU statistics are in GPU.h.
+
 #include "ppsspp_config.h"
 
 #include "Common/CommonTypes.h"
@@ -24,11 +26,11 @@
 #include "GPU/GPU.h"
 #include "GPU/ge_constants.h"
 #include "GPU/Common/ShaderCommon.h"
-#include "Common/Math/SIMDHeaders.h"
+#include "Common/Math/lin/vec3.h"
 
 class PointerWrap;
 
-struct GPUgstate {
+struct GEState {
 	// Getting rid of this ugly union in favor of the accessor functions
 	// might be a good idea....
 	union {
@@ -59,7 +61,7 @@ struct GPUgstate {
 				region2,
 				lightingEnable,
 				lightEnable[4],
-				depthClampEnable,
+				depthClipEnable,
 				cullfaceEnable,
 				textureMapEnable,  // 0x1E GE_CMD_TEXTUREMAPENABLE
 				fogEnable,
@@ -375,20 +377,30 @@ struct GPUgstate {
 	int getScissorY1() const { return (scissor1 >> 10) & 0x3FF; }
 	int getScissorX2() const { return scissor2 & 0x3FF; }
 	int getScissorY2() const { return (scissor2 >> 10) & 0x3FF; }
+
+	// When drawing, these registers do weird stuff. Must be set to 0 for normal behavior.
 	int getRegionRateX() const { return 0x100 + (region1 & 0x3FF); }
 	int getRegionRateY() const { return 0x100 + ((region1 >> 10) & 0x3FF); }
+
+	// However when testing for bbox culling, these do act like X1/X2.
+	int getRegionX1() const { return (region1 & 0x3FF); }
+	int getRegionY1() const { return (region1 >> 10) & 0x3FF; }
 	int getRegionX2() const { return (region2 & 0x3FF); }
 	int getRegionY2() const { return (region2 >> 10) & 0x3FF; }
 
-	bool isDepthClampEnabled() const { return depthClampEnable & 1; }
+	bool isDepthClipEnabled() const { return depthClipEnable & 1; }
 
 	// Note that the X1/Y1/Z1 here does not mean the upper-left corner, but half the dimensions. X2/Y2/Z2 are the center.
 	float getViewportXScale() const { return getFloat24(viewportxscale); }
 	float getViewportYScale() const { return getFloat24(viewportyscale); }
 	float getViewportZScale() const { return getFloat24(viewportzscale); }
+	// TODO: Rename to offset?
 	float getViewportXCenter() const { return getFloat24(viewportxcenter); }
 	float getViewportYCenter() const { return getFloat24(viewportycenter); }
 	float getViewportZCenter() const { return getFloat24(viewportzcenter); }
+
+	Lin::Vec3 getViewportScale() const { return Lin::Vec3(getViewportXScale(), getViewportYScale(), getViewportZScale()); }
+	Lin::Vec3 getViewportOffset() const { return Lin::Vec3(getViewportXCenter(), getViewportYCenter(), getViewportZCenter()); }
 
 	// Fixed 12.4 point.
 	int getOffsetX16() const { return offsetx & 0xFFFF; }
@@ -427,6 +439,8 @@ struct GPUgstate {
 	static void Reset();
 	void Save(u32_le *ptr);
 	void Restore(const u32_le *ptr);
+	// oldLayout: PPSSPP's layout before savedContextVersion 1, with the matrices as raw floats.
+	void Restore(const u32_le *ptr, bool oldLayout);
 };
 
 bool vertTypeIsSkinningEnabled(u32 vertType);
@@ -445,42 +459,43 @@ struct UVScale {
 	float uOff, vOff;
 };
 
-#define FLAG_BIT(x) (1 << x)
+#define FLAG_BIT(x) (u32)(1U << x)
 
 // These flags are mainly to make sure that we make decisions on code path in a single
 // location. Sometimes we need to take things into account in multiple places, it helps
 // to centralize into flags like this. They're also fast to check since the cache line
 // will be hot.
 // NOTE: Do not forget to update the string array at the end of GPUState.cpp!
-enum {
+enum : u32 {
 	GPU_USE_DUALSOURCE_BLEND = FLAG_BIT(0),
 	GPU_USE_LIGHT_UBERSHADER = FLAG_BIT(1),
 	GPU_USE_FRAGMENT_TEST_CACHE = FLAG_BIT(2),
 	GPU_USE_VS_RANGE_CULLING = FLAG_BIT(3),
 	GPU_USE_BLEND_MINMAX = FLAG_BIT(4),
 	GPU_USE_LOGIC_OP = FLAG_BIT(5),
-	GPU_USE_FRAGMENT_UBERSHADER = FLAG_BIT(6),
-	GPU_USE_TEXTURE_NPOT = FLAG_BIT(7),
+	GPU_USE_SHADER_LOD_BIAS = FLAG_BIT(6),  // The sampler ignores the LOD bias (MoltenVK), so the shader applies it.
+	// ScreenLinearColors in compat.ini: colors and fog interpolated linearly in screen space, like the GE, except on
+	// draws crossing the near plane. Needs highp in the fragment shader.
+	GPU_USE_SCREEN_LINEAR_COLOR = FLAG_BIT(7),
 	GPU_USE_ANISOTROPY = FLAG_BIT(8),
 	GPU_USE_CLEAR_RAM_HACK = FLAG_BIT(9),
-	GPU_USE_INSTANCE_RENDERING = FLAG_BIT(10),
-	GPU_USE_VERTEX_TEXTURE_FETCH = FLAG_BIT(11),
-	GPU_USE_TEXTURE_FLOAT = FLAG_BIT(12),
+	// Free bit: 10-12
 	GPU_USE_16BIT_FORMATS = FLAG_BIT(13),
 	GPU_USE_DEPTH_CLAMP = FLAG_BIT(14),
-	GPU_USE_TEXTURE_LOD_CONTROL = FLAG_BIT(15),
+	GPU_USE_SAMPLER_LOD_CONTROL = FLAG_BIT(15),
 	GPU_USE_DEPTH_TEXTURE = FLAG_BIT(16),
-	GPU_USE_ACCURATE_DEPTH = FLAG_BIT(17),
-	GPU_USE_GS_CULLING = FLAG_BIT(18),  // Geometry shader
+	// Free bit: 17
+	// Free bit: 18
 	GPU_USE_FRAMEBUFFER_ARRAYS = FLAG_BIT(19),
 	GPU_USE_FRAMEBUFFER_FETCH = FLAG_BIT(20),
-	GPU_SCALE_DEPTH_FROM_24BIT_TO_16BIT = FLAG_BIT(21),
+	GPU_USE_FULL_PRECISION_IN_FRAGMENT = FLAG_BIT(21),  // Required for the min-max/depthclamp in fragment shader stuff
 	GPU_ROUND_FRAGMENT_DEPTH_TO_16BIT = FLAG_BIT(22),
 	GPU_ROUND_DEPTH_TO_16BIT = FLAG_BIT(23),  // Can be disabled either per game or if we use a real 16-bit depth buffer
 	GPU_USE_CLIP_DISTANCE = FLAG_BIT(24),
 	GPU_USE_CULL_DISTANCE = FLAG_BIT(25),
 	GPU_USE_SHADER_BLENDING = FLAG_BIT(26),  // This is set to false when skip buffer effects is enabled and GPU_USE_FRAMEBUFFER_FETCH is not.
-
+	GPU_USE_NONBUFFERED_FLIP = FLAG_BIT(27),  // We use a flip hack to pretend the coordinate system is right-side-up, except if buffered rendering is off.
+	GPU_USE_PRE_ROTATION = FLAG_BIT(28),
 	// VR flags (reserved or in-use)
 	GPU_USE_VIRTUAL_REALITY = FLAG_BIT(29),
 	GPU_USE_SINGLE_PASS_STEREO = FLAG_BIT(30),
@@ -501,11 +516,9 @@ enum class SubmitType {
 	DRAW,
 	BEZIER,
 	SPLINE,
-	HW_BEZIER,
-	HW_SPLINE,
 };
 
-extern GPUgstate gstate;
+extern GEState gstate;
 
 struct GPUStateCache {
 	bool Use(u32 flags) const { return (useFlags_ & flags) != 0; } // Return true if ANY of flags are true.
@@ -526,15 +539,19 @@ struct GPUStateCache {
 	bool IsDirty(u64 what) const {
 		return (dirty & what) != 0ULL;
 	}
-	void SetUseShaderDepal(ShaderDepalMode mode) {
-		if (mode != shaderDepalMode) {
-			shaderDepalMode = mode;
-			Dirty(DIRTY_FRAGMENTSHADER_STATE);
+
+	void AdvanceVerts(u32 vertType, int count, int bytesRead) {
+		if ((vertType & GE_VTYPE_IDX_MASK) != GE_VTYPE_IDX_NONE) {
+			const int indexShift = ((vertType & GE_VTYPE_IDX_MASK) >> GE_VTYPE_IDX_SHIFT) - 1;
+			indexAddr += count << indexShift;
+		} else {
+			vertexAddr += bytesRead;
 		}
 	}
-	void SetTextureFullAlpha(bool fullAlpha) {
-		if (fullAlpha != textureFullAlpha) {
-			textureFullAlpha = fullAlpha;
+
+	void SetTextureSolidAlpha(bool solidAlpha) {
+		if (solidAlpha != textureSolidAlpha) {
+			textureSolidAlpha = solidAlpha;
 			Dirty(DIRTY_FRAGMENTSHADER_STATE | DIRTY_TEX_ALPHA_MUL);
 		}
 	}
@@ -544,6 +561,12 @@ struct GPUStateCache {
 			Dirty(DIRTY_FRAGMENTSHADER_STATE);
 			if (need)
 				Dirty(DIRTY_TEXCLAMP);
+		}
+	}
+	void SetTruncateBilinear(bool truncate) {
+		if (truncate != truncateBilinear) {
+			truncateBilinear = truncate;
+			Dirty(DIRTY_FRAGMENTSHADER_STATE);
 		}
 	}
 	void SetTextureIs3D(bool is3D) {
@@ -560,12 +583,6 @@ struct GPUStateCache {
 	}
 	void SetTextureIsVideo(bool isVideo) {
 		textureIsVideo = isVideo;
-	}
-	void SetTextureIsBGRA(bool isBGRA) {
-		if (bgraTexture != isBGRA) {
-			bgraTexture = isBGRA;
-			Dirty(DIRTY_FRAGMENTSHADER_STATE);
-		}
 	}
 	void SetTextureIsFramebuffer(bool isFramebuffer) {
 		if (textureIsFramebuffer != isFramebuffer) {
@@ -585,21 +602,6 @@ struct GPUStateCache {
 		return useFlags_;
 	}
 
-	void UpdateUVScaleOffset() {
-#if defined(_M_SSE)
-		__m128i values = _mm_slli_epi32(_mm_load_si128((const __m128i *)&gstate.texscaleu), 8);
-		_mm_storeu_si128((__m128i *)&uv, values);
-#elif PPSSPP_ARCH(ARM_NEON)
-		const uint32x4_t values = vshlq_n_u32(vld1q_u32((const u32 *)&gstate.texscaleu), 8);
-		vst1q_u32((u32 *)&uv, values);
-#else
-		uv.uScale = getFloat24(gstate.texscaleu);
-		uv.vScale = getFloat24(gstate.texscalev);
-		uv.uOff = getFloat24(gstate.texoffsetu);
-		uv.vOff = getFloat24(gstate.texoffsetv);
-#endif
-	}
-
 private:
 	u32 useFlags_;
 public:
@@ -612,22 +614,27 @@ public:
 	bool usingDepth;  // For deferred depth copies.
 	bool clearingDepth;
 
-	bool textureFullAlpha;
+	bool textureSolidAlpha;
 	bool vertexFullAlpha;
+
+	// The PSP CPU can only safely modify textures *between* syncs, so we can safely cache textures without
+	// rehashing until the next sync. So for each texture we keep track which sync index we actually updated
+	// it on.
+	int textureSyncTimeDomain;
 
 	int skipDrawReason;
 
-	UVScale uv;
-
-	bool bgraTexture;
 	bool needShaderTexClamp;
 	bool textureIsArray;
 	bool textureIsFramebuffer;
 	bool textureIsVideo;
+	// For a video texture, how many of its rows hold the frame (see CalcTexClamp).
+	int videoRows;
+	// And how many of its columns, 0 if not known.
+	int videoColumns;
 	bool useFlagsChanged;
 
 	float morphWeights[8];
-	u32 deferredVertTypeDirty;
 
 	u32 curTextureWidth;
 	u32 curTextureHeight;
@@ -636,18 +643,34 @@ public:
 	int curTextureXOffset;
 	int curTextureYOffset;
 	bool curTextureIs3D;
+	// TruncateBilinear (compat.ini) is on and the current sampler filters linearly. See FS_BIT_TRUNCATE_BILINEAR.
+	bool truncateBilinear;
 
-	float vpWidth;
-	float vpHeight;
-
-	float vpXOffset;
-	float vpYOffset;
-	float vpZOffset;
-	float vpWidthScale;
-	float vpHeightScale;
-	float vpDepthScale;
+	// Cached 4x4 products of the matrices.
+	// Useful for culling and extracing the final Z from vertices (so we can check if clipping is needed).
+	// Most often, world changes the most.
+	// We recompute viewproj when view or proj changes, and worldviewproj when world, view, or proj changes.
+	float viewproj[16];
+	float worldviewproj[16];
+	float cullMatrix[16];
+	bool viewportNearPlaneMatchesOutput;
+	// The viewport's near and far planes both fall on min or max Z where those are clipped (above 0, below 65535),
+	// so the min/max clip planes clip exactly where the GE does.
+	bool viewportZPlanesOnClipPlanes;
 
 	KnownVertexBounds vertBounds;
+	// Where the self-texturing draws since the last flush write, in the render target's pixels, x2/y2 exclusive.
+	// Empty when x1 >= x2.
+	DrawnBounds queuedSelfTextureDraws;
+	// TolerantDepthEqual: the current draw's EQUAL depth test is done as GEQUAL, with its Z raised by
+	// tolerantDepthEqualOffset (in the viewport Z offset uniform). See DepthTestFunctionForDraw.
+	bool tolerantDepthEqual;
+	// For Bugs::EQUAL_DEPTH_TEST_BROKEN: the current draw tests EQUAL, which the backend may then do with
+	// shaderDepthEqual.
+	bool depthEqualNeedsShader;
+	// The EQUAL depth test is done as GEQUAL, and the fragment shader discards what's in front of a copy of the
+	// depth buffer (bound where shader blending binds its framebuffer copy, which these draws then don't use).
+	bool shaderDepthEqual;
 
 	GEBufferFormat framebufFormat;
 	// Some games use a very specific masking setup to draw into the alpha channel of a 4444 target using the blue channel of a 565 target.
@@ -659,9 +682,6 @@ public:
 	// DST squared, used in Brave Story
 	bool dstSquared;
 
-	// U/V is 1:1 to pixels. Can influence texture sampling.
-	bool pixelMapped;
-
 	// TODO: These should be accessed from the current VFB object directly.
 	u32 curRTWidth;
 	u32 curRTHeight;
@@ -672,7 +692,7 @@ public:
 		if (xoff != curRTOffsetX || yoff != curRTOffsetY) {
 			curRTOffsetX = xoff;
 			curRTOffsetY = yoff;
-			Dirty(DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_PROJTHROUGHMATRIX);
+			Dirty(DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_FRAMEBUFFER_DIM);
 		}
 	}
 	int curRTOffsetX;
@@ -683,7 +703,23 @@ public:
 	int spline_num_points_u;
 
 	ShaderDepalMode shaderDepalMode;
-	GEBufferFormat depalFramebufferFormat;
+	GEBufferFormat depalTextureFormat;
+	// The pixelMapped that the depal uniform was last packed with (it turns bilinear depal off).
+	bool depalPixelMapped;
+	// CLUT8 depal from a 16-bit framebuffer: interpolate the CLUT for the high byte (see CanUseSmoothClut8).
+	bool depalSmoothClut8;
+	// CLUT8 depal: the byte of each pixel every pixel of the draw reads, plus one, or 0 when it varies (see
+	// ExpandRectangles). Next is set for the coming draw, and DirtyDepalForDraw moves it over.
+	u8 nextDepalLockedByte;
+	u8 depalLockedByte;
+
+	void SetShaderDepal(ShaderDepalMode mode, GEBufferFormat texFormat = {}) {
+		if (mode != shaderDepalMode || (mode != ShaderDepalMode::OFF && texFormat != depalTextureFormat)) {
+			shaderDepalMode = mode;
+			depalTextureFormat = texFormat;
+			Dirty(DIRTY_FRAGMENTSHADER_STATE);
+		}
+	}
 
 	u32 getRelativeAddress(u32 data) const {
 		u32 baseExtended = ((gstate.base & 0x000F0000) << 8) | data;
@@ -694,7 +730,6 @@ public:
 };
 
 class GPUInterface;
-class GPUDebugInterface;
+class GPUCommon;
 
 extern GPUStateCache gstate_c;
-

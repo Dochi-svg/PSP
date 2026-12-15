@@ -22,6 +22,7 @@
 
 #include "Common/UI/View.h"
 #include "Common/UI/ViewGroup.h"
+#include "Core/ConfigValues.h"
 #include "Core/CoreParameter.h"
 #include "Core/HLE/sceCtrl.h"
 #include "UI/EmuScreen.h"
@@ -178,6 +179,8 @@ struct TouchControlConfig;
 
 // Initializes the layout from Config. if a default layout does not exist, it sets up default values
 void InitPadLayout(TouchControlConfig *config, DeviceOrientation orientation, float xres, float yres, float globalScale = 1.15f);
+// Lets the controls use the full width when the side insets don't reach down to them.
+ViewLayoutMode TouchControlsLayoutMode();
 UI::ViewGroup *CreatePadLayout(const TouchControlConfig &config, float xres, float yres, bool *pause, ControlMapper *controlMapper);
 
 const int D_pad_Radius = 50;
@@ -233,6 +236,7 @@ private:
 	float lastTapRelease_ = 0.0f;
 	float lastTouchDown_ = 0.0f;
 	int dragPointerId_ = -1;
+	int analogStick_ = -1;  // The stick the current drag's analog stick gesture drives, or -1.
 	bool swipeLeftReleased_ = true;
 	bool swipeRightReleased_ = true;
 	bool swipeUpReleased_ = true;
@@ -363,9 +367,21 @@ namespace CustomKeyData {
 		{ ImageID::invalid(), VIRTKEY_TOGGLE_DEBUGGER },
 		{ ImageID::invalid(), VIRTKEY_PAUSE_NO_MENU },
 		{ ImageID::invalid(), VIRTKEY_TOGGLE_TILT },
+		{ ImageID("I_HOME"), CTRL_HOME },
 		// IMPORTANT: Only add at the end!
 	};
 	static_assert(ARRAY_SIZE(g_customKeyList) <= 64, "Too many key for a uint64_t bit mask");
+
+	// image and shape come straight from the ini and index the tables above, so anything that
+	// reads them has to run this first.
+	inline void Sanitize(ConfigCustomButton &cfg) {
+		if (cfg.image < 0 || cfg.image >= (int)ARRAY_SIZE(customKeyImages)) {
+			cfg.image = 0;
+		}
+		if (cfg.shape < 0 || cfg.shape >= (int)ARRAY_SIZE(customKeyShapes)) {
+			cfg.shape = 0;
+		}
+	}
 };
 
 // Gesture key only have virtual button that can work without constant press
@@ -409,6 +425,7 @@ namespace GestureKey {
 		VIRTKEY_AXIS_RIGHT_Y_MAX,
 		VIRTKEY_TOGGLE_DEBUGGER,
 		VIRTKEY_TOGGLE_TILT,
+		CTRL_HOME,
 	};
 }
 

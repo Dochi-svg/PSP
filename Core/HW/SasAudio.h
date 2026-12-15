@@ -22,6 +22,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include "Common/CommonTypes.h"
 #include "Core/HW/BufferQueue.h"
 #include "Core/HW/SasReverb.h"
@@ -112,6 +114,9 @@ public:
 	void DoState(PointerWrap &p);
 
 	u32 GetReadPtr() const { return read_; }
+
+	// Decodes a whole VAG body (without the header) from host memory, up to the end flag. No looping.
+	static void DecodeAll(const u8 *data, size_t size, std::vector<s16> *out);
 
 private:
 	s16 samples[28]{};
@@ -318,6 +323,7 @@ public:
 	// Applies reverb to send buffer, according to waveformEffect.
 	void ApplyWaveformEffect();
 	void SetWaveformEffectType(int type);
+	void SetWaveformEffectParams(int delay, int feedback);
 	void WriteMixedOutput(s16 *outp, const s16 *inp, int leftVol, int rightVol);
 
 	void GetDebugText(char *text, size_t bufsize);

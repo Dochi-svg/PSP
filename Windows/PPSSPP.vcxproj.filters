@@ -29,9 +29,6 @@
     <Filter Include="Windows\GE Debugger">
       <UniqueIdentifier>{15f0e146-e39c-4bad-ba10-3c714a7dbf74}</UniqueIdentifier>
     </Filter>
-    <Filter Include="Other Platforms\Qt">
-      <UniqueIdentifier>{45191b1f-33c8-405c-a410-35fe2344d1d1}</UniqueIdentifier>
-    </Filter>
     <Filter Include="Other Platforms\SDL">
       <UniqueIdentifier>{5bfed059-8636-4b1e-a3cf-f948d645babb}</UniqueIdentifier>
     </Filter>
@@ -52,9 +49,6 @@
     </Filter>
     <Filter Include="Build\Actions">
       <UniqueIdentifier>{14abd855-ec8b-47a5-8b4c-eadcff122dc8}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Other Platforms\iOS\iCade">
-      <UniqueIdentifier>{ce617e38-1bc8-4eab-a3cb-d3d664116c91}</UniqueIdentifier>
     </Filter>
     <Filter Include="Build\CMake">
       <UniqueIdentifier>{8f39c005-9738-41c5-a8d8-cfc05bf178e8}</UniqueIdentifier>
@@ -102,9 +96,6 @@
     </ClCompile>
     <ClCompile Include="Debugger\Debugger_Disasm.cpp">
       <Filter>Windows\Debugger</Filter>
-    </ClCompile>
-    <ClCompile Include="EmuThread.cpp">
-      <Filter>Windows</Filter>
     </ClCompile>
     <ClCompile Include="XinputDevice.cpp">
       <Filter>Windows\Input</Filter>
@@ -175,9 +166,6 @@
     <ClCompile Include="GPU\WindowsGLContext.cpp">
       <Filter>Windows\System</Filter>
     </ClCompile>
-    <ClCompile Include="..\Qt\mainwindow.cpp">
-      <Filter>Other Platforms\Qt</Filter>
-    </ClCompile>
     <ClCompile Include="GPU\D3D11Context.cpp">
       <Filter>Windows\System</Filter>
     </ClCompile>
@@ -187,23 +175,14 @@
     <ClCompile Include="WASAPIContext.cpp">
       <Filter>Windows\System</Filter>
     </ClCompile>
+    <ClCompile Include="WASAPIMicrophone.cpp">
+      <Filter>Windows\System</Filter>
+    </ClCompile>
     <ClCompile Include="CaptureDevice.cpp">
       <Filter>Windows\Input</Filter>
     </ClCompile>
-    <ClCompile Include="GPU\WindowsVulkanContext.cpp">
-      <Filter>Windows\System</Filter>
-    </ClCompile>
-    <ClCompile Include="..\android\jni\AndroidJavaGLContext.cpp">
-      <Filter>Other Platforms\Android</Filter>
-    </ClCompile>
-    <ClCompile Include="..\android\jni\AndroidVulkanContext.cpp">
-      <Filter>Other Platforms\Android</Filter>
-    </ClCompile>
     <ClCompile Include="..\android\jni\app-android.cpp">
       <Filter>Other Platforms\Android</Filter>
-    </ClCompile>
-    <ClCompile Include="..\ios\SmartKeyboardMap.cpp">
-      <Filter>Other Platforms\iOS</Filter>
     </ClCompile>
     <ClCompile Include="..\libretro\LibretroGraphicsContext.cpp">
       <Filter>Other Platforms\libretro</Filter>
@@ -214,7 +193,7 @@
     <ClCompile Include="..\libretro\libretro.cpp">
       <Filter>Other Platforms\libretro</Filter>
     </ClCompile>
-    <ClCompile Include="..\libretro\libretro_vulkan.cpp">
+    <ClCompile Include="..\libretro\LibretroVulkanPresentation.cpp">
       <Filter>Other Platforms\libretro</Filter>
     </ClCompile>
     <ClCompile Include="..\libretro\LibretroD3D11Context.cpp">
@@ -223,9 +202,6 @@
     <ClCompile Include="..\libretro\LibretroGLContext.cpp">
       <Filter>Other Platforms\libretro</Filter>
     </ClCompile>
-    <ClCompile Include="..\Qt\QtMain.cpp">
-      <Filter>Other Platforms\Qt</Filter>
-    </ClCompile>
     <ClCompile Include="..\SDL\SDLGLGraphicsContext.cpp">
       <Filter>Other Platforms\SDL</Filter>
     </ClCompile>
@@ -233,9 +209,6 @@
       <Filter>Other Platforms\SDL</Filter>
     </ClCompile>
     <ClCompile Include="..\SDL\SDLMain.cpp">
-      <Filter>Other Platforms\SDL</Filter>
-    </ClCompile>
-    <ClCompile Include="..\SDL\SDLVulkanGraphicsContext.cpp">
       <Filter>Other Platforms\SDL</Filter>
     </ClCompile>
     <ClCompile Include="..\UWP\NKCodeFromWindowsSystem.cpp">
@@ -256,7 +229,7 @@
     <ClCompile Include="..\android\jni\AndroidAudio.cpp">
       <Filter>Other Platforms\Android</Filter>
     </ClCompile>
-    <ClCompile Include="..\android\jni\OpenSLContext.cpp">
+    <ClCompile Include="..\android\jni\OboeContext.cpp">
       <Filter>Other Platforms\Android</Filter>
     </ClCompile>
     <ClCompile Include="W32Util\ContextMenu.cpp">
@@ -326,9 +299,6 @@
     <ClInclude Include="Debugger\Debugger_Disasm.h">
       <Filter>Windows\Debugger</Filter>
     </ClInclude>
-    <ClInclude Include="EmuThread.h">
-      <Filter>Windows</Filter>
-    </ClInclude>
     <ClInclude Include="InputDevice.h">
       <Filter>Windows\Input</Filter>
     </ClInclude>
@@ -393,12 +363,6 @@
     <ClInclude Include="GPU\WindowsGLContext.h">
       <Filter>Windows\System</Filter>
     </ClInclude>
-    <ClInclude Include="GPU\WindowsGraphicsContext.h">
-      <Filter>Windows\System</Filter>
-    </ClInclude>
-    <ClInclude Include="..\Qt\mainwindow.h">
-      <Filter>Other Platforms\Qt</Filter>
-    </ClInclude>
     <ClInclude Include="GPU\D3D11Context.h">
       <Filter>Windows\System</Filter>
     </ClInclude>
@@ -408,6 +372,9 @@
     <ClInclude Include="WASAPIContext.h">
       <Filter>Windows\System</Filter>
     </ClInclude>
+    <ClInclude Include="WASAPIMicrophone.h">
+      <Filter>Windows\System</Filter>
+    </ClInclude>
     <ClInclude Include="..\ppsspp_config.h" />
     <ClInclude Include="CaptureDevice.h">
       <Filter>Windows\Input</Filter>
@@ -415,25 +382,10 @@
     <ClInclude Include="BufferLock.h">
       <Filter>Windows\Input</Filter>
     </ClInclude>
-    <ClInclude Include="GPU\WindowsVulkanContext.h">
-      <Filter>Windows\System</Filter>
-    </ClInclude>
-    <ClInclude Include="..\android\jni\AndroidGraphicsContext.h">
-      <Filter>Other Platforms\Android</Filter>
-    </ClInclude>
-    <ClInclude Include="..\android\jni\AndroidJavaGLContext.h">
-      <Filter>Other Platforms\Android</Filter>
-    </ClInclude>
-    <ClInclude Include="..\android\jni\AndroidVulkanContext.h">
-      <Filter>Other Platforms\Android</Filter>
-    </ClInclude>
     <ClInclude Include="..\android\jni\app-android.h">
       <Filter>Other Platforms\Android</Filter>
     </ClInclude>
     <ClInclude Include="..\ios\ViewController.h">
-      <Filter>Other Platforms\iOS</Filter>
-    </ClInclude>
-    <ClInclude Include="..\ios\PPSSPPUIApplication.h">
       <Filter>Other Platforms\iOS</Filter>
     </ClInclude>
     <ClInclude Include="..\ios\AppDelegate.h">
@@ -451,9 +403,6 @@
     <ClInclude Include="..\ios\iOSCoreAudio.h">
       <Filter>Other Platforms\iOS</Filter>
     </ClInclude>
-    <ClInclude Include="..\ios\SmartKeyboardMap.hpp">
-      <Filter>Other Platforms\iOS</Filter>
-    </ClInclude>
     <ClInclude Include="..\ios\SubtleVolume.h">
       <Filter>Other Platforms\iOS</Filter>
     </ClInclude>
@@ -464,6 +413,9 @@
       <Filter>Other Platforms\libretro</Filter>
     </ClInclude>
     <ClInclude Include="..\libretro\LibretroVulkanContext.h">
+      <Filter>Other Platforms\libretro</Filter>
+    </ClInclude>
+    <ClInclude Include="..\libretro\LibretroVulkanPresentation.h">
       <Filter>Other Platforms\libretro</Filter>
     </ClInclude>
     <ClInclude Include="..\libretro\libretro.h">
@@ -478,12 +430,6 @@
     <ClInclude Include="..\libretro\LibretroD3D11Context.h">
       <Filter>Other Platforms\libretro</Filter>
     </ClInclude>
-    <ClInclude Include="..\Qt\QtMain.h">
-      <Filter>Other Platforms\Qt</Filter>
-    </ClInclude>
-    <ClInclude Include="..\Qt\NKCodeFromQt.h">
-      <Filter>Other Platforms\Qt</Filter>
-    </ClInclude>
     <ClInclude Include="..\SDL\NKCodeFromSDL.h">
       <Filter>Other Platforms\SDL</Filter>
     </ClInclude>
@@ -494,12 +440,6 @@
       <Filter>Other Platforms\SDL</Filter>
     </ClInclude>
     <ClInclude Include="..\SDL\SDLJoystick.h">
-      <Filter>Other Platforms\SDL</Filter>
-    </ClInclude>
-    <ClInclude Include="..\SDL\SDLMain.h">
-      <Filter>Other Platforms\SDL</Filter>
-    </ClInclude>
-    <ClInclude Include="..\SDL\SDLVulkanGraphicsContext.h">
       <Filter>Other Platforms\SDL</Filter>
     </ClInclude>
     <ClInclude Include="..\UWP\NKCodeFromWindowsSystem.h">
@@ -523,7 +463,7 @@
     <ClInclude Include="..\android\jni\AndroidAudio.h">
       <Filter>Other Platforms\Android</Filter>
     </ClInclude>
-    <ClInclude Include="..\android\jni\OpenSLContext.h">
+    <ClInclude Include="..\android\jni\OboeContext.h">
       <Filter>Other Platforms\Android</Filter>
     </ClInclude>
     <ClInclude Include="..\android\jni\AndroidContentURI.h">
@@ -543,12 +483,6 @@
     </ClInclude>
     <ClInclude Include="..\libretro\retro_inline.h">
       <Filter>Other Platforms\libretro</Filter>
-    </ClInclude>
-    <ClInclude Include="..\ios\iCade\iCadeState.h">
-      <Filter>Other Platforms\iOS\iCade</Filter>
-    </ClInclude>
-    <ClInclude Include="..\ios\iCade\iCadeReaderView.h">
-      <Filter>Other Platforms\iOS\iCade</Filter>
     </ClInclude>
     <ClInclude Include="W32Util\DarkMode.h">
       <Filter>Windows\W32Util</Filter>
@@ -677,9 +611,6 @@
     <None Include="..\android\git-version-gen.sh">
       <Filter>Build</Filter>
     </None>
-    <None Include="..\ios\PPSSPPUIApplication.mm">
-      <Filter>Other Platforms\iOS</Filter>
-    </None>
     <None Include="..\ios\AppDelegate.mm">
       <Filter>Other Platforms\iOS</Filter>
     </None>
@@ -710,16 +641,7 @@
     <None Include="..\libretro\jni\Application.mk">
       <Filter>Other Platforms\libretro</Filter>
     </None>
-    <None Include="..\Qt\macbundle.sh">
-      <Filter>Other Platforms\Qt</Filter>
-    </None>
-    <None Include="..\SDL\macbundle.sh">
-      <Filter>Other Platforms\SDL</Filter>
-    </None>
     <None Include="..\SDL\SDLCocoaMetalLayer.mm">
-      <Filter>Other Platforms\SDL</Filter>
-    </None>
-    <None Include="..\SDL\SDLMain.mm">
       <Filter>Other Platforms\SDL</Filter>
     </None>
     <None Include="..\assets\compatvr.ini">
@@ -729,12 +651,6 @@
       <Filter>Build</Filter>
     </None>
     <None Include="zipup.cmd">
-      <Filter>Build</Filter>
-    </None>
-    <None Include="build-x64.cmd">
-      <Filter>Build</Filter>
-    </None>
-    <None Include="build-x86.cmd">
       <Filter>Build</Filter>
     </None>
     <None Include="..\Dockerfile">
@@ -755,9 +671,6 @@
     <None Include="..\.github\workflows\generateDockerLayer.yml">
       <Filter>Build\Actions</Filter>
     </None>
-    <None Include="..\android\buildassets.sh">
-      <Filter>Build</Filter>
-    </None>
     <None Include="..\ios\Launch Screen.storyboard">
       <Filter>Other Platforms\iOS</Filter>
     </None>
@@ -766,9 +679,6 @@
     </None>
     <None Include="..\ios\README.md">
       <Filter>Other Platforms\iOS</Filter>
-    </None>
-    <None Include="..\ios\iCade\iCadeReaderView.m">
-      <Filter>Other Platforms\iOS\iCade</Filter>
     </None>
     <None Include="..\cmake\Modules\FindMINIUPNPC.cmake">
       <Filter>Build\CMake</Filter>
@@ -789,9 +699,6 @@
       <Filter>Build\CMake</Filter>
     </None>
     <None Include="..\cmake\Modules\FindLIBZIP.cmake">
-      <Filter>Build\CMake</Filter>
-    </None>
-    <None Include="..\cmake\sdl\FindSDL2.cmake">
       <Filter>Build\CMake</Filter>
     </None>
     <None Include="..\cmake\Toolchains\raspberry.armv6.cmake">
@@ -845,6 +752,10 @@
     <None Include="..\assets\shaders\defaultshaders.ini">
       <Filter>assets</Filter>
     </None>
+    <None Include="..\assets\cheats.json">
+      <Filter>assets</Filter>
+    </None>
+    <None Include="..\AGENTS.md" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="ppsspp.rc">

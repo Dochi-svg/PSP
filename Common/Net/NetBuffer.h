@@ -23,11 +23,13 @@ class Buffer : public ::Buffer {
 public:
 	bool FlushSocket(uintptr_t sock, double timeout, bool *cancelled = nullptr);
 
-	bool ReadAllWithProgress(int fd, int knownSize, RequestProgress *progress);
+	// If you know the size of the file to read, pass it in knownSize, for best performance and for progress reporting.
+	// Fails once more than maxBytes have arrived.
+	bool ReadAllWithProgress(int fd, int knownSize, RequestProgress *progress, size_t maxBytes);
 
 	// < 0: error
 	// >= 0: number of bytes read
 	int Read(int fd, size_t sz);
 };
 
-}
+}  // namespace net

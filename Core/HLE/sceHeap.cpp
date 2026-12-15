@@ -62,6 +62,11 @@ void __HeapDoState(PointerWrap &p) {
 
 	if (s >= 2) {
 		Do(p, heapList);
+	} else if (p.mode == p.MODE_READ) {
+		for (auto &[_, heap] : heapList) {
+			delete heap;
+		}
+		heapList.clear();
 	}
 }
 
@@ -122,19 +127,28 @@ static u32 sceHeapAllocHeapMemoryWithOption(u32 heapAddr, u32 memSize, u32 param
 	u32 grain = 4;
 	// 0 is ignored.
 	if (paramsPtr != 0) {
-		u32 size = Memory::Read_U32(paramsPtr);
-		if (size < 8) {
-			return hleLogError(Log::HLE, 0, "invalid param size");
+		if (Memory::IsValid4AlignedRange(paramsPtr, 8)) {
+			u32 size = Memory::ReadUnchecked_U32(paramsPtr);
+			if (size < 8) {
+				return hleLogError(Log::HLE, 0, "invalid param size");
+			}
+			if (size > 8) {
+				WARN_LOG_REPORT(Log::HLE, "sceHeapAllocHeapMemoryWithOption(): unexpected param size %d", size);
+			}
+			grain = Memory::ReadUnchecked_U32(paramsPtr + 4);
 		}
-		if (size > 8) {
-			WARN_LOG_REPORT(Log::HLE, "sceHeapAllocHeapMemoryWithOption(): unexpected param size %d", size);
-		}
-		grain = Memory::Read_U32(paramsPtr + 4);
 	}
 
 	// There's 8 bytes at the end of every block, reserved.
+	if (memSize > 0xFFFFFF00) {
+		return hleLogError(Log::HLE, 0, "invalid size %08x", memSize);
+	}
 	memSize += 8;
 	u32 addr = heap->alloc.AllocAligned(memSize, grain, grain, true);
+	// This returns a pointer, so failure is null rather than the allocator's -1 (like sceKernelAllocHeapMemory).
+	if (addr == (u32)-1) {
+		return hleLogError(Log::HLE, 0, "failed to allocate %d bytes", memSize);
+	}
 	return hleLogDebug(Log::HLE, addr);
 }
 
@@ -172,14 +186,19 @@ static int sceHeapDeleteHeap(u32 heapAddr) {
 	}
 
 	heapList.erase(heapAddr);
+	userMemory.Free(heap->address);
 	delete heap;
 	return hleLogDebug(Log::HLE, 0);
 }
 
 static int sceHeapCreateHeap(const char* name, u32 heapSize, int attr, u32 paramsPtr) {
 	if (paramsPtr != 0) {
-		u32 size = Memory::Read_U32(paramsPtr);
-		WARN_LOG_REPORT(Log::HLE, "sceHeapCreateHeap(): unsupported options parameter, size = %d", size);
+		if (Memory::IsValid4AlignedAddress(paramsPtr)) {
+			u32 size = Memory::ReadUnchecked_U32(paramsPtr);
+			if (size > 4) {
+				WARN_LOG_REPORT(Log::HLE, "sceHeapCreateHeap(): unsupported options parameter, size = %d", size);
+			}
+		}
 	}	
 	if (!name) {
 		WARN_LOG_REPORT(Log::HLE, "sceHeapCreateHeap(): name is NULL");
@@ -211,9 +230,15 @@ static u32 sceHeapAllocHeapMemory(u32 heapAddr, u32 memSize) {
 	}
 
 	// There's 8 bytes at the end of every block, reserved.
+	if (memSize > 0xFFFFFF00) {
+		return hleLogError(Log::HLE, 0, "invalid size %08x", memSize);
+	}
 	memSize += 8;
 	// Always goes down, regardless of whether the heap is high or low.
 	u32 addr = heap->alloc.Alloc(memSize, true);
+	if (addr == (u32)-1) {
+		return hleLogError(Log::HLE, 0, "failed to allocate %d bytes", memSize);
+	}
 	return hleLogDebug(Log::HLE, addr);
 }
 

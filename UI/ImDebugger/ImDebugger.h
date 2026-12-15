@@ -31,7 +31,7 @@
 // * If windows/objects need state, prefix the class name with Im and just store straight in parent struct
 
 class MIPSDebugInterface;
-class GPUDebugInterface;
+class GPUCommon;
 struct ImConfig;
 
 // Snapshot of the MIPS CPU and other things we want to show diffs off.
@@ -93,6 +93,8 @@ struct ImConfig {
 	bool audioOutOpen;
 	bool paramSFOOpen;
 	bool jitViewerOpen;
+	bool cpuProfilerOpen;
+	bool frameProfileOpen;
 
 	// HLE explorer settings
 	// bool filterByUsed = true;
@@ -102,17 +104,23 @@ struct ImConfig {
 	int selectedSymbolModule = 0;
 	int selectedUtilityModule = 0;
 	int selectedThread = 0;
+	// Thread ID whose callstack to show, -1 to follow the current thread.
+	int callstackThreadId = -1;
+	int selectedCallstackFrame = -1;
 	int selectedKernelObject = 0;
 	int selectedFramebuffer = -1;
 	int selectedBreakpoint = -1;
 	int selectedMemCheck = -1;
+	int selectedRegBreakpoint = -1;
 	int selectedAtracCtx = 0;
+	int vfpuDisplayMode = 0;
 	int selectedMp3Ctx = 0;
 	int selectedAacCtx = 0;
 	int selectedMemoryBlock = 0;
 	u32 selectedMpegCtx = 0;
 
-	uint64_t selectedTexAddr = 0;
+	uint64_t selectedTexId = 0;
+	bool selectedTexSecondary = false;
 
 	bool realtimePixelPreview = false;
 	int breakCount = 0;
@@ -121,8 +129,20 @@ struct ImConfig {
 	int requesterToken;
 
 	bool sasShowAllVoices = false;
+	bool vertexListClipped = false;
 
 	float fbViewerZoom = 1.0f;
+
+	// Touch / mobile helpers.
+	bool quickScrollEnabled;     // Show the quick scroll strip on the right edge.
+
+	bool quickScrollCollapsed;  // Strip collapsed to a single small button.
+	bool forceKeyboard = false;         // Keyboard currently active (toggled from the bar). Asks the platform to keep the soft keyboard up.
+	bool showKeyboardToggle = true;     // Show the keyboard button in the bar. Hiding it also turns the keyboard off.
+	bool keyboardPersist = true;        // Keep the keyboard on after switching to another app and back.
+	int barHeight = 100;                // Menu bar height, in percent of the normal frame height (taller is easier to hit by touch).
+	int barLeftMargin = 0;              // Empty space left of the first bar button, in percent of the text height (keeps it clear of rounded screen corners).
+	bool compactMenu = false;           // Always use the single "Menu" dropdown (it's also chosen automatically on narrow screens).
 
 
 	// We use a separate ini file from the main PPSSPP config.
@@ -171,21 +191,31 @@ public:
 	ImDebugger();
 	~ImDebugger();
 
-	void Frame(MIPSDebugInterface *mipsDebug, GPUDebugInterface *gpuDebug, Draw::DrawContext *draw);
+	void Frame(MIPSDebugInterface *mipsDebug, GPUCommon *gpuDebug, Draw::DrawContext *draw);
 
 	// Should be called just before starting a step or run, so that things can
 	// save state that they can later compare with, to highlight changes.
 	void Snapshot(MIPSState *mips);
-	void SnapshotGPU(GPUDebugInterface *mips);
+	void SnapshotGPU(GPUCommon *mips);
 
 	// Call from the outside.
 	void PostCmd(ImCommand cmd) {
 		externalCommand_ = cmd;
 	}
 	void DeviceLost();
+	void SaveConfig();
+
+	// Call every frame the debugger isn't shown, instead of Frame().
+	void OnHidden();
+	// The platform closed the forced soft keyboard (Back, or an app switch without "keep keyboard").
+	void OnSoftKeyboardHidden() {
+		cfg_.forceKeyboard = false;
+	}
 
 private:
 	Path ConfigPath();
+	void DrawQuickScroll();
+	void UpdateSoftKeyboard(bool debuggerVisible);
 
 	RequesterToken reqToken_;
 
@@ -212,6 +242,12 @@ private:
 	ImConfig cfg_{};
 
 	ImCommand externalCommand_;
+
+	// Quick scroll strip: the last debugger window the user touched (ImGui window ID).
+	ImGuiID quickScrollTarget_ = 0;
+	// Whether we last asked the platform to show the soft keyboard.
+	bool keyboardShown_ = false;
+	bool keyboardPersistSent_ = false;
 };
 
 // Simple custom controls and utilities.

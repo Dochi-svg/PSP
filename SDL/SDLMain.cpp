@@ -1,17 +1,14 @@
+
 #include <cstdlib>
 #include <unistd.h>
 #include <pwd.h>
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/utsname.h>
+#endif
 
 #include "ppsspp_config.h"
-#if PPSSPP_PLATFORM(MAC)
-#include "SDL2/SDL.h"
-#include "SDL2/SDL_syswm.h"
-#include "SDL2/SDL_mouse.h"
-#else
-#include "SDL.h"
-#include "SDL_syswm.h"
-#include "SDL_mouse.h"
-#endif
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_mouse.h>
 #include "SDL/SDLJoystick.h"
 SDLJoystick *joystick = NULL;
 
@@ -34,7 +31,10 @@ SDLJoystick *joystick = NULL;
 #include "Common/System/System.h"
 #include "Common/System/Request.h"
 #include "Common/System/NativeApp.h"
+#include "Common/GPU/thin3d.h"
 #include "Common/Audio/AudioBackend.h"
+#include "Core/CmdLine.h"
+#include "Core/EmuThread.h"
 #include "ext/glslang/glslang/Public/ShaderLang.h"
 #include "Common/Data/Format/PNGLoad.h"
 #include "Common/Net/Resolve.h"
@@ -54,7 +54,10 @@ SDLJoystick *joystick = NULL;
 #include <X11/Xlib-xcb.h>
 #endif
 
-#include "Common/GraphicsContext.h"
+#include "Common/GPU/GraphicsContext.h"
+#include "Common/GPU/Vulkan/VulkanLoader.h"
+#include "Common/GPU/Vulkan/VulkanContext.h"
+#include "Common/GPU/Vulkan/VulkanGraphicsContext.h"
 #include "Common/TimeUtil.h"
 #include "Common/Input/InputState.h"
 #include "Common/Input/KeyCodes.h"
@@ -62,21 +65,23 @@ SDLJoystick *joystick = NULL;
 #include "Common/Data/Encoding/Utf8.h"
 #include "Common/Thread/ThreadUtil.h"
 #include "Common/StringUtils.h"
+#include "Core/HW/Camera.h"
 #include "Core/System.h"
 #include "Core/Core.h"
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
+#include "Core/HLE/sceUsbMic.h"
+#include "UI/AudioCommon.h"
 #include "SDLGLGraphicsContext.h"
-#include "SDLVulkanGraphicsContext.h"
+#include "SDLUtil.h"
 
-#if PPSSPP_PLATFORM(MAC)
-#include "SDL2/SDL_vulkan.h"
-#else
-#include "SDL_vulkan.h"
-#endif
+#include <SDL3/SDL_vulkan.h>
 
 #if PPSSPP_PLATFORM(MAC) || PPSSPP_PLATFORM(IOS)
 #include "Core/Util/DarwinFileSystemServices.h"
+#include "SDL/SDLCocoaMetalLayer.h"
+#include "Common/GPU/Metal/MetalGraphicsContext.h"
+#include <SDL3/SDL_metal.h>
 #endif
 
 #if PPSSPP_PLATFORM(MAC)
@@ -91,22 +96,32 @@ extern u32 __nx_applet_type; // Not exposed through a header?
 GlobalUIState lastUIState = UISTATE_MENU;
 GlobalUIState GetUIState();
 
+// How long the cursor stays visible after the mouse stops moving, when auto-hiding it.
+static constexpr double CURSOR_HIDE_DELAY = 0.5;
+static double g_lastCursorMoveTime = 0.0;
+
 static bool g_QuitRequested = false;
 static bool g_RestartRequested = false;
 
 static int g_DesktopWidth = 0;
 static int g_DesktopHeight = 0;
+// Set when starting in fullscreen: the size to give the window for when it leaves fullscreen.
+static int g_pendingWindowedWidth = 0;
+static int g_pendingWindowedHeight = 0;
 static float g_DesktopDPI = 1.0f;
 static float g_ForcedDPI = 0.0f; // if this is 0.0f, use g_DesktopDPI
 static float g_RefreshRate = 60.f;
 static int g_sampleRate = 44100;
 
-static bool g_rebootEmuThread = false;
-
 static SDL_AudioSpec g_retFmt;
+static int g_audioFramesPerBuffer = 0;
 
 static bool g_textFocusChanged;
 static bool g_textFocus;
+// Set when SDL_StartTextInput fails, so we generate KeyInputFlags::CHAR from key events ourselves.
+// SDL 3.4.0 to 3.4.4 refuse text input on Wayland compositors without zwp_text_input_v3 (like WSLg's Weston).
+static bool g_textInputFallback;
+static bool g_dropBootedFile = false;
 double g_audioStartTime = 0.0;
 
 // Window state to be transferred to the main SDL thread.
@@ -120,7 +135,379 @@ struct WindowState {
 };
 static WindowState g_windowState;
 
-int getDisplayNumber(void) {
+#if !PPSSPP_PLATFORM(MAC)
+// -1 until polled, or without a battery.
+static int g_batteryPercent = -1;
+#endif
+
+#if PPSSPP_PLATFORM(MAC)
+
+// These are from MacCameraHelper.mm.
+std::vector<std::string> __mac_getDeviceList();
+int __mac_startCapture(int width, int height);
+int __mac_stopCapture();
+
+#endif
+
+#if PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+
+#include "Core/HLE/sceUsbCam.h"
+
+#include "ext/jpge/jpgd.h"
+#include "ext/jpge/jpge.h"
+
+extern "C" {
+#ifdef USE_FFMPEG
+#include "libswscale/swscale.h"
+#include "libavutil/imgutils.h"
+#endif //USE_FFMPEG
+}
+
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+
+#include "Common/Thread/ThreadUtil.h"
+
+typedef struct {
+	void         *start;
+	int           length;
+} v4l_buf_t;
+
+static int        v4l_fd = -1;
+static uint32_t   v4l_format;
+static int        v4l_hw_width;
+static int        v4l_hw_height;
+static int        v4l_height_fixed_aspect;
+static int        v4l_ideal_width;
+static int        v4l_ideal_height;
+
+static pthread_t  v4l_thread;
+static int        v4l_buffer_count;
+static v4l_buf_t *v4l_buffers;
+
+std::vector<std::string> __v4l_getDeviceList();
+int __v4l_startCapture(int width, int height);
+int __v4l_stopCapture();
+
+
+#ifdef USE_FFMPEG
+void convert_frame(int inw, int inh, unsigned char *inData, AVPixelFormat inFormat,
+					int outw, int outh, unsigned char **outData, int *outLen) {
+	struct SwsContext *sws_context = sws_getContext(
+				inw, inh, inFormat,
+				outw, outh, AV_PIX_FMT_RGB24,
+				SWS_BICUBIC, NULL, NULL, NULL);
+
+	// resize
+	uint8_t *src[4] = {0};
+	uint8_t *dst[4] = {0};
+	int srcStride[4], dstStride[4];
+
+	unsigned char *rgbData = (unsigned char*)malloc(outw * outh * 4);
+
+	av_image_fill_linesizes(srcStride, inFormat,         inw);
+	av_image_fill_linesizes(dstStride, AV_PIX_FMT_RGB24, outw);
+
+	av_image_fill_pointers(src, inFormat,         inh,  inData,  srcStride);
+	av_image_fill_pointers(dst, AV_PIX_FMT_RGB24, outh, rgbData, dstStride);
+
+	sws_scale(sws_context,
+		src, srcStride, 0, inh,
+		dst, dstStride);
+
+	// compress jpeg
+	*outLen = outw * outh * 2;
+	*outData = (unsigned char*)malloc(*outLen);
+
+	jpge::params params;
+	params.m_quality = 60;
+	params.m_subsampling = jpge::H2V2;
+	params.m_two_pass_flag = false;
+	jpge::compress_image_to_jpeg_file_in_memory(
+		*outData, *outLen, outw, outh, 3, rgbData, params);
+	free(rgbData);
+}
+#endif //USE_FFMPEG
+
+
+
+#endif
+
+#if PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+
+std::vector<std::string> __v4l_getDeviceList() {
+	std::vector<std::string> deviceList;
+#ifdef USE_FFMPEG
+	for (int i = 0; i < 64; i++) {
+		char path[256];
+		snprintf(path, sizeof(path), "/dev/video%d", i);
+		if (access(path, F_OK) < 0) {
+			break;
+		}
+		int fd = -1;
+		if((fd = open(path, O_RDONLY)) < 0) {
+			ERROR_LOG(Log::HLE, "Cannot open '%s'; errno=%d(%s)", path, errno, strerror(errno));
+			continue;
+		}
+		struct v4l2_capability video_cap;
+		if(ioctl(fd, VIDIOC_QUERYCAP, &video_cap) < 0) {
+			ERROR_LOG(Log::HLE, "VIDIOC_QUERYCAP");
+			goto cont;
+		} else {
+			char device[256];
+			snprintf(device, sizeof(device), "%d:%s", i, video_cap.card);
+			deviceList.push_back(device);
+		}
+cont:
+		close(fd);
+		fd = -1;
+	}
+#endif //USE_FFMPEG
+	return deviceList;
+}
+
+void *v4l_loop(void *data) {
+#ifdef USE_FFMPEG
+	SetCurrentThreadName("v4l_loop");
+	while (v4l_fd >= 0) {
+		struct v4l2_buffer buf;
+		memset(&buf, 0, sizeof(buf));
+		buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		buf.memory = V4L2_MEMORY_MMAP;
+
+		if (ioctl(v4l_fd, VIDIOC_DQBUF, &buf) == -1) {
+			ERROR_LOG(Log::HLE, "VIDIOC_DQBUF; errno=%d(%s)", errno, strerror(errno));
+			switch (errno) {
+			case EAGAIN:
+				continue;
+			default:
+				return nullptr;
+			}
+		}
+
+		unsigned char *jpegData = nullptr;
+		int jpegLen = 0;
+
+		if (v4l_format == V4L2_PIX_FMT_YUYV) {
+			convert_frame(v4l_hw_width, v4l_hw_height, (unsigned char*)v4l_buffers[buf.index].start, AV_PIX_FMT_YUYV422,
+				v4l_ideal_width, v4l_ideal_height, &jpegData, &jpegLen);
+		} else if (v4l_format == V4L2_PIX_FMT_JPEG
+				|| v4l_format == V4L2_PIX_FMT_MJPEG) {
+			// decompress jpeg
+			int width, height, req_comps;
+			unsigned char *rgbData = jpgd::decompress_jpeg_image_from_memory(
+				(unsigned char*)v4l_buffers[buf.index].start, buf.bytesused, &width, &height, &req_comps, 3);
+
+			convert_frame(v4l_hw_width, v4l_hw_height, (unsigned char*)rgbData, AV_PIX_FMT_RGB24,
+				v4l_ideal_width, v4l_ideal_height, &jpegData, &jpegLen);
+			free(rgbData);
+		}
+
+		if (jpegData) {
+			Camera::pushCameraImage(jpegLen, jpegData);
+			free(jpegData);
+			jpegData = nullptr;
+		}
+
+		buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		buf.memory = V4L2_MEMORY_MMAP;
+		if (ioctl(v4l_fd, VIDIOC_QBUF, &buf) == -1) {
+			ERROR_LOG(Log::HLE, "VIDIOC_QBUF");
+			return nullptr;
+		}
+	}
+#endif //USE_FFMPEG
+	return nullptr;
+}
+
+int __v4l_startCapture(int ideal_width, int ideal_height) {
+#ifdef USE_FFMPEG
+	if (v4l_fd >= 0) {
+		__v4l_stopCapture();
+	}
+	v4l_ideal_width  = ideal_width;
+	v4l_ideal_height = ideal_height;
+
+	int dev_index = 0;
+	char dev_name[64];
+	sscanf(g_Config.sCameraDevice.c_str(), "%d:", &dev_index);
+	snprintf(dev_name, sizeof(dev_name), "/dev/video%d", dev_index);
+
+	if ((v4l_fd = open(dev_name, O_RDWR)) == -1) {
+		ERROR_LOG(Log::HLE, "Cannot open '%s'; errno=%d(%s)", dev_name, errno, strerror(errno));
+		return -1;
+	}
+
+	struct v4l2_capability cap;
+	memset(&cap, 0, sizeof(cap));
+	if (ioctl(v4l_fd, VIDIOC_QUERYCAP, &cap) == -1) {
+		ERROR_LOG(Log::HLE, "VIDIOC_QUERYCAP");
+		return -1;
+	}
+	if (!(cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
+		ERROR_LOG(Log::HLE, "V4L2_CAP_VIDEO_CAPTURE");
+		return -1;
+	}
+	if (!(cap.capabilities & V4L2_CAP_STREAMING)) {
+		ERROR_LOG(Log::HLE, "V4L2_CAP_STREAMING");
+		return -1;
+	}
+
+	struct v4l2_format fmt;
+	memset(&fmt, 0, sizeof(fmt));
+	fmt.type                = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	fmt.fmt.pix.pixelformat = 0;
+
+	// select a pixel format
+	struct v4l2_fmtdesc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	while (ioctl(v4l_fd, VIDIOC_ENUM_FMT, &desc) == 0) {
+		desc.index++;
+		INFO_LOG(Log::HLE, "V4L2: pixel format supported: %s", desc.description);
+		if (fmt.fmt.pix.pixelformat != 0) {
+			continue;
+		} else if (desc.pixelformat == V4L2_PIX_FMT_YUYV
+				|| desc.pixelformat == V4L2_PIX_FMT_JPEG
+				|| desc.pixelformat == V4L2_PIX_FMT_MJPEG) {
+			INFO_LOG(Log::HLE, "V4L2: %s selected", desc.description);
+			fmt.fmt.pix.pixelformat = desc.pixelformat;
+			v4l_format              = desc.pixelformat;
+		}
+	}
+	if (fmt.fmt.pix.pixelformat == 0) {
+		ERROR_LOG(Log::HLE, "V4L2: No supported format found");
+		return -1;
+	}
+
+	// select a frame size
+	fmt.fmt.pix.width  = 0;
+	fmt.fmt.pix.height = 0;
+	struct v4l2_frmsizeenum frmsize;
+	memset(&frmsize, 0, sizeof(frmsize));
+	frmsize.pixel_format = fmt.fmt.pix.pixelformat;
+	while (ioctl(v4l_fd, VIDIOC_ENUM_FRAMESIZES, &frmsize) == 0) {
+		frmsize.index++;
+		if (frmsize.type == V4L2_FRMSIZE_TYPE_DISCRETE) {
+			INFO_LOG(Log::HLE, "V4L2: frame size supported: %dx%d", frmsize.discrete.width, frmsize.discrete.height);
+			bool matchesIdeal = frmsize.discrete.width >= ideal_width && frmsize.discrete.height >= ideal_height;
+			bool zeroPix = fmt.fmt.pix.width == 0 && fmt.fmt.pix.height == 0;
+			bool pixLarger = frmsize.discrete.width < fmt.fmt.pix.width && frmsize.discrete.height < fmt.fmt.pix.height;
+			if (matchesIdeal && (zeroPix || pixLarger)) {
+				fmt.fmt.pix.width  = frmsize.discrete.width;
+				fmt.fmt.pix.height = frmsize.discrete.height;
+			}
+		}
+	}
+
+	if (fmt.fmt.pix.width == 0 && fmt.fmt.pix.height == 0) {
+		fmt.fmt.pix.width  = ideal_width;
+		fmt.fmt.pix.height = ideal_height;
+	}
+	INFO_LOG(Log::HLE, "V4L2: asking for   %dx%d", fmt.fmt.pix.width, fmt.fmt.pix.height);
+	if (ioctl(v4l_fd, VIDIOC_S_FMT, &fmt) == -1) {
+		ERROR_LOG(Log::HLE, "VIDIOC_S_FMT");
+		return -1;
+	}
+	v4l_hw_width  = fmt.fmt.pix.width;
+	v4l_hw_height = fmt.fmt.pix.height;
+	INFO_LOG(Log::HLE, "V4L2: will receive %dx%d", v4l_hw_width, v4l_hw_height);
+	v4l_height_fixed_aspect = v4l_hw_width * ideal_height / ideal_width;
+	INFO_LOG(Log::HLE, "V4L2: will use     %dx%d", v4l_hw_width, v4l_height_fixed_aspect);
+
+	struct v4l2_requestbuffers req;
+	memset(&req, 0, sizeof(req));
+	req.count  = 1;
+	req.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	req.memory = V4L2_MEMORY_MMAP;
+	if (ioctl(v4l_fd, VIDIOC_REQBUFS, &req) == -1) {
+		ERROR_LOG(Log::HLE, "VIDIOC_REQBUFS");
+		return -1;
+	}
+	v4l_buffer_count = req.count;
+	INFO_LOG(Log::HLE, "V4L2: buffer count: %d", v4l_buffer_count);
+	v4l_buffers = (v4l_buf_t*) calloc(v4l_buffer_count, sizeof(v4l_buf_t));
+
+	for (int buf_id = 0; buf_id < v4l_buffer_count; buf_id++) {
+		struct v4l2_buffer buf;
+		memset(&buf, 0, sizeof(buf));
+		buf.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		buf.memory = V4L2_MEMORY_MMAP;
+		buf.index  = buf_id;
+		if (ioctl(v4l_fd, VIDIOC_QUERYBUF, &buf) == -1) {
+			ERROR_LOG(Log::HLE, "VIDIOC_QUERYBUF");
+			return -1;
+		}
+
+		v4l_buffers[buf_id].length = buf.length;
+		v4l_buffers[buf_id].start = mmap(NULL,
+				buf.length,
+				PROT_READ | PROT_WRITE,
+				MAP_SHARED,
+				v4l_fd, buf.m.offset);
+		if (v4l_buffers[buf_id].start == MAP_FAILED) {
+			ERROR_LOG(Log::HLE, "MAP_FAILED");
+			return -1;
+		}
+
+		memset(&buf, 0, sizeof(buf));
+		buf.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		buf.memory = V4L2_MEMORY_MMAP;
+		buf.index  = buf_id;
+		if (ioctl(v4l_fd, VIDIOC_QBUF, &buf) == -1) {
+			ERROR_LOG(Log::HLE, "VIDIOC_QBUF");
+			return -1;
+		}
+	}
+
+	enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	if (ioctl(v4l_fd, VIDIOC_STREAMON, &type) == -1) {
+		ERROR_LOG(Log::HLE, "VIDIOC_STREAMON");
+		return -1;
+	}
+
+	pthread_create(&v4l_thread, NULL, v4l_loop, NULL);
+#endif //USE_FFMPEG
+	return 0;
+}
+
+int __v4l_stopCapture() {
+	enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+
+	if (v4l_fd < 0) {
+		goto exit;
+	}
+
+	if (ioctl(v4l_fd, VIDIOC_STREAMOFF, &type) == -1) {
+		ERROR_LOG(Log::HLE, "VIDIOC_STREAMOFF");
+		goto exit;
+	}
+
+	for (int buf_id = 0; buf_id < v4l_buffer_count; buf_id++) {
+		if (munmap(v4l_buffers[buf_id].start, v4l_buffers[buf_id].length) == -1) {
+			ERROR_LOG(Log::HLE, "munmap");
+			goto exit;
+		}
+	}
+
+	if (close(v4l_fd) == -1) {
+		ERROR_LOG(Log::HLE, "close");
+		goto exit;
+	}
+
+	v4l_fd = -1;
+	//pthread_join(v4l_thread, NULL);
+
+exit:
+	v4l_fd = -1;
+	return 0;
+}
+
+#endif // PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+
+static int getDisplayNumber(void) {
 	int displayNumber = 0;
 	char * displayNumberStr;
 
@@ -134,96 +521,207 @@ int getDisplayNumber(void) {
 	return displayNumber;
 }
 
-void sdl_mixaudio_callback(void *userdata, Uint8 *stream, int len) {
-	NativeMix((short *)stream, len / (2 * 2), g_sampleRate, userdata);
+static void sdl_mixaudio_callback(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount) {
+	(void)total_amount;
+	if (additional_amount <= 0) {
+		return;
+	}
+
+	const int frames = additional_amount / (int)(sizeof(int16_t) * 2);
+	if (frames <= 0) {
+		return;
+	}
+
+	std::vector<int16_t> mixBuf(frames * 2);
+	NativeMix(mixBuf.data(), frames, g_sampleRate, userdata);
+	SDL_PutAudioStreamData(stream, mixBuf.data(), (int)(mixBuf.size() * sizeof(int16_t)));
 }
 
 static SDL_AudioDeviceID audioDev = 0;
+static SDL_AudioStream *audioStream = nullptr;
+
+static std::mutex micMutex;
+static SDL_AudioStream *micStream = nullptr;
+static SDL_AudioSpec micFormat{};
+static std::atomic<bool> micDeviceChanged{false};
+static std::atomic<SDL_AudioDeviceID> micDevice{0};
+static std::atomic<SDL_AudioDeviceID> micPhysicalDevice{0};
+
+static void sdl_mic_callback(void *userdata, SDL_AudioStream *stream, int, int) {
+	const SDL_AudioSpec *format = static_cast<const SDL_AudioSpec *>(userdata);
+	// Bound capture buffering while emulation is paused.
+	if (SDL_GetAudioStreamAvailable(stream) > format->freq * format->channels * (int)sizeof(int16_t)) {
+		SDL_ClearAudioStream(stream);
+	}
+}
+
+// micMutex must be held. The callback only touches its SDL stream.
+static void StopSDLMicrophone() {
+	micDevice = 0;
+	micPhysicalDevice = 0;
+	if (micStream) {
+		SDL_DestroyAudioStream(micStream);
+		micStream = nullptr;
+	}
+}
+
+static void StartSDLMicrophone(int sampleRate) {
+	StopSDLMicrophone();
+	Microphone::flushAudioData();
+	micFormat.freq = sampleRate;
+	micFormat.format = SDL_AUDIO_S16;
+	micFormat.channels = 1;
+	micDeviceChanged = false;
+
+	int count = 0;
+	SDL_AudioDeviceID *devices = SDL_GetAudioRecordingDevices(&count);
+	SDL_AudioDeviceID selected = SDL_AUDIO_DEVICE_DEFAULT_RECORDING;
+	for (int i = 0; i < count; i++) {
+		const char *name = SDL_GetAudioDeviceName(devices[i]);
+		if (name && g_Config.sMicDevice == name) {
+			selected = devices[i];
+			break;
+		}
+	}
+	SDL_free(devices);
+
+	micStream = SDL_OpenAudioDeviceStream(selected, &micFormat, sdl_mic_callback, &micFormat);
+	if (!micStream && selected != SDL_AUDIO_DEVICE_DEFAULT_RECORDING) {
+		WARN_LOG(Log::Audio, "Could not open microphone '%s': %s. Trying default.", g_Config.sMicDevice.c_str(), SDL_GetError());
+		micStream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &micFormat, sdl_mic_callback, &micFormat);
+		selected = SDL_AUDIO_DEVICE_DEFAULT_RECORDING;
+	}
+	if (!micStream || !SDL_ResumeAudioStreamDevice(micStream)) {
+		ERROR_LOG(Log::Audio, "Could not start microphone: %s", SDL_GetError());
+		StopSDLMicrophone();
+		return;
+	}
+	micDevice = SDL_GetAudioStreamDevice(micStream);
+	micPhysicalDevice = selected;
+	INFO_LOG(Log::Audio, "Microphone started at %d Hz", sampleRate);
+}
+
+static void PollSDLMicrophone() {
+	if (micDeviceChanged.exchange(false)) {
+		StartSDLMicrophone(micFormat.freq);
+	}
+	if (!micStream) {
+		return;
+	}
+
+	// Called on the CPU thread; the SDL capture callback never accesses PSP memory.
+	u8 samples[4096];
+	int bytes;
+	while ((bytes = SDL_GetAudioStreamData(micStream, samples, sizeof(samples))) > 0) {
+		Microphone::addAudioData(samples, bytes);
+	}
+	if (bytes < 0) {
+		ERROR_LOG(Log::Audio, "Could not read microphone: %s", SDL_GetError());
+		StopSDLMicrophone();
+	}
+}
 
 // Must be called after NativeInit().
 static void InitSDLAudioDevice(const std::string &name = "") {
-	SDL_AudioSpec fmt;
-	memset(&fmt, 0, sizeof(fmt));
+	SDL_AudioSpec fmt{};
 	fmt.freq = g_sampleRate;
-	fmt.format = AUDIO_S16;
+	fmt.format = SDL_AUDIO_S16;
 	fmt.channels = 2;
-	fmt.samples = std::max(g_Config.iSDLAudioBufferSize, 128);
-	fmt.callback = &sdl_mixaudio_callback;
-	fmt.userdata = nullptr;
+	g_audioFramesPerBuffer = std::max(g_Config.iSDLAudioBufferSize, 128);
 
 	std::string startDevice = name;
 	if (startDevice.empty()) {
 		startDevice = g_Config.sAudioDevice;
 	}
 
+	int deviceCount = 0;
+	SDL_AudioDeviceID *devices = SDL_GetAudioPlaybackDevices(&deviceCount);
+	SDL_AudioDeviceID chosenDevice = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+
 	// List available audio devices before trying to open, for debugging purposes.
-	const int deviceCount = SDL_GetNumAudioDevices(0);
-	if (deviceCount > 0) {
+	if (deviceCount > 0 && devices) {
 		INFO_LOG(Log::Audio, "Available audio devices:");
 		for (int i = 0; i < deviceCount; i++) {
-			const char *deviceName = SDL_GetAudioDeviceName(i, 0);
+			const char *deviceName = SDL_GetAudioDeviceName(devices[i]);
+			if (!deviceName) {
+				deviceName = "(unknown)";
+			}
 			INFO_LOG(Log::Audio, " * '%s'", deviceName);
+			if (!startDevice.empty() && startDevice == deviceName) {
+				chosenDevice = devices[i];
+			}
 		}
 	} else {
 		INFO_LOG(Log::Audio, "Failed to list audio devices: retval=%d", deviceCount);
 	}
 
+	if (!startDevice.empty() && chosenDevice == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+		WARN_LOG(Log::Audio, "Audio device '%s' not found, using default", startDevice.c_str());
+	}
+
+	if (audioStream) {
+		SDL_DestroyAudioStream(audioStream);
+		audioStream = nullptr;
+	}
+
 	audioDev = 0;
-	if (!startDevice.empty()) {
+	if (chosenDevice == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+		INFO_LOG(Log::Audio, "Opening default audio device");
+	} else {
 		INFO_LOG(Log::Audio, "Opening audio device: '%s'", startDevice.c_str());
-		audioDev = SDL_OpenAudioDevice(startDevice.c_str(), 0, &fmt, &g_retFmt, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
-		if (audioDev <= 0) {
-			WARN_LOG(Log::Audio, "Failed to open audio device '%s'", startDevice.c_str());
-		}
 	}
-	if (audioDev <= 0) {
-		if (audioDev < 0) {
-			WARN_LOG(Log::Audio, "SDL: Error: '%s'. Trying the default audio device", SDL_GetError());
-		} else {
-			INFO_LOG(Log::Audio, "Opening default audio device");
-		}
-		audioDev = SDL_OpenAudioDevice(nullptr, 0, &fmt, &g_retFmt, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+
+	audioStream = SDL_OpenAudioDeviceStream(chosenDevice, &fmt, sdl_mixaudio_callback, nullptr);
+	if (!audioStream && chosenDevice != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+		WARN_LOG(Log::Audio, "SDL: Error opening '%s': '%s'. Trying default.", startDevice.c_str(), SDL_GetError());
+		audioStream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &fmt, sdl_mixaudio_callback, nullptr);
 	}
-	if (audioDev <= 0) {
+
+	if (!audioStream) {
 		ERROR_LOG(Log::Audio, "Failed to open audio device '%s', second try. Giving up.", SDL_GetError());
 	} else {
-		if (g_retFmt.samples != fmt.samples) // Notify, but still use it
-			ERROR_LOG(Log::Audio, "Output audio samples: %d (requested: %d)", g_retFmt.samples, fmt.samples);
-		if (g_retFmt.format != fmt.format || g_retFmt.channels != fmt.channels) {
-			ERROR_LOG(Log::Audio, "Sound buffer format does not match requested format.");
-			ERROR_LOG(Log::Audio, "Output audio freq: %d (requested: %d)", g_retFmt.freq, fmt.freq);
-			ERROR_LOG(Log::Audio, "Output audio format: %d (requested: %d)", g_retFmt.format, fmt.format);
-			ERROR_LOG(Log::Audio, "Output audio channels: %d (requested: %d)", g_retFmt.channels, fmt.channels);
-			ERROR_LOG(Log::Audio, "Provided output format does not match requirement, turning audio off");
-			SDL_CloseAudioDevice(audioDev);
+		audioDev = SDL_GetAudioStreamDevice(audioStream);
+		if (!SDL_GetAudioDeviceFormat(audioDev, &g_retFmt, &g_audioFramesPerBuffer)) {
+			WARN_LOG(Log::Audio, "Could not query active audio format: %s", SDL_GetError());
+			g_retFmt = fmt;
+			g_audioFramesPerBuffer = std::max(g_Config.iSDLAudioBufferSize, 128);
 		}
-		SDL_PauseAudioDevice(audioDev, 0);
+
+		if (g_retFmt.freq != fmt.freq || g_retFmt.format != fmt.format || g_retFmt.channels != fmt.channels) {
+			WARN_LOG(Log::Audio, "Audio output format differs from requested (freq=%d/%d format=%u/%u ch=%d/%d)", g_retFmt.freq, fmt.freq, (unsigned)g_retFmt.format, (unsigned)fmt.format, g_retFmt.channels, fmt.channels);
+		}
+
+		if (!SDL_ResumeAudioStreamDevice(audioStream)) {
+			ERROR_LOG(Log::Audio, "Failed to start audio stream: %s", SDL_GetError());
+			SDL_DestroyAudioStream(audioStream);
+			audioStream = nullptr;
+			audioDev = 0;
+		}
+	}
+
+	if (devices) {
+		SDL_free(devices);
 	}
 }
 
 static void StopSDLAudioDevice() {
-	if (audioDev > 0) {
-		SDL_PauseAudioDevice(audioDev, 1);
-		SDL_CloseAudioDevice(audioDev);
+	if (audioStream) {
+		SDL_DestroyAudioStream(audioStream);
+		audioStream = nullptr;
 	}
+	audioDev = 0;
 }
 
 static void UpdateScreenDPI(SDL_Window *window) {
-	int drawable_width, window_width, window_height;
-	SDL_GetWindowSize(window, &window_width, &window_height);
-
-	if (g_Config.iGPUBackend == (int)GPUBackend::OPENGL)
-		SDL_GL_GetDrawableSize(window, &drawable_width, NULL);
-	else if (g_Config.iGPUBackend == (int)GPUBackend::VULKAN)
-		SDL_Vulkan_GetDrawableSize(window, &drawable_width, NULL);
-	else {
-		// If we add SDL support for more platforms, we'll end up here.
-		g_DesktopDPI = 1.0f;
-		return;
+	// SDL3's window display scale already accounts for the display's content
+	// scale and the window's pixel density, so we don't need to (incorrectly)
+	// derive it ourselves from the ratio of pixel size to window size.
+	float scale = SDL_GetWindowDisplayScale(window);
+	if (scale <= 0.0f) {
+		WARN_LOG(Log::System, "SDL_GetWindowDisplayScale failed: %s", SDL_GetError());
+		scale = 1.0f;
 	}
-	// Round up a little otherwise there would be a gap sometimes
-	// in fractional scaling
-	g_DesktopDPI = ((float) drawable_width + 1.0f) / window_width;
+	g_DesktopDPI = scale;
 }
 
 // Simple implementations of System functions
@@ -253,8 +751,12 @@ AudioBackend *System_CreateAudioBackend() {
 static void InitializeFilters(std::vector<std::string> &filters, BrowseFileType type) {
 	switch (type) {
 	case BrowseFileType::BOOTABLE:
-		filters.push_back("All supported file types (*.iso *.cso *.chd *.pbp *.elf *.prx *.zip *.ppdmp)");
-		filters.push_back("*.pbp *.elf *.iso *.cso *.chd *.prx *.zip *.ppdmp");
+		filters.push_back("All supported file types (*.iso *.cso *.chd *.pbp *.elf *.prx *.zip *.ppdmp *.cue *.ccd *.mds *.mdf *.bin *.img)");
+		filters.push_back("*.pbp *.elf *.iso *.cso *.chd *.prx *.zip *.ppdmp *.cue *.ccd *.mds *.mdf *.bin *.img");
+		break;
+	case BrowseFileType::SAVE_STATE:
+		filters.push_back("Save state files (*.ppst)");
+		filters.push_back("*.ppst");
 		break;
 	case BrowseFileType::INI:
 		filters.push_back("Ini files");
@@ -294,6 +796,17 @@ static void InitializeFilters(std::vector<std::string> &filters, BrowseFileType 
 	filters.push_back("All files (*.*)");
 	filters.push_back("*");
 }
+
+#if PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+// Opens a file or folder in whatever the desktop associates with it, without blocking the caller.
+static void LaunchXdgOpen(const std::string &path) {
+	pid_t pid = fork();
+	if (pid == 0) {
+		execlp("xdg-open", "xdg-open", path.c_str(), nullptr);
+		_exit(1);
+	}
+}
+#endif
 
 bool System_MakeRequest(SystemRequestType type, int requestId, const std::string &param1, const std::string &param2, int64_t param3, int64_t param4) {
 	switch (type) {
@@ -465,15 +978,50 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 #elif PPSSPP_PLATFORM(MAC)
 		OSXShowInFinder(param1.c_str());
 #elif (PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID))
-		pid_t pid = fork();
-		if (pid < 0)
-			return true;
-
-		if (pid == 0) {
-			execlp("xdg-open", "xdg-open", param1.c_str(), nullptr);
-			exit(1);
-		}
+		LaunchXdgOpen(param1);
 #endif /* PPSSPP_PLATFORM(WINDOWS) */
+		return true;
+	}
+	case SystemRequestType::CAMERA_COMMAND:
+	{
+		if (!strncmp(param1.c_str(), "startVideo", 10)) {
+			int width = 0, height = 0;
+			sscanf(param1.c_str(), "startVideo_%dx%d", &width, &height);
+#if PPSSPP_PLATFORM(MAC)
+			__mac_startCapture(width, height);
+#elif PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+			__v4l_startCapture(width, height);
+#endif
+		} else if (!strcmp(param1.c_str(), "stopVideo")) {
+#if PPSSPP_PLATFORM(MAC)
+			__mac_stopCapture();
+#elif PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+			__v4l_stopCapture();
+#endif
+		} else {
+			ERROR_LOG(Log::System, "Unknown camera command: %s", param1.c_str());
+			return false;
+		}
+		return true;
+	}
+	case SystemRequestType::MICROPHONE_COMMAND:
+	{
+		std::lock_guard<std::mutex> guard(micMutex);
+		if (startsWith(param1, "startRecording:")) {
+			int sampleRate = 0;
+			if (sscanf(param1.c_str(), "startRecording:%d", &sampleRate) != 1 || sampleRate <= 0) {
+				return false;
+			}
+			StartSDLMicrophone(sampleRate);
+		} else if (param1 == "stopRecording") {
+			StopSDLMicrophone();
+		} else if (param1 == "pollRecording") {
+			PollSDLMicrophone();
+		} else if (param1 == "deviceChanged") {
+			micDeviceChanged = true;
+		} else {
+			return false;
+		}
 		return true;
 	}
 	case SystemRequestType::NOTIFY_UI_EVENT:
@@ -483,7 +1031,6 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 			g_textFocus = true;
 			g_textFocusChanged = true;
 			break;
-		case UIEventNotification::POPUP_CLOSED:
 		case UIEventNotification::TEXT_LOSTFOCUS:
 			g_textFocus = false;
 			g_textFocusChanged = true;
@@ -494,7 +1041,7 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 		return true;
 	}
 	case SystemRequestType::SET_KEEP_SCREEN_BRIGHT:
-		INFO_LOG(Log::UI, "SET_KEEP_SCREEN_BRIGHT not implemented.");
+		VERBOSE_LOG(Log::UI, "SET_KEEP_SCREEN_BRIGHT not implemented.");
 		return true;
 	default:
 		INFO_LOG(Log::UI, "Unhandled system request %s", RequestTypeAsString(type));
@@ -505,10 +1052,19 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 void System_AskForPermission(SystemPermission permission) {}
 PermissionStatus System_GetPermissionStatus(SystemPermission permission) { return PERMISSION_STATUS_GRANTED; }
 
+std::vector<std::string> System_GetCameraDeviceList() {
+#if PPSSPP_PLATFORM(MAC)
+	return __mac_getDeviceList();
+#elif PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+	return __v4l_getDeviceList();
+#else
+	return {};
+#endif
+}
+
 void System_LaunchUrl(LaunchUrlType urlType, std::string_view url) {
 	switch (urlType) {
 	case LaunchUrlType::BROWSER_URL:
-	case LaunchUrlType::MARKET_URL:
 	{
 #if PPSSPP_PLATFORM(SWITCH)
 		Uuid uuid = { 0 };
@@ -522,8 +1078,11 @@ void System_LaunchUrl(LaunchUrlType urlType, std::string_view url) {
 		ShellExecute(NULL, L"open", wurl.c_str(), NULL, NULL, SW_SHOWNORMAL);
 #elif defined(__APPLE__)
 		OSXOpenURL(std::string(url).c_str());
+#elif PPSSPP_PLATFORM(LINUX)
+		// Not through a shell: the URL can come from the game.
+		LaunchXdgOpen(std::string(url));
 #else
-		std::string command = join("xdg-open ", url);
+		std::string command = "xdg-open '" + ReplaceAll(url, "'", "'\\''") + "'";
 		int err = system(command.c_str());
 		if (err) {
 			INFO_LOG(Log::System, "Would have gone to %.*s but xdg-utils seems not to be installed", STR_VIEW(url));
@@ -553,6 +1112,8 @@ void System_LaunchUrl(LaunchUrlType urlType, std::string_view url) {
 #if defined(__APPLE__)
 		// If it's a folder and we're on a mac, open it in finder.
 		OSXShowInFinder(std::string(url).c_str());
+#elif PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+		LaunchXdgOpen(std::string(url));
 #endif
 		// INFO_LOG(Log::System, "LaunchUrlType::LOCAL_FILE not implemented on this platform");
 		break;
@@ -564,6 +1125,19 @@ void System_LaunchUrl(LaunchUrlType urlType, std::string_view url) {
 
 std::string System_GetProperty(SystemProperty prop) {
 	switch (prop) {
+#if PPSSPP_PLATFORM(MAC)
+	case SYSPROP_DEVICE_MODEL:
+		return "Mac";
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+	case SYSPROP_SYSTEMBUILD: {
+		struct utsname name;
+		if (uname(&name) != 0) {
+			return "";
+		}
+		return std::string(name.sysname) + " " + name.release;
+	}
+#endif
 	case SYSPROP_NAME:
 #ifdef _WIN32
 		return "SDL:Windows";
@@ -605,8 +1179,10 @@ std::string System_GetProperty(SystemProperty prop) {
 	case SYSPROP_AUDIO_DEVICE_LIST:
 		{
 			std::string result;
-			for (int i = 0; i < SDL_GetNumAudioDevices(0); ++i) {
-				const char *name = SDL_GetAudioDeviceName(i, 0);
+			int count = 0;
+			SDL_AudioDeviceID *devices = SDL_GetAudioPlaybackDevices(&count);
+			for (int i = 0; devices && i < count; ++i) {
+				const char *name = SDL_GetAudioDeviceName(devices[i]);
 				if (!name) {
 					continue;
 				}
@@ -617,6 +1193,9 @@ std::string System_GetProperty(SystemProperty prop) {
 					result.append(1, '\0');
 					result.append(name);
 				}
+			}
+			if (devices) {
+				SDL_free(devices);
 			}
 			return result;
 		}
@@ -636,6 +1215,19 @@ std::vector<std::string> System_GetPropertyStringVec(SystemProperty prop) {
 	std::vector<std::string> result;
 
 	switch (prop) {
+	case SYSPROP_MICROPHONE_DEVICE_LIST:
+	{
+		int count = 0;
+		SDL_AudioDeviceID *devices = SDL_GetAudioRecordingDevices(&count);
+		for (int i = 0; i < count; i++) {
+			const char *name = SDL_GetAudioDeviceName(devices[i]);
+			if (name) {
+				result.emplace_back(name);
+			}
+		}
+		SDL_free(devices);
+		return result;
+	}
 	case SYSPROP_TEMP_DIRS:
 		if (getenv("TMPDIR") && strlen(getenv("TMPDIR")) != 0)
 			result.push_back(getenv("TMPDIR"));
@@ -661,7 +1253,7 @@ int64_t System_GetPropertyInt(SystemProperty prop) {
 	case SYSPROP_AUDIO_SAMPLE_RATE:
 		return g_retFmt.freq;
 	case SYSPROP_AUDIO_FRAMES_PER_BUFFER:
-		return g_retFmt.samples;
+		return g_audioFramesPerBuffer;
 	case SYSPROP_DEVICE_TYPE:
 #if defined(MOBILE_DEVICE)
 		return DEVICE_TYPE_MOBILE;
@@ -669,13 +1261,20 @@ int64_t System_GetPropertyInt(SystemProperty prop) {
 		return DEVICE_TYPE_DESKTOP;
 #endif
 	case SYSPROP_DISPLAY_COUNT:
-		return SDL_GetNumVideoDisplays();
+		{
+			int displayCount = 0;
+			SDL_DisplayID *displays = SDL_GetDisplays(&displayCount);
+			if (displays) {
+				SDL_free(displays);
+			}
+			return displayCount;
+		}
 	case SYSPROP_KEYBOARD_LAYOUT:
 	{
 		char q, w, y;
-		q = SDL_GetKeyFromScancode(SDL_SCANCODE_Q);
-		w = SDL_GetKeyFromScancode(SDL_SCANCODE_W);
-		y = SDL_GetKeyFromScancode(SDL_SCANCODE_Y);
+		q = SDL_GetKeyFromScancode(SDL_SCANCODE_Q, SDL_KMOD_NONE, false);
+		w = SDL_GetKeyFromScancode(SDL_SCANCODE_W, SDL_KMOD_NONE, false);
+		y = SDL_GetKeyFromScancode(SDL_SCANCODE_Y, SDL_KMOD_NONE, false);
 		if (q == 'a' && w == 'z' && y == 'y')
 			return KEYBOARD_LAYOUT_AZERTY;
 		else if (q == 'q' && w == 'w' && y == 'z')
@@ -691,12 +1290,7 @@ int64_t System_GetPropertyInt(SystemProperty prop) {
 	// Let's keep using the old code on Mac for safety. Evaluate later if to be deleted.
 		return Apple_GetCurrentBatteryCapacity();
 #else
-		{
-			int seconds = 0;
-			int percentage = 0;
-			SDL_GetPowerInfo(&seconds, &percentage);
-			return percentage;
-		}
+		return g_batteryPercent;
 #endif
 	default:
 		return -1;
@@ -721,12 +1315,20 @@ float System_GetPropertyFloat(SystemProperty prop) {
 
 bool System_GetPropertyBool(SystemProperty prop) {
 	switch (prop) {
+	case SYSPROP_MICROPHONE_NEEDS_POLLING:
+		return true;
 	case SYSPROP_HAS_TEXT_CLIPBOARD:
 	case SYSPROP_CAN_SHOW_FILE:
 #if PPSSPP_PLATFORM(WINDOWS) || PPSSPP_PLATFORM(MAC) || (PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID))
 		return true;
 #else
 		return false;
+#endif
+	case SYSPROP_CAN_LAUNCH_URL:
+#if defined(MOBILE_DEVICE) && !PPSSPP_PLATFORM(SWITCH)
+		return false;
+#else
+		return true;
 #endif
 	case SYSPROP_HAS_OPEN_DIRECTORY:
 #if PPSSPP_PLATFORM(WINDOWS)
@@ -754,7 +1356,8 @@ bool System_GetPropertyBool(SystemProperty prop) {
 		return true;  // FileUtil.cpp: OpenFileInEditor
 #ifndef HTTPS_NOT_AVAILABLE
 	case SYSPROP_SUPPORTS_HTTPS:
-		return !g_Config.bDisableHTTPS;
+		// On Linux this also depends on whether libcurl could be loaded.
+		return !g_Config.bDisableHTTPS && net::HTTPSAvailable();
 #endif
 case SYSPROP_HAS_FOLDER_BROWSER:
 case SYSPROP_HAS_FILE_BROWSER:
@@ -770,6 +1373,8 @@ case SYSPROP_HAS_FILE_BROWSER:
 		return false;
 #endif
 	case SYSPROP_CAN_READ_BATTERY_PERCENTAGE:
+		return true;
+	case SYSPROP_CAN_GET_FREE_SPACE_FAST:
 		return true;
 	case SYSPROP_ENOUGH_RAM_FOR_FULL_ISO:
 #if PPSSPP_ARCH(64BIT) && !defined(MOBILE_DEVICE)
@@ -797,41 +1402,11 @@ void System_Notify(SystemNotification notification) {
 	}
 }
 
-// returns -1 on failure
-static int parseInt(const char *str) {
-	int val;
-	int retval = sscanf(str, "%d", &val);
-	fprintf(stderr, "%i = scanf %s\n", retval, str);
-	if (retval != 1) {
-		return -1;
-	} else {
-		return val;
-	}
-}
-
-static float parseFloat(const char *str) {
-	float val;
-	int retval = sscanf(str, "%f", &val);
-	fprintf(stderr, "%i = sscanf %s\n", retval, str);
-	if (retval != 1) {
-		return -1.0f;
-	} else {
-		return val;
-	}
-}
-
 void UpdateWindowState(SDL_Window *window) {
 	SDL_SetWindowTitle(window, g_windowState.title.c_str());
 	if (g_windowState.applyFullScreenNextFrame) {
 		g_windowState.applyFullScreenNextFrame = false;
-
-		Uint32 window_flags = SDL_GetWindowFlags(window);
-		if (g_Config.bFullScreen) {
-			window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-		} else {
-			window_flags &= ~SDL_WINDOW_FULLSCREEN_DESKTOP;
-		}
-		SDL_SetWindowFullscreen(window, window_flags);
+		SDL_SetWindowFullscreen(window, g_Config.bFullScreen);
 	}
 	if (g_windowState.clipboardDataAvailable) {
 		SDL_SetClipboardText(g_windowState.clipboardString.c_str());
@@ -841,57 +1416,12 @@ void UpdateWindowState(SDL_Window *window) {
 	g_windowState.update = false;
 }
 
-enum class EmuThreadState {
-	DISABLED,
-	START_REQUESTED,
-	RUNNING,
-	QUIT_REQUESTED,
-	STOPPED,
-};
-
-static std::thread emuThread;
-static std::atomic<int> emuThreadState((int)EmuThreadState::DISABLED);
-
-static void EmuThreadFunc(GraphicsContext *graphicsContext) {
-	SetCurrentThreadName("EmuThread");
-
-	// There's no real requirement that NativeInit happen on this thread.
-	// We just call the update/render loop here.
-	emuThreadState = (int)EmuThreadState::RUNNING;
-
-	NativeInitGraphics(graphicsContext);
-
-	while (emuThreadState != (int)EmuThreadState::QUIT_REQUESTED) {
-		NativeFrame(graphicsContext);
-	}
-	emuThreadState = (int)EmuThreadState::STOPPED;
-
-	NativeShutdownGraphics();
-}
-
-static void EmuThreadStart(GraphicsContext *context) {
-	emuThreadState = (int)EmuThreadState::START_REQUESTED;
-	emuThread = std::thread(&EmuThreadFunc, context);
-}
-
-static void EmuThreadStop(const char *reason) {
-	emuThreadState = (int)EmuThreadState::QUIT_REQUESTED;
-}
-
-static void EmuThreadJoin() {
-	emuThread.join();
-	emuThread = std::thread();
-}
-
 struct InputStateTracker {
-	void MouseCaptureControl() {
+	void MouseCaptureControl(SDL_Window *window) {
 		bool captureMouseCondition = g_Config.bMouseControl && ((GetUIState() == UISTATE_INGAME && g_Config.bMouseConfine) || g_IsMappingMouseInput);
 		if (mouseCaptured != captureMouseCondition) {
 			mouseCaptured = captureMouseCondition;
-			if (captureMouseCondition)
-				SDL_SetRelativeMouseMode(SDL_TRUE);
-			else
-				SDL_SetRelativeMouseMode(SDL_FALSE);
+			SDL_SetWindowRelativeMouseMode(window, captureMouseCondition);
 		}
 	}
 
@@ -899,25 +1429,25 @@ struct InputStateTracker {
 	bool mouseCaptured;
 };
 
-SDL_Cursor *g_builtinCursors[SDL_NUM_SYSTEM_CURSORS];
+SDL_Cursor *g_builtinCursors[SDL_SYSTEM_CURSOR_COUNT];
 
 static SDL_SystemCursor GetSDLCursorFromImgui(ImGuiMouseCursor cursor) {
 	switch (cursor) {
-	case ImGuiMouseCursor_Arrow:        return SDL_SYSTEM_CURSOR_ARROW; break;
-	case ImGuiMouseCursor_TextInput:    return SDL_SYSTEM_CURSOR_IBEAM; break;
-	case ImGuiMouseCursor_ResizeAll:    return SDL_SYSTEM_CURSOR_SIZEALL; break;
-	case ImGuiMouseCursor_ResizeEW:     return SDL_SYSTEM_CURSOR_SIZEWE; break;
-	case ImGuiMouseCursor_ResizeNS:     return SDL_SYSTEM_CURSOR_SIZENS; break;
-	case ImGuiMouseCursor_ResizeNESW:   return SDL_SYSTEM_CURSOR_SIZENESW; break;
-	case ImGuiMouseCursor_ResizeNWSE:   return SDL_SYSTEM_CURSOR_SIZENWSE; break;
-	case ImGuiMouseCursor_Hand:         return SDL_SYSTEM_CURSOR_HAND; break;
-	case ImGuiMouseCursor_NotAllowed:   return SDL_SYSTEM_CURSOR_NO; break;
-	default:							return SDL_SYSTEM_CURSOR_ARROW; break;
+	case ImGuiMouseCursor_Arrow:        return SDL_SYSTEM_CURSOR_DEFAULT; break;
+	case ImGuiMouseCursor_TextInput:    return SDL_SYSTEM_CURSOR_TEXT; break;
+	case ImGuiMouseCursor_ResizeAll:    return SDL_SYSTEM_CURSOR_MOVE; break;
+	case ImGuiMouseCursor_ResizeEW:     return SDL_SYSTEM_CURSOR_EW_RESIZE; break;
+	case ImGuiMouseCursor_ResizeNS:     return SDL_SYSTEM_CURSOR_NS_RESIZE; break;
+	case ImGuiMouseCursor_ResizeNESW:   return SDL_SYSTEM_CURSOR_NESW_RESIZE; break;
+	case ImGuiMouseCursor_ResizeNWSE:   return SDL_SYSTEM_CURSOR_NWSE_RESIZE; break;
+	case ImGuiMouseCursor_Hand:         return SDL_SYSTEM_CURSOR_POINTER; break;
+	case ImGuiMouseCursor_NotAllowed:   return SDL_SYSTEM_CURSOR_NOT_ALLOWED; break;
+	default:							return SDL_SYSTEM_CURSOR_DEFAULT; break;
 	}
 }
 
 void UpdateCursor() {
-	static SDL_SystemCursor curCursor = SDL_SYSTEM_CURSOR_ARROW;
+	static SDL_SystemCursor curCursor = SDL_SYSTEM_CURSOR_DEFAULT;
 	auto cursor = ImGui_ImplPlatform_GetCursor();
 	SDL_SystemCursor sysCursor = GetSDLCursorFromImgui(cursor);
 	if (sysCursor != curCursor) {
@@ -929,67 +1459,171 @@ void UpdateCursor() {
 	SDL_SetCursor(g_builtinCursors[(int)curCursor]);
 }
 
-static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputStateTracker *inputTracker) {
-	// We have to juggle around 3 kinds of "DPI spaces" if a logical DPI is
-	// provided (through --dpi, it is equal to system DPI if unspecified):
-	// - SDL gives us motion events in "system DPI" points
-	// - Native_UpdateScreenScale expects pixels, so in a way "96 DPI" points
-	// - The UI code expects motion events in "logical DPI" points
-	float mx = event.motion.x * g_DesktopDPI * g_display.dpi_scale_x;
-	float my = event.motion.y * g_DesktopDPI * g_display.dpi_scale_x;
+// --game-window: a second window showing just the game. For now it's only a way to test multiple outputs on
+// the desktop, standing in for a TV over AirPlay. Later, real multi-window support (like ImGui's multi-viewports)
+// will take this over.
+static SDL_Window *g_gameWindow = nullptr;
+static int g_gameOutputId = 0;
 
+static void CreateGameWindow() {
+	Draw::SwapchainDesc desc{};
+	desc.tag = "GameWindow";
+	const GPUBackend backend = (GPUBackend)g_Config.iGPUBackend;
+	if (backend == GPUBackend::VULKAN) {
+		g_gameWindow = SDL_CreateWindow("PPSSPP game", 960, 544, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+		WindowDesc windowDesc{};
+		std::string error;
+		if (g_gameWindow && !DetermineVulkanWindowSystem(g_gameWindow, &windowDesc, &error)) {
+			fprintf(stderr, "Can't use the game window: %s\n", error.c_str());
+			SDL_DestroyWindow(g_gameWindow);
+			g_gameWindow = nullptr;
+			return;
+		}
+		desc.winsys = windowDesc.winsys;
+		desc.data1 = windowDesc.data1;
+		desc.data2 = windowDesc.data2;
+#if PPSSPP_PLATFORM(MAC)
+	} else if (backend == GPUBackend::METAL) {
+		g_gameWindow = SDL_CreateWindow("PPSSPP game", 960, 544, SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+		if (g_gameWindow) {
+			desc.winsys = WINDOWSYSTEM_METAL_EXT;
+			desc.data1 = SDL_Metal_GetLayer(SDL_Metal_CreateView(g_gameWindow));
+		}
+#endif
+	} else {
+		// TODO: Windows (D3D11) and OpenGL.
+		fprintf(stderr, "--game-window needs Vulkan, or Metal on Mac\n");
+		return;
+	}
+	if (!g_gameWindow) {
+		fprintf(stderr, "Error creating the game window: %s\n", SDL_GetError());
+		return;
+	}
+	SDL_GetWindowSizeInPixels(g_gameWindow, &desc.width, &desc.height);
+	g_gameOutputId = Native_AddOutput(OutputRole::Game, desc);
+}
+
+// Returns true if the event was for the game window, and has been handled. Keys still go to the emulator.
+static bool ProcessGameWindowEvent(const SDL_Event &event) {
+	if (!g_gameWindow || SDL_GetWindowFromEvent(&event) != g_gameWindow) {
+		return false;
+	}
 	switch (event.type) {
-	case SDL_QUIT:
+	case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+		Native_ResizeOutput(g_gameOutputId, event.window.data1, event.window.data2);
+		return true;
+	case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+		// The layer has to outlive the swapchain, so the window stays until we quit.
+		Native_RemoveOutput(g_gameOutputId);
+		SDL_HideWindow(g_gameWindow);
+		return true;
+	case SDL_EVENT_KEY_DOWN:
+	case SDL_EVENT_KEY_UP:
+	case SDL_EVENT_TEXT_INPUT:
+		return false;
+	default:
+		// Window events, and the mouse, which the UI in the main window would get the coordinates wrong for.
+		return true;
+	}
+}
+
+static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputStateTracker *inputTracker) {
+	if (ProcessGameWindowEvent(event)) {
+		return;
+	}
+#if PPSSPP_PLATFORM(MAC)
+	// The file panel sheet doesn't stop SDL from delivering input to the window under it.
+	// Releases still go through, so nothing gets stuck down.
+	if (DarwinIsPanelOpen()) {
+		switch (event.type) {
+		case SDL_EVENT_KEY_DOWN:
+		case SDL_EVENT_TEXT_INPUT:
+		case SDL_EVENT_FINGER_DOWN:
+		case SDL_EVENT_FINGER_MOTION:
+		case SDL_EVENT_MOUSE_BUTTON_DOWN:
+		case SDL_EVENT_MOUSE_MOTION:
+		case SDL_EVENT_MOUSE_WHEEL:
+			return;
+		default:
+			break;
+		}
+	}
+#endif
+	// SDL input uses window coordinates; convert to pixels before applying the UI scale.
+	float inputPixelDensity = SDL_GetWindowPixelDensity(window);
+	if (inputPixelDensity <= 0.0f) {
+		inputPixelDensity = 1.0f;
+	}
+	switch (event.type) {
+	case SDL_EVENT_QUIT:
 		g_QuitRequested = 1;
 		break;
 
-#if !defined(MOBILE_DEVICE)
-	case SDL_WINDOWEVENT:
-		switch (event.window.event) {
-		case SDL_WINDOWEVENT_SIZE_CHANGED:  // better than RESIZED, more general
-		{
-			int new_width = event.window.data1;
-			int new_height = event.window.data2;
+	case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+		// SDL only sends a quit when the last window closes, and --game-window's may still be open.
+		if (SDL_GetWindowFromEvent(&event) == window) {
+			g_QuitRequested = 1;
+		}
+		break;
 
-			// The size given by SDL is in point-units, convert these to
-			// pixels before passing to Native_UpdateScreenScale()
-			int new_width_px = new_width * g_DesktopDPI;
-			int new_height_px = new_height * g_DesktopDPI;
+	#if !defined(MOBILE_DEVICE)
+	case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+		{
+			INFO_LOG(Log::UI, "SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: %d x %d", event.window.data1, event.window.data2);
+			const int new_width = event.window.data1;
+			const int new_height = event.window.data2;
 
 			Native_NotifyWindowHidden(false);
 
-			Uint32 window_flags = SDL_GetWindowFlags(window);
-			bool fullscreen = (window_flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP));
+			Uint64 window_flags = SDL_GetWindowFlags(window);
+			bool fullscreen = (window_flags & SDL_WINDOW_FULLSCREEN) != 0;
 
-			// This one calls NativeResized if the size changed.
-			Native_UpdateScreenScale(new_width_px, new_height_px, UIScaleFactorToMultiplier(g_Config.iUIScaleFactor));
+			System_RunOnMainThread([new_width, new_height]() {
+				Native_UpdateScreenScale(new_width, new_height, UIScaleFactorToMultiplier(g_Config.iUIScaleFactor));
+			});
 
 			// Set variable here in case fullscreen was toggled by hotkey
 			if (g_Config.bFullScreen != fullscreen) {
 				g_Config.bFullScreen = fullscreen;
-			} else {
-				// It is possible for the monitor to change DPI, so recalculate
-				// DPI on each resize event.
-				UpdateScreenDPI(window);
 			}
 
 			if (!g_Config.bFullScreen) {
-				g_Config.iWindowWidth = new_width;
-				g_Config.iWindowHeight = new_height;
+				int windowWidth = 0;
+				int windowHeight = 0;
+				SDL_GetWindowSize(window, &windowWidth, &windowHeight);
+				g_Config.iWindowWidth = windowWidth;
+				g_Config.iWindowHeight = windowHeight;
 			}
-			// Hide/Show cursor correctly toggling fullscreen
-			if (lastUIState == UISTATE_INGAME && fullscreen && !g_Config.bShowTouchControls) {
-				SDL_ShowCursor(SDL_DISABLE);
-			} else if (lastUIState != UISTATE_INGAME || !fullscreen) {
-				SDL_ShowCursor(SDL_ENABLE);
-			}
+			// The cursor visibility is handled by UpdateSDLCursor, which runs every frame.
 			break;
 		}
-
-		case SDL_WINDOWEVENT_MOVED:
+	case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
 		{
-			Uint32 window_flags = SDL_GetWindowFlags(window);
-			bool fullscreen = (window_flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP));
+			// The window moved to a display with a different content scale, or the
+			// user changed the display's scale setting. Recompute the DPI and
+			// re-derive the screen scale from the window's current pixel size.
+			UpdateScreenDPI(window);
+
+			int pixelWidth = 0;
+			int pixelHeight = 0;
+			SDL_GetWindowSizeInPixels(window, &pixelWidth, &pixelHeight);
+			System_RunOnMainThread([pixelWidth, pixelHeight]() {
+				Native_UpdateScreenScale(pixelWidth, pixelHeight, UIScaleFactorToMultiplier(g_Config.iUIScaleFactor));
+			});
+			break;
+		}
+	case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+		if (g_pendingWindowedWidth > 0) {
+			// SDL ignores a size set while fullscreen, so this waits until now.
+			SDL_SetWindowSize(window, g_pendingWindowedWidth, g_pendingWindowedHeight);
+			g_pendingWindowedWidth = 0;
+			g_pendingWindowedHeight = 0;
+		}
+		break;
+	case SDL_EVENT_WINDOW_MOVED:
+		{
+			Uint64 window_flags = SDL_GetWindowFlags(window);
+			bool fullscreen = (window_flags & SDL_WINDOW_FULLSCREEN) != 0;
 			if (!fullscreen) {
 				g_Config.iWindowX = (int)event.window.data1;
 				g_Config.iWindowY = (int)event.window.data2;
@@ -997,39 +1631,51 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			break;
 		}
 
-		case SDL_WINDOWEVENT_FOCUS_LOST:
+	case SDL_EVENT_WINDOW_FOCUS_LOST:
 		{
+			Audio_SetWindowFocused(false);
 			if (g_Config.bPauseOnLostFocus && GetUIState() == UISTATE_INGAME) {
 				Core_Break(BreakReason::UIFocus, 0);
 			}
 		}
 		break;
 
-		case SDL_WINDOWEVENT_FOCUS_GAINED:
+	case SDL_EVENT_WINDOW_FOCUS_GAINED:
 		{
+			Audio_SetWindowFocused(true);
 			if (Core_BreakReason() == BreakReason::UIFocus) {
 				Core_Resume();
 			}
 		}
 		break;
 
-		case SDL_WINDOWEVENT_MINIMIZED:
-		case SDL_WINDOWEVENT_HIDDEN:
+	case SDL_EVENT_WINDOW_MINIMIZED:
+	case SDL_EVENT_WINDOW_HIDDEN:
 			Native_NotifyWindowHidden(true);
 			break;
-		case SDL_WINDOWEVENT_EXPOSED:
-		case SDL_WINDOWEVENT_SHOWN:
+	case SDL_EVENT_WINDOW_EXPOSED:
+	case SDL_EVENT_WINDOW_SHOWN:
 			Native_NotifyWindowHidden(false);
 			break;
-		default:
-			break;
-		}
 		break;
 #endif
-	case SDL_KEYDOWN:
+	case SDL_EVENT_KEY_DOWN:
 		{
-			if (event.key.repeat > 0) { break;}
-			int k = event.key.keysym.sym;
+			if (g_textInputFallback && g_textFocus && !(event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
+				// Layout-aware, with shift applied. Repeats are wanted here, like real text input.
+				SDL_Keycode c = SDL_GetKeyFromScancode(event.key.scancode, event.key.mod, false);
+				if (c >= 0x20 && c != 0x7F && !(c & SDLK_SCANCODE_MASK)) {
+					KeyInput key;
+					key.flags = KeyInputFlags::CHAR;
+					key.unicodeChar = c;
+					key.deviceId = DEVICE_ID_KEYBOARD;
+					NativeKey(key);
+				}
+			}
+			if (event.key.repeat > 0) {
+				break;
+			}
+			int k = event.key.key;
 			KeyInput key;
 			key.flags = KeyInputFlags::DOWN;
 			auto mapped = KeyMapRawSDLtoNative.find(k);
@@ -1040,27 +1686,12 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			key.deviceId = DEVICE_ID_KEYBOARD;
 			NativeKey(key);
 
-#ifdef _DEBUG
-			if (k == SDLK_F7) {
-				fprintf(stderr, "f7 pressed - rebooting emuthread\n");
-				g_rebootEmuThread = true;
-			}
-#endif
-			// Convenience subset of what
-			// "Enable standard shortcut keys"
-			// does on Windows.
+			// Convenience subset of what "Enable standard shortcut keys" does on Windows.
 			if (g_Config.bSystemControls) {
-				bool ctrl = bool(event.key.keysym.mod & KMOD_CTRL);
-				if (ctrl && (k == SDLK_w))
-				{
-					if (Core_IsStepping())
-						Core_Resume();
-					Core_Stop();
-					System_PostUIMessage(UIMessage::REQUEST_GAME_STOP);
-					// NOTE: Unlike Windows version, this
-					// does not need Core_WaitInactive();
-					// since SDL does not have a separate
-					// UI thread.
+				bool ctrl = bool(event.key.mod & SDL_KMOD_CTRL);
+				if (ctrl && (k == SDLK_W)) {
+					// Like on Windows: the UI asks first, with the same popup as the pause screen's Exit.
+					System_PostUIMessage(UIMessage::REQUEST_GAME_STOP, "confirm");
 				}
 
 				/*
@@ -1075,10 +1706,10 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			}
 			break;
 		}
-	case SDL_KEYUP:
+	case SDL_EVENT_KEY_UP:
 		{
 			if (event.key.repeat > 0) { break;}
-			int k = event.key.keysym.sym;
+			int k = event.key.key;
 			KeyInput key;
 			key.flags = KeyInputFlags::UP;
 			auto mapped = KeyMapRawSDLtoNative.find(k);
@@ -1090,7 +1721,7 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			NativeKey(key);
 			break;
 		}
-	case SDL_TEXTINPUT:
+	case SDL_EVENT_TEXT_INPUT:
 		{
 			int pos = 0;
 			int c = u8_nextchar(event.text.text, &pos, strlen(event.text.text));
@@ -1103,27 +1734,27 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 		}
 // This behavior doesn't feel right on a macbook with a touchpad.
 #if !PPSSPP_PLATFORM(MAC)
-	case SDL_FINGERMOTION:
+	case SDL_EVENT_FINGER_MOTION:
 		{
 			int w, h;
 			SDL_GetWindowSize(window, &w, &h);
 			TouchInput input{};
-			input.id = event.tfinger.fingerId;
-			input.x = event.tfinger.x * w * g_DesktopDPI * g_display.dpi_scale_x;
-			input.y = event.tfinger.y * h * g_DesktopDPI * g_display.dpi_scale_x;
+			input.id = event.tfinger.fingerID;
+			input.x = event.tfinger.x * w * inputPixelDensity * g_display.dpi_scale_x;
+			input.y = event.tfinger.y * h * inputPixelDensity * g_display.dpi_scale_y;
 			input.flags = TouchInputFlags::MOVE;
 			input.timestamp = event.tfinger.timestamp;
 			NativeTouch(input);
 			break;
 		}
-	case SDL_FINGERDOWN:
+	case SDL_EVENT_FINGER_DOWN:
 		{
 			int w, h;
 			SDL_GetWindowSize(window, &w, &h);
 			TouchInput input{};
-			input.id = event.tfinger.fingerId;
-			input.x = event.tfinger.x * w * g_DesktopDPI * g_display.dpi_scale_x;
-			input.y = event.tfinger.y * h * g_DesktopDPI * g_display.dpi_scale_x;
+			input.id = event.tfinger.fingerID;
+			input.x = event.tfinger.x * w * inputPixelDensity * g_display.dpi_scale_x;
+			input.y = event.tfinger.y * h * inputPixelDensity * g_display.dpi_scale_y;
 			input.flags = TouchInputFlags::DOWN;
 			input.timestamp = event.tfinger.timestamp;
 			NativeTouch(input);
@@ -1135,14 +1766,14 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			NativeKey(key);
 			break;
 		}
-	case SDL_FINGERUP:
+	case SDL_EVENT_FINGER_UP:
 		{
 			int w, h;
 			SDL_GetWindowSize(window, &w, &h);
 			TouchInput input{};
-			input.id = event.tfinger.fingerId;
-			input.x = event.tfinger.x * w * g_DesktopDPI * g_display.dpi_scale_x;
-			input.y = event.tfinger.y * h * g_DesktopDPI * g_display.dpi_scale_x;
+			input.id = event.tfinger.fingerID;
+			input.x = event.tfinger.x * w * inputPixelDensity * g_display.dpi_scale_x;
+			input.y = event.tfinger.y * h * inputPixelDensity * g_display.dpi_scale_y;
 			input.flags = TouchInputFlags::UP;
 			input.timestamp = event.tfinger.timestamp;
 			NativeTouch(input);
@@ -1155,10 +1786,12 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			break;
 		}
 #endif
-	case SDL_MOUSEBUTTONDOWN:
+	case SDL_EVENT_MOUSE_BUTTON_DOWN:
 		switch (event.button.button) {
 		case SDL_BUTTON_LEFT:
 			{
+				float mx = event.button.x * inputPixelDensity * g_display.dpi_scale_x;
+				float my = event.button.y * inputPixelDensity * g_display.dpi_scale_y;
 				inputTracker->mouseDown |= 1;
 				TouchInput input{};
 				input.x = mx;
@@ -1173,6 +1806,8 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			break;
 		case SDL_BUTTON_RIGHT:
 			{
+				float mx = event.button.x * inputPixelDensity * g_display.dpi_scale_x;
+				float my = event.button.y * inputPixelDensity * g_display.dpi_scale_y;
 				inputTracker->mouseDown |= 2;
 				TouchInput input{};
 				input.x = mx;
@@ -1205,37 +1840,39 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			break;
 		}
 		break;
-	case SDL_MOUSEWHEEL:
+	case SDL_EVENT_MOUSE_WHEEL:
 		{
 			KeyInput key{};
 			key.deviceId = DEVICE_ID_MOUSE;
 			key.flags = KeyInputFlags::DOWN;
-#if SDL_VERSION_ATLEAST(2, 0, 18)
-			if (event.wheel.preciseY != 0.0f) {
-				// Should the scale be DPI-driven?
-				const float scale = 30.0f;
-				key.keyCode = event.wheel.preciseY > 0 ? NKCODE_EXT_MOUSEWHEEL_UP : NKCODE_EXT_MOUSEWHEEL_DOWN;
+			// SDL has already applied the OS's natural scrolling setting (direction just says whether
+			// it did), so don't undo it.
+			const float wheelY = event.wheel.y;
+			if (wheelY != 0.0f) {
+				// wheel.y is in notches.
+				float scale = (float)WHEEL_DELTA_PER_NOTCH;
+#if PPSSPP_PLATFORM(MAC)
+				// A trackpad reports how far the fingers moved, which SDL scales into rough notches
+				// that scroll about twice as far as they should. There's no telling a trackpad from
+				// a wheel here, so a mouse wheel gets the same.
+				scale *= 0.5f;
+#endif
+				key.keyCode = wheelY > 0 ? NKCODE_EXT_MOUSEWHEEL_UP : NKCODE_EXT_MOUSEWHEEL_DOWN;
 				key.flags |= KeyInputFlags::HAS_WHEEL_DELTA;
-				int wheelDelta = event.wheel.preciseY * scale;
-				if (event.wheel.preciseY < 0) {
-						wheelDelta = -wheelDelta;
+				if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
+					key.flags |= KeyInputFlags::WHEEL_FLIPPED;
 				}
+				int wheelDelta = (int)(fabsf(wheelY) * scale);
 				key.flags = (KeyInputFlags)((u32)key.flags | (wheelDelta << 16));
 				NativeKey(key);
 				break;
 			}
-#endif
-			if (event.wheel.y > 0) {
-				key.keyCode = NKCODE_EXT_MOUSEWHEEL_UP;
-				NativeKey(key);
-			} else if (event.wheel.y < 0) {
-				key.keyCode = NKCODE_EXT_MOUSEWHEEL_DOWN;
-				NativeKey(key);
-			}
 			break;
 		}
-	case SDL_MOUSEMOTION:
+	case SDL_EVENT_MOUSE_MOTION:
 		{
+			float mx = event.motion.x * inputPixelDensity * g_display.dpi_scale_x;
+			float my = event.motion.y * inputPixelDensity * g_display.dpi_scale_y;
 			TouchInput input{};
 			input.x = mx;
 			input.y = my;
@@ -1245,13 +1882,20 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			NativeTouch(input);
 			NativeMouseDelta(event.motion.xrel, event.motion.yrel);
 
+			// Require a bit of movement to un-hide the cursor, so that jitter doesn't keep it up.
+			if (fabsf(event.motion.xrel) > 1.0f || fabsf(event.motion.yrel) > 1.0f) {
+				g_lastCursorMoveTime = time_now_d();
+			}
+
 			UpdateCursor();
 			break;
 		}
-	case SDL_MOUSEBUTTONUP:
+	case SDL_EVENT_MOUSE_BUTTON_UP:
 		switch (event.button.button) {
 		case SDL_BUTTON_LEFT:
 			{
+				float mx = event.button.x * inputPixelDensity * g_display.dpi_scale_x;
+				float my = event.button.y * inputPixelDensity * g_display.dpi_scale_y;
 				inputTracker->mouseDown &= ~1;
 				TouchInput input{};
 				input.x = mx;
@@ -1265,6 +1909,8 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			break;
 		case SDL_BUTTON_RIGHT:
 			{
+				float mx = event.button.x * inputPixelDensity * g_display.dpi_scale_x;
+				float my = event.button.y * inputPixelDensity * g_display.dpi_scale_y;
 				inputTracker->mouseDown &= ~2;
 				// Right button only emits mouse move events. This is weird,
 				// but consistent with Windows. Needs cleanup.
@@ -1299,11 +1945,13 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 		}
 		break;
 
-#if SDL_VERSION_ATLEAST(2, 0, 4)
-	case SDL_AUDIODEVICEADDED:
+	case SDL_EVENT_AUDIO_DEVICE_ADDED:
+		if (event.adevice.recording && SDL_IsAudioDevicePhysical(event.adevice.which)) {
+			micDeviceChanged = true;
+		}
 		// Automatically switch to the new device.
-		if (event.adevice.iscapture == 0) {
-			const char *name = SDL_GetAudioDeviceName(event.adevice.which, 0);
+		if (!event.adevice.recording) {
+			const char *name = SDL_GetAudioDeviceName(event.adevice.which);
 			if (!name) {
 				INFO_LOG(Log::Audio, "Got bogus new audio device notification");
 				break;
@@ -1323,14 +1971,27 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			}
 		}
 		break;
-	case SDL_AUDIODEVICEREMOVED:
-		if (event.adevice.iscapture == 0 && event.adevice.which == audioDev) {
+	case SDL_EVENT_AUDIO_DEVICE_REMOVED:
+		if (event.adevice.recording && (event.adevice.which == micDevice || event.adevice.which == micPhysicalDevice)) {
+			micDeviceChanged = true;
+		}
+		if (!event.adevice.recording && event.adevice.which == audioDev) {
 			StopSDLAudioDevice();
 			INFO_LOG(Log::Audio, "Audio device removed, reselecting");
 			InitSDLAudioDevice();
 		}
 		break;
-#endif
+
+	case SDL_EVENT_DROP_BEGIN:
+		g_dropBootedFile = false;
+		break;
+	case SDL_EVENT_DROP_FILE:
+		// Only one file can be booted, so a multi-file drop boots the first.
+		if (event.drop.data && !g_dropBootedFile) {
+			g_dropBootedFile = true;
+			System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, event.drop.data);
+		}
+		break;
 
 	default:
 		if (joystick) {
@@ -1340,13 +2001,16 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 	}
 }
 
-void UpdateTextFocus() {
+void UpdateTextFocus(SDL_Window *window) {
 	if (g_textFocusChanged) {
 		DEBUG_LOG(Log::System, "Updating text focus: %d", g_textFocus);
 		if (g_textFocus) {
-			SDL_StartTextInput();
+			if (!SDL_StartTextInput(window) && !g_textInputFallback) {
+				WARN_LOG(Log::System, "SDL_StartTextInput failed (%s), generating text from key events instead. Update SDL, or set SDL_VIDEO_DRIVER=x11, for full text input.", SDL_GetError());
+				g_textInputFallback = true;
+			}
 		} else {
-			SDL_StopTextInput();
+			SDL_StopTextInput(window);
 		}
 		g_textFocusChanged = false;
 	}
@@ -1354,79 +2018,44 @@ void UpdateTextFocus() {
 
 void UpdateSDLCursor() {
 #if !defined(MOBILE_DEVICE)
-	if (lastUIState != GetUIState()) {
-		lastUIState = GetUIState();
-		if (lastUIState == UISTATE_INGAME && g_Config.bFullScreen && !g_Config.bShowTouchControls)
-			SDL_ShowCursor(SDL_DISABLE);
-		if (lastUIState != UISTATE_INGAME || !g_Config.bFullScreen)
-			SDL_ShowCursor(SDL_ENABLE);
+	lastUIState = GetUIState();
+
+	// In fullscreen while in-game, the cursor auto-hides once the mouse has been still for a
+	// moment, and comes back as soon as it's moved again. Same idea as the Windows version.
+	// While a button is held the user is interacting, so keep it visible.
+	const bool buttonDown = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
+	const bool autoHide = g_Config.bFullScreen && lastUIState == UISTATE_INGAME && !buttonDown;
+	const bool visible = !autoHide || time_now_d() - g_lastCursorMoveTime < CURSOR_HIDE_DELAY;
+
+	static bool cursorVisible = true;
+	if (visible != cursorVisible) {
+		cursorVisible = visible;
+		if (visible) {
+			SDL_ShowCursor();
+		} else {
+			SDL_HideCursor();
+		}
 	}
 #endif
-}
-
-static int printUsage(const char *progname)
-{
-	// NOTE: by convention, --help outputs to stdout,
-	// not to stderr, since it is intended output in this
-	// case (usage printed under different circumstances,
-	// say in response to error during parsing commandline,
-	// may go to stderr).
-	FILE *dst = stdout;
-
-	// NOTE: wording largely taken from
-	// https://www.ppsspp.org/docs/reference/command-line/
-	fprintf(dst, "PPSSPP - a PSP emulator (SDL build)\n");
-	fprintf(dst, "Usage: %s [options] [FILE]\n\n", progname);
-	fprintf(dst, "Launches FILE (e.g. ISO image) if present.\n");
-	fprintf(dst, "Options (some of these are specific to SDL backend):\n");
-	fprintf(dst, "  -h, --help            show this message and exit\n");
-	fprintf(dst, "  --version             show version information and exit\n");
-
-	fprintf(dst, "  -d                    set the log level to debug\n");
-	fprintf(dst, "  -v                    set the log level to verbose\n");
-	fprintf(dst, "  --loglevel=INTEGER    set the log level to specified value\n");
-	fprintf(dst, "  --log=FILE            output log to FILE\n");
-	fprintf(dst, "  --state=FILE          load state from FILE\n");
-
-	fprintf(dst, "  -i                    use the interpreter\n");
-	fprintf(dst, "  -r                    use IR interpreter\n");
-	fprintf(dst, "  -j                    use JIT\n");
-	fprintf(dst, "  -J                    use IR JIT\n");
-
-	fprintf(dst, "  --fullscreen          force full screen mode, ignoring saved configuration\n");
-	fprintf(dst, "  --windowed            force windowed mode, ignoring saved configuration\n");
-	fprintf(dst, "  --xres PIXELS         set X resolution\n");
-	fprintf(dst, "  --yres PIXELS         set Y resolution\n");
-	fprintf(dst, "  --dpi  FACTOR         set DPI\n");
-	fprintf(dst, "  --scale FACTOR        set scale\n");
-	fprintf(dst, "  --ipad                set resolution to 1024x768\n");
-	fprintf(dst, "  --portrait            portrait mode\n");
-	fprintf(dst, "  --graphics=BACKEND    use a different gpu backend\n");
-	fprintf(dst, "                        options: gles, software, etc. (also opengl3.1, etc.)\n");
-
-	fprintf(dst, "  --pause-menu-exit     change \"Exit to menu\" in pause menu to \"Exit\"\n");
-	fprintf(dst, "  --escape-exit         escape key exits the application\n");
-	fprintf(dst, "  --gamesettings        go directly to settings\n");
-	fprintf(dst, "  --touchscreentest     go directly to the touchscreentest screen\n");
-	fprintf(dst, "  --appendconfig=FILE   merge config FILE into the current configuration\n");
-
-	return 0;
 }
 
 #ifdef _WIN32
 #undef main
 #endif
 int main(int argc, char *argv[]) {
-	for (int i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
-			return printUsage(argv[0]);
-		else if (!strcmp(argv[i], "--version")) {
-			printf("%s\n", PPSSPP_GIT_VERSION);
-			return 0;
-		}
-	}
-
 	TimeInit();
+
+	CommandLineOptions cmdLineOptions;
+	CommandLineParseResult parseResult = cmdLineOptions.Parse(argc, (const char **)argv);
+	switch (parseResult) {
+	case CommandLineParseResult::Exit:
+		return 0;
+	case CommandLineParseResult::Error:
+		return 1;
+	default:
+		// Continue with launch.
+		break;
+	}
 
 	g_logManager.EnableOutput(LogOutput::Stdio);
 
@@ -1448,10 +2077,24 @@ int main(int argc, char *argv[]) {
 #endif
 	putenv((char*)"SDL_VIDEO_CENTERED=1");
 	SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
+#ifdef SDL_HINT_ENABLE_SCREEN_KEYBOARD
+	SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
+#endif
 
 #ifdef SDL_HINT_TOUCH_MOUSE_EVENTS
 	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
 #endif
+
+	// SDL's automatic pick between Wayland and X11 doesn't always land on Wayland even in a
+	// Wayland session, and going through XWayland instead costs us scaling and input quality.
+	// So ask for it explicitly when the session looks like Wayland - unless the user has set
+	// SDL_VIDEO_DRIVER, in which case they've already told us what they want.
+	// WAYLAND_DISPLAY is only set on Wayland sessions, so this is a no-op elsewhere.
+	bool preferWayland = false;
+	if (getenv("WAYLAND_DISPLAY") && !getenv("SDL_VIDEO_DRIVER")) {
+		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland");
+		preferWayland = true;
+	}
 
 	bool vulkanMayBeAvailable = false;
 	if (VulkanMayBeAvailable()) {
@@ -1461,76 +2104,14 @@ int main(int argc, char *argv[]) {
 		fprintf(stderr, "DEBUG: Vulkan is not available, not using Vulkan.\n");
 	}
 
-	SDL_version compiled;
-	SDL_version linked;
-	int set_xres = -1;
-	int set_yres = -1;
-	bool portrait = false;
-	bool set_ipad = false;
-	float set_dpi = 0.0f;
-	float set_scale = 1.0f;
-
-	// Produce a new set of arguments with the ones we skip.
-	int remain_argc = 1;
-	const char *remain_argv[256] = { argv[0] };
-
-	// Option to force a specific OpenGL version (42="4.2",
-	// etc.; -1 means "try them all").
-	// Implemented as a workaround for https://github.com/hrydgard/ppsspp/issues/20687
-	// NOTE: this is currently not persistent (doesn't
-	// go to config), even though --graphics=openglX.Y
-	// also sets the GPU backend which does persist.
-	int force_gl_version = -1;
+	const int compiled = SDL_VERSION;
+	const int linked = SDL_GetVersion();
+	int set_xres = cmdLineOptions.xres.value_or(-1);
+	int set_yres = cmdLineOptions.yres.value_or(-1);
+	float set_dpi = (float)cmdLineOptions.dpi.value_or(0.0);
+	float set_scale = (float)cmdLineOptions.scale.value_or(1.0);
 
 	Uint32 mode = 0;
-	for (int i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "--fullscreen")) {
-			mode |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-			g_Config.DoNotSaveSetting(&g_Config.bFullScreen);
-		} else if (set_xres == -2)
-			set_xres = parseInt(argv[i]);
-		else if (set_yres == -2)
-			set_yres = parseInt(argv[i]);
-		else if (set_dpi == -2)
-			set_dpi = parseFloat(argv[i]);
-		else if (set_scale == -2)
-			set_scale = parseFloat(argv[i]);
-		else if (!strcmp(argv[i], "--xres"))
-			set_xres = -2;
-		else if (!strcmp(argv[i], "--yres"))
-			set_yres = -2;
-		else if (!strcmp(argv[i], "--dpi"))
-			set_dpi = -2;
-		else if (!strcmp(argv[i], "--scale"))
-			set_scale = -2;
-		else if (!strcmp(argv[i], "--ipad"))
-			set_ipad = true;
-		else if (!strcmp(argv[i], "--portrait"))
-			portrait = true;
-		else if (!strncmp(argv[i], "--graphics=", strlen("--graphics="))) {
-			const char *restOfOption = argv[i] + strlen("--graphics=");
-			double val=-1.0; // Yes, floating point.
-			if (!strcmp(restOfOption, "vulkan")) {
-				g_Config.iGPUBackend = (int)GPUBackend::VULKAN;
-				g_Config.bSoftwareRendering = false;
-			} else if (!strcmp(restOfOption, "software")) {
-				// Same as on Windows, software presently implies OpenGL.
-				g_Config.iGPUBackend = (int)GPUBackend::OPENGL;
-				g_Config.bSoftwareRendering = true;
-			} else if (!strcmp(restOfOption, "gles") || !strcmp(restOfOption, "opengl")) {
-				// NOTE: OpenGL and GLES are treated the same for
-				// the purposes of option parsing.
-				g_Config.iGPUBackend = (int)GPUBackend::OPENGL;
-				g_Config.bSoftwareRendering = false;
-			} else if (sscanf(restOfOption, "gles%lg", &val) == 1 || sscanf(restOfOption, "opengl%lg", &val) == 1) {
-				g_Config.iGPUBackend = (int)GPUBackend::OPENGL;
-				g_Config.bSoftwareRendering = false;
-				force_gl_version = int(10.0 * val + 0.5);
-			}
-		} else {
-			remain_argv[remain_argc++] = argv[i];
-		}
-	}
 
 	std::string app_name;
 	std::string app_name_nice;
@@ -1539,36 +2120,61 @@ int main(int argc, char *argv[]) {
 	NativeGetAppInfo(&app_name, &app_name_nice, &landscape, &version);
 
 	bool joystick_enabled = true;
-	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO) < 0) {
+	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
 		fprintf(stderr, "Failed to initialize SDL with joystick support. Retrying without.\n");
 		joystick_enabled = false;
-		if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) < 0) {
-			fprintf(stderr, "Unable to initialize SDL: %s\n", SDL_GetError());
-			return 1;
+		if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
+			bool initialized = false;
+			if (preferWayland) {
+				// Asking for Wayland may be exactly what failed, so let SDL pick instead.
+				fprintf(stderr, "Unable to initialize SDL with the Wayland video driver (%s). Letting SDL choose.\n", SDL_GetError());
+				SDL_SetHint(SDL_HINT_VIDEO_DRIVER, nullptr);
+				preferWayland = false;
+				// Retry with joystick support - it was the video driver that failed, not the joysticks.
+				if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
+					joystick_enabled = true;
+					initialized = true;
+				} else {
+					initialized = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO);
+				}
+			}
+			if (!initialized) {
+				fprintf(stderr, "Unable to initialize SDL: %s\n", SDL_GetError());
+				return 1;
+			}
 		}
 	}
 
-	SDL_VERSION(&compiled);
-	SDL_GetVersion(&linked);
-	fprintf(stderr, "Info: We compiled against SDL version %d.%d.%d", compiled.major, compiled.minor, compiled.patch);
-	if (compiled.minor != linked.minor || compiled.patch != linked.patch) {
-		fprintf(stderr, ", but we are linking against SDL version %d.%d.%d., be aware that this can lead to unexpected behaviors\n", linked.major, linked.minor, linked.patch);
+	const char *videoDriver = SDL_GetCurrentVideoDriver();
+	fprintf(stderr, "Info: SDL video driver: %s\n", videoDriver ? videoDriver : "(none)");
+
+	fprintf(stderr, "Info: We compiled against SDL version %d.%d.%d", SDL_VERSIONNUM_MAJOR(compiled), SDL_VERSIONNUM_MINOR(compiled), SDL_VERSIONNUM_MICRO(compiled));
+	if (compiled != linked) {
+		fprintf(stderr, ", but we are linking against SDL version %d.%d.%d., be aware that this can lead to unexpected behaviors\n", SDL_VERSIONNUM_MAJOR(linked), SDL_VERSIONNUM_MINOR(linked), SDL_VERSIONNUM_MICRO(linked));
 	} else {
-		fprintf(stderr, " and we are linking against SDL version %d.%d.%d. :)\n", linked.major, linked.minor, linked.patch);
+		fprintf(stderr, " and we are linking against SDL version %d.%d.%d. :)\n", SDL_VERSIONNUM_MAJOR(linked), SDL_VERSIONNUM_MINOR(linked), SDL_VERSIONNUM_MICRO(linked));
 	}
 
 	// Get the video info before doing anything else, so we don't get skewed resolution results.
 	// TODO: support multiple displays correctly
-	SDL_DisplayMode displayMode;
-	int should_be_zero = SDL_GetCurrentDisplayMode(0, &displayMode);
-	if (should_be_zero != 0) {
-		fprintf(stderr, "Could not get display mode: %s\n", SDL_GetError());
+	int displayCount = 0;
+	SDL_DisplayID *displayIDs = SDL_GetDisplays(&displayCount);
+	if (!displayIDs || displayCount == 0) {
+		fprintf(stderr, "Could not enumerate displays: %s\n", SDL_GetError());
 		return 1;
 	}
-	g_DesktopWidth = displayMode.w;
-	g_DesktopHeight = displayMode.h;
-	g_RefreshRate = displayMode.refresh_rate;
+	const SDL_DisplayMode *displayMode = SDL_GetCurrentDisplayMode(displayIDs[0]);
+	if (!displayMode) {
+		fprintf(stderr, "Could not get display mode: %s\n", SDL_GetError());
+		SDL_free(displayIDs);
+		return 1;
+	}
+	g_DesktopWidth = displayMode->w;
+	g_DesktopHeight = displayMode->h;
+	g_RefreshRate = displayMode->refresh_rate;
+	SDL_free(displayIDs);
 
+	// TODO: Should only call this if we actually intend to use OpenGL.
 	SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
 	SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
 	SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
@@ -1578,19 +2184,19 @@ int main(int argc, char *argv[]) {
 
 	// Force fullscreen if the resolution is too low to run windowed.
 	if (g_DesktopWidth < 480 * 2 && g_DesktopHeight < 272 * 2) {
-		mode |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+		cmdLineOptions.fullscreen = true;
 	}
 
 	// If we're on mobile, don't try for windowed either.
 #if defined(MOBILE_DEVICE) && !PPSSPP_PLATFORM(SWITCH)
-	mode |= SDL_WINDOW_FULLSCREEN;
+	cmdLineOptions.fullscreen = true;
 #elif defined(USING_FBDEV) || PPSSPP_PLATFORM(SWITCH)
-	mode |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+	cmdLineOptions.fullscreen = true;
 #else
-	mode |= SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+	mode |= SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #endif
 
-	if (mode & SDL_WINDOW_FULLSCREEN_DESKTOP) {
+	if (cmdLineOptions.fullscreen) {
 		g_display.pixel_xres = g_DesktopWidth;
 		g_display.pixel_yres = g_DesktopHeight;
 		g_Config.bFullScreen = true;
@@ -1598,16 +2204,9 @@ int main(int argc, char *argv[]) {
 		// set a sensible default resolution (2x)
 		g_display.pixel_xres = 480 * 2 * set_scale;
 		g_display.pixel_yres = 272 * 2 * set_scale;
-		if (portrait) {
-			std::swap(g_display.pixel_xres, g_display.pixel_yres);
-		}
 		g_Config.bFullScreen = false;
 	}
 
-	if (set_ipad) {
-		g_display.pixel_xres = 1024;
-		g_display.pixel_yres = 768;
-	}
 	if (!landscape) {
 		std::swap(g_display.pixel_xres, g_display.pixel_yres);
 	}
@@ -1623,7 +2222,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	// Mac / Linux
-	char path[2048];
+	char path[2048] = {};
 #if PPSSPP_PLATFORM(SWITCH)
 	strcpy(path, "/switch/ppsspp/");
 #else
@@ -1634,10 +2233,10 @@ int main(int argc, char *argv[]) {
 			the_path = pwd->pw_dir;
 	}
 	if (the_path)
-		strcpy(path, the_path);
+		snprintf(path, sizeof(path), "%s", the_path);
 #endif
-	if (strlen(path) > 0 && path[strlen(path) - 1] != '/')
-		strcat(path, "/");
+	if (path[0] != '\0' && path[strlen(path) - 1] != '/')
+		strncat(path, "/", sizeof(path) - strlen(path) - 1);
 
 #if PPSSPP_PLATFORM(MAC)
 	std::string external_dir_str;
@@ -1649,11 +2248,16 @@ int main(int argc, char *argv[]) {
 #else
 	const char *external_dir = "/tmp";
 #endif
-	NativeInit(remain_argc, (const char **)remain_argv, path, external_dir, nullptr);
+
+	SDLJoystick::RemapLegacyAxisMappings();
+
+	// After NativeInit, code should no longer look at cmdLineOptions, they should have been translated
+	// into g_Config settings. This is because NativeInit may modify g_Config settings based on the command line options.
+	NativeInit(argc, (const char **)argv, cmdLineOptions, path, external_dir, nullptr);
 
 	// Use the setting from the config when initing the window.
 	if (g_Config.bFullScreen) {
-		mode |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+		mode |= SDL_WINDOW_FULLSCREEN;
 		g_display.pixel_xres = g_DesktopWidth;
 		g_display.pixel_yres = g_DesktopHeight;
 	}
@@ -1674,67 +2278,178 @@ int main(int argc, char *argv[]) {
 			h = g_Config.iWindowHeight;
 	}
 
-	GraphicsContext *graphicsContext = nullptr;
-	SDL_Window *window = nullptr;
-
 	// Switch away from Vulkan if not available.
-	if (g_Config.iGPUBackend == (int)GPUBackend::VULKAN && !vulkanMayBeAvailable) {
-		g_Config.iGPUBackend = (int)GPUBackend::OPENGL;
-	}
-
-	std::string error_message;
-	if (g_Config.iGPUBackend == (int)GPUBackend::OPENGL) {
-		SDLGLGraphicsContext *glctx = new SDLGLGraphicsContext();
-		if (glctx->Init(window, x, y, w, h, mode, &error_message, force_gl_version) != 0) {
-			// Let's try the fallback once per process run.
-			fprintf(stderr, "GL init error '%s' - falling back to Vulkan\n", error_message.c_str());
-			g_Config.iGPUBackend = (int)GPUBackend::VULKAN;
-			SetGPUBackend((GPUBackend)g_Config.iGPUBackend);
-			delete glctx;
-
-			// NOTE : This should match the lines below in the Vulkan case.
-			SDLVulkanGraphicsContext *vkctx = new SDLVulkanGraphicsContext();
-			if (!vkctx->Init(window, x, y, w, h, mode | SDL_WINDOW_VULKAN, &error_message)) {
-				fprintf(stderr, "Vulkan fallback failed: %s\n", error_message.c_str());
-				return 1;
-			}
-			graphicsContext = vkctx;
-		} else {
-			graphicsContext = glctx;
-		}
-#if !PPSSPP_PLATFORM(SWITCH)
-	} else if (g_Config.iGPUBackend == (int)GPUBackend::VULKAN) {
-		SDLVulkanGraphicsContext *vkctx = new SDLVulkanGraphicsContext();
-		if (!vkctx->Init(window, x, y, w, h, mode | SDL_WINDOW_VULKAN, &error_message)) {
-			// Let's try the fallback once per process run.
-
-			fprintf(stderr, "Vulkan init error '%s' - falling back to GL\n", error_message.c_str());
+	int fallbackGPUBackend = -1;
+	switch ((GPUBackend)g_Config.iGPUBackend) {
+	case GPUBackend::VULKAN:
+		if (!vulkanMayBeAvailable) {
+			fprintf(stderr, "Vulkan is not available, switching to OpenGL.\n");
 			g_Config.iGPUBackend = (int)GPUBackend::OPENGL;
-			SetGPUBackend((GPUBackend)g_Config.iGPUBackend);
-			delete vkctx;
-
-			// NOTE : This should match the three lines above in the OpenGL case.
-			SDLGLGraphicsContext *glctx = new SDLGLGraphicsContext();
-			if (glctx->Init(window, x, y, w, h, mode, &error_message, force_gl_version) != 0) {
-				fprintf(stderr, "GL fallback failed: %s\n", error_message.c_str());
-				return 1;
-			}
-			graphicsContext = glctx;
 		} else {
-			graphicsContext = vkctx;
+			fallbackGPUBackend = (int)GPUBackend::OPENGL;
 		}
+		break;
+	case GPUBackend::OPENGL:
+		fallbackGPUBackend = (int)GPUBackend::VULKAN;
+		break;
+#if PPSSPP_PLATFORM(MAC)
+	case GPUBackend::METAL:
+		fallbackGPUBackend = vulkanMayBeAvailable ? (int)GPUBackend::VULKAN : (int)GPUBackend::OPENGL;
+		break;
 #endif
+	default:
+		fprintf(stderr, "Unknown GPU backend %d, switching to Vulkan.\n", g_Config.iGPUBackend);
+		g_Config.iGPUBackend = (int)GPUBackend::VULKAN;
+		fallbackGPUBackend = (int)GPUBackend::OPENGL;
+		break;
 	}
 
+	SDL_Window *window = nullptr;
+	WindowDesc windowDesc;
+	auto initializeBackend = [&](GPUBackend backend, GraphicsContext **graphicsContext, std::string *errorMessage) -> bool {
+		GraphicsContext *ctx = nullptr;
+		if (backend == GPUBackend::OPENGL) {
+			SDL_GLContext glContext = nullptr;
+			window = CreateSDLGLWindowAndContext(x, y, w, h, mode, cmdLineOptions.force_gl_version, &glContext, errorMessage);
+
+			windowDesc.winsys = WINDOWSYSTEM_SDL;
+			windowDesc.data1 = (void *)window;
+			windowDesc.data2 = (void *)glContext;
+
+			ctx = new SDLGLGraphicsContext();
+#if PPSSPP_PLATFORM(MAC)
+		} else if (backend == GPUBackend::METAL) {
+			window = SDL_CreateWindow("Initializing graphics...", w, h, (SDL_WindowFlags)(mode | SDL_WINDOW_METAL | SDL_WINDOW_HIDDEN));
+			if (!window) {
+				*errorMessage = StringFromFormat("Error creating SDL window: %s", SDL_GetError());
+				return false;
+			}
+			if (x != SDL_WINDOWPOS_UNDEFINED && y != SDL_WINDOWPOS_UNDEFINED) {
+				SDL_SetWindowPosition(window, x, y);
+			}
+			SDL_MetalView metalView = SDL_Metal_CreateView(window);
+			if (!metalView) {
+				*errorMessage = StringFromFormat("Error creating Metal view: %s", SDL_GetError());
+				return false;
+			}
+			windowDesc.winsys = WINDOWSYSTEM_METAL_EXT;
+			windowDesc.data1 = SDL_Metal_GetLayer(metalView);
+			windowDesc.data2 = (void *)window;
+			ctx = new MetalGraphicsContext();
+#endif
+		} else {
+			// Use a local copy of mode: this flag combination is Vulkan-specific, and if we fall back to
+			// OpenGL below, we don't want SDL_WINDOW_VULKAN to stick around and get OR'd in there too.
+			Uint32 vulkanMode = mode | SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN;
+			window = SDL_CreateWindow("Initializing graphics...", w, h, (SDL_WindowFlags)vulkanMode);
+			if (!window) {
+				if (errorMessage) {
+					*errorMessage = StringFromFormat("Error creating SDL window: %s", SDL_GetError());
+				}
+				return false;
+			}
+			if (x != SDL_WINDOWPOS_UNDEFINED && y != SDL_WINDOWPOS_UNDEFINED) {
+				SDL_SetWindowPosition(window, x, y);
+			}
+
+			// Overwrite the surface init params with what we need for Vulkan..
+			if (!DetermineVulkanWindowSystem(window, &windowDesc, errorMessage)) {
+				return false;
+			}
+			// NOTE : This should match the lines below in the Vulkan case.
+			ctx = new VulkanGraphicsContext();
+		}
+
+		if (!ctx->InitAPI(nullptr, &g_Config.sVulkanDevice, errorMessage)) {
+			fprintf(stderr, "Graphics initialization failed: %s\n", errorMessage->c_str());
+			return false;
+		}
+
+		if (backend == GPUBackend::VULKAN) {
+			// linux wayland can give -1x-1 during vkGetPhysicalDeviceSurfaceCapabilitiesKHR
+			VulkanGraphicsContext *vkgfxctx = (VulkanGraphicsContext *)ctx;
+			VulkanContext *vkctx = (VulkanContext *)vkgfxctx->GetAPIContext();
+			vkctx->SetCbGetDrawSize([window]() {
+				int w=1,h=1;
+				SDL_GetWindowSizeInPixels(window, &w, &h);
+				return VkExtent2D {(uint32_t)w, (uint32_t)h};
+			});
+		}
+
+		if (!ctx->InitSurface(windowDesc.winsys, windowDesc.data1, windowDesc.data2, errorMessage)) {
+			fprintf(stderr, "Surface creation failed: %s\n", errorMessage->c_str());
+			return false;
+		}
+
+		*graphicsContext = ctx;
+		return true;
+	};
+
+	GraphicsContext *graphicsContext = nullptr;
+	std::string error_message;
+	if (!initializeBackend((GPUBackend)g_Config.iGPUBackend, &graphicsContext, &error_message)) {
+		fprintf(stderr, "Failed to initialize graphics backend: %s\n", error_message.c_str());
+		if (fallbackGPUBackend != -1) {
+			fprintf(stderr, "Attempting to fall back to %s...\n", GPUBackendToString((GPUBackend)fallbackGPUBackend).c_str());
+			g_Config.iGPUBackend = fallbackGPUBackend;
+			error_message.clear();
+			if (!initializeBackend((GPUBackend)g_Config.iGPUBackend, &graphicsContext, &error_message)) {
+				fprintf(stderr, "Fallback failed: %s\n", error_message.c_str());
+				SDL_Quit();
+				return 1;
+			}
+		} else {
+			fprintf(stderr, "No fallback GPU backend available. Exiting.\n");
+			SDL_Quit();
+			return 1;
+		}
+	}
+
+#if !defined(MOBILE_DEVICE) && !defined(USING_FBDEV)
+	// Starting in fullscreen, the window was created at the desktop's size, which is also what it goes
+	// back to when leaving fullscreen (#11991), so it gets a window's size when it does. (Creating it at that
+	// size instead briefly shows a window that some desktops leave a stale frame of.)
+	if (g_Config.bFullScreen && (g_DesktopWidth >= 480 * 2 || g_DesktopHeight >= 272 * 2)) {
+		int windowedW = 480 * 2 * set_scale;
+		int windowedH = 272 * 2 * set_scale;
+		if (!landscape) {
+			std::swap(windowedW, windowedH);
+		}
+		// A saved size covering the whole desktop most likely came from leaving fullscreen before this fix.
+		if (g_Config.iWindowWidth > 0 && g_Config.iWindowHeight > 0 && (g_Config.iWindowWidth < g_DesktopWidth || g_Config.iWindowHeight < g_DesktopHeight)) {
+			windowedW = g_Config.iWindowWidth;
+			windowedH = g_Config.iWindowHeight;
+		}
+		if (set_xres > 0) {
+			windowedW = set_xres;
+		}
+		if (set_yres > 0) {
+			windowedH = set_yres;
+		}
+		g_pendingWindowedWidth = windowedW;
+		g_pendingWindowedHeight = windowedH;
+	}
+#endif
+
+	// At this point, we have a window that we can show finally.
+	SDL_ShowWindow(window);
+	if (x != SDL_WINDOWPOS_UNDEFINED && y != SDL_WINDOWPOS_UNDEFINED) {
+		SDL_SetWindowPosition(window, x, y);
+	}
 	UpdateScreenDPI(window);
 
-	float dpi_scale = 1.0f / (g_ForcedDPI == 0.0f ? g_DesktopDPI : g_ForcedDPI);
-
-	Native_UpdateScreenScale(w * g_DesktopDPI, h * g_DesktopDPI, UIScaleFactorToMultiplier(g_Config.iUIScaleFactor));
-
-	bool mainThreadIsRender = g_Config.iGPUBackend == (int)GPUBackend::OPENGL;
+	// Initialize g_display synchronously before starting the EmuThread below, since it renders
+	// immediately without waiting for us to process an initial SDL resize/scale event -
+	// otherwise the first frames can render with dp_xres/dp_yres still at their defaults.
+	int initialPixelWidth = 0, initialPixelHeight = 0;
+	SDL_GetWindowSizeInPixels(window, &initialPixelWidth, &initialPixelHeight);
+	Native_UpdateScreenScale(initialPixelWidth, initialPixelHeight, UIScaleFactorToMultiplier(g_Config.iUIScaleFactor));
 
 	SDL_SetWindowTitle(window, (app_name_nice + " " + PPSSPP_GIT_VERSION).c_str());
+
+	if (cmdLineOptions.gameWindow.value_or(false)) {
+		CreateGameWindow();
+	}
 
 	char iconPath[PATH_MAX];
 #if defined(ASSETS_DIR)
@@ -1747,32 +2462,33 @@ int main(int argc, char *argv[]) {
 	int width = 0, height = 0;
 	unsigned char *imageData;
 	if (pngLoad(iconPath, &width, &height, &imageData) == 1) {
-		SDL_Surface *surface = SDL_CreateRGBSurface(0, width, height, 32,
-							0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000);
-		memcpy(surface->pixels, imageData, width*height*4);
-		SDL_SetWindowIcon(window, surface);
-		SDL_FreeSurface(surface);
+		SDL_Surface *surface = SDL_CreateSurface(width, height, SDL_PIXELFORMAT_RGBA32);
+		if (surface) {
+			if (surface->pitch == width * 4) {
+				memcpy(surface->pixels, imageData, width * height * 4);
+			} else {
+				for (int y = 0; y < height; ++y) {
+					memcpy((uint8_t *)surface->pixels + y * surface->pitch, imageData + y * width * 4, width * 4);
+				}
+			}
+			SDL_SetWindowIcon(window, surface);
+			SDL_DestroySurface(surface);
+		}
 		free(imageData);
 		imageData = NULL;
-	}
-
-	// Since we render from the main thread, there's nothing done here, but we call it to avoid confusion.
-	if (!graphicsContext->InitFromRenderThread(&error_message)) {
-		fprintf(stderr, "Init from thread error: '%s'\n", error_message.c_str());
-		return 1;
 	}
 
 	// OK, we have a valid graphics backend selected. Let's clear the failures.
 	g_Config.sFailedGPUBackends.clear();
 
 #ifdef MOBILE_DEVICE
-	SDL_ShowCursor(SDL_DISABLE);
+	SDL_HideCursor();
 #endif
 
 	// Avoid the IME popup when holding keys. This doesn't affect all versions of SDL.
 	// Note: We re-enable it in text input fields! This is necessary otherwise we don't receive
 	// KeyInputFlags::CHAR events.
-	SDL_StopTextInput();
+	SDL_StopTextInput(window);
 
 	InitSDLAudioDevice();
 	g_audioStartTime = time_now_d();
@@ -1784,9 +2500,8 @@ int main(int argc, char *argv[]) {
 	}
 	EnableFZ();
 
-	EmuThreadStart(graphicsContext);
-
-	graphicsContext->ThreadStart();
+	// We use the emuthread both for OpenGL and Vulkan, but in OpenGL mode we also render from the main thread.
+	_dbg_assert_(graphicsContext);
 
 	InputStateTracker inputTracker{};
 
@@ -1795,21 +2510,56 @@ int main(int argc, char *argv[]) {
 	initializeOSXExtras();
 #endif
 
-	bool waitOnExit = g_Config.iGPUBackend == (int)GPUBackend::OPENGL;
-
 	// Check if the path to a directory containing an unpacked ISO is passed as a command line argument
 	for (int i = 1; i < argc; i++) {
 		if (File::IsDirectory(Path(argv[i]))) {
 			// Display the toast warning
-			System_Toast("Warning: Playing unpacked games may cause issues.");
 			break;
 		}
 	}
 
-	if (!mainThreadIsRender) {
+#if !PPSSPP_PLATFORM(MAC)
+	// linux SDL_GetPowerInfo asks upower on dbus for power information by default, can cause DrawFPS() in DebugOverlay.cpp to block and affect frame pacing
+	bool stop_battery_poll_thread = false;
+	double last_battery_poll = 0;
+	SDL_Semaphore *battery_poll_thread_sema = SDL_CreateSemaphore(0); // c++20 and onwards has semaphore
+
+	std::thread battery_poll_thread([&battery_poll_thread_sema, &stop_battery_poll_thread] {
+		while (!stop_battery_poll_thread) {
+			SDL_WaitSemaphore(battery_poll_thread_sema);
+			SDL_GetPowerInfo(nullptr, &g_batteryPercent);
+		}
+	});
+
+	// Always polled: the status overlay shows it, and so does the HOME screen.
+	auto kick_battery_poll_thread = [&last_battery_poll, &battery_poll_thread_sema] {
+		double now = time_now_d();
+		if (now - last_battery_poll >= 5.0) {
+			last_battery_poll = now;
+			SDL_SignalSemaphore(battery_poll_thread_sema);
+		}
+	};
+
+	kick_battery_poll_thread();
+#endif
+
+	const bool needsSeparateEmuThread = graphicsContext->NeedsSeparateEmuThread();
+	if (!needsSeparateEmuThread) {
 		// Vulkan mode uses this.
-		// We should only be a message pump. This allows for lower latency
-		// input events, and so on.
+
+		std::thread emuThread = std::thread([&] {
+			RunMainLoop(graphicsContext, new NativeApplication(), [&](GraphicsContext *graphicsContext) {
+				NativeFrame(graphicsContext);
+				bool keepRunning = !(g_QuitRequested || g_RestartRequested);
+				if (!keepRunning) {
+					INFO_LOG(Log::System, "EmuThread was requested to exit normally.");
+				}
+				return keepRunning;
+			});
+		});
+
+		// The SDL main thread only becomes a plain message pump. This allows for lower latency
+		// input events, and so on. The spawned main thread runs emulation and rendering.
 		while (true) {
 			SDL_Event event;
 			if (SDL_WaitEventTimeout(&event, 100)) {
@@ -1824,10 +2574,13 @@ int main(int argc, char *argv[]) {
 			if (g_QuitRequested || g_RestartRequested)
 				break;
 
-			UpdateTextFocus();
+			UpdateTextFocus(window);
 			UpdateSDLCursor();
+#if !PPSSPP_PLATFORM(MAC)
+			kick_battery_poll_thread();
+#endif
 
-			inputTracker.MouseCaptureControl();
+			inputTracker.MouseCaptureControl(window);
 
 			{
 				std::lock_guard<std::mutex> guard(g_mutexWindow);
@@ -1836,94 +2589,80 @@ int main(int argc, char *argv[]) {
 				}
 			}
 		}
-	} else while (true) {
-		{
-			SDL_Event event;
-			while (SDL_PollEvent(&event)) {
-				ProcessSDLEvent(window, event, &inputTracker);
-			}
-		}
-		if (g_QuitRequested || g_RestartRequested)
-			break;
-		if (emuThreadState == (int)EmuThreadState::DISABLED) {
+		INFO_LOG(Log::System, "Joining main thread...");
+		emuThread.join();
+	} else {
+		// OpenGL mode uses this path.
+		std::thread emuThread = EmuThread_Start(graphicsContext, new NativeApplication(), [&](GraphicsContext *graphicsContext){
 			NativeFrame(graphicsContext);
-		}
-		if (g_QuitRequested || g_RestartRequested)
-			break;
-
-		UpdateTextFocus();
-		UpdateSDLCursor();
-
-		inputTracker.MouseCaptureControl();
-
-		bool renderThreadPaused = Native_IsWindowHidden() && g_Config.bPauseWhenMinimized && emuThreadState != (int)EmuThreadState::DISABLED;
-		if (emuThreadState != (int)EmuThreadState::DISABLED && !renderThreadPaused) {
-			if (!graphicsContext->ThreadFrame(true))
-				break;
-		}
-
-		{
-			std::lock_guard<std::mutex> guard(g_mutexWindow);
-			if (g_windowState.update) {
-				UpdateWindowState(window);
+			return true;
+		});
+		while (true) {
+			// OpenGL mode uses this.
+			{
+				SDL_Event event;
+				while (SDL_PollEvent(&event)) {
+					ProcessSDLEvent(window, event, &inputTracker);
+				}
 			}
-		}
+			if (g_QuitRequested || g_RestartRequested)
+				break;
 
-		if (g_rebootEmuThread) {
-			fprintf(stderr, "rebooting emu thread");
-			g_rebootEmuThread = false;
-			EmuThreadStop("shutdown");
-			graphicsContext->ThreadFrameUntilCondition([]() {
-				return emuThreadState == (int)EmuThreadState::STOPPED || emuThreadState == (int)EmuThreadState::DISABLED;
-			});
-			EmuThreadJoin();
-			graphicsContext->ThreadEnd();
-			graphicsContext->ShutdownFromRenderThread();
+			UpdateTextFocus(window);
+			UpdateSDLCursor();
+#if !PPSSPP_PLATFORM(MAC)
+			kick_battery_poll_thread();
+#endif
 
-			fprintf(stderr, "OK, shutdown complete. starting up graphics again.\n");
+			inputTracker.MouseCaptureControl(window);
 
-			if (g_Config.iGPUBackend == (int)GPUBackend::OPENGL) {
-				SDLGLGraphicsContext *ctx  = (SDLGLGraphicsContext *)graphicsContext;
-				if (!ctx->Init(window, x, y, w, h, mode, &error_message, force_gl_version)) {
-					fprintf(stderr, "Failed to reinit graphics.\n");
+			bool renderThreadPaused = Native_IsWindowHidden() && g_Config.bPauseWhenMinimized;
+			if (graphicsContext->NeedsSeparateEmuThread() && !renderThreadPaused) {
+				if (!graphicsContext->ThreadFrame()) {
+					// The render thread was instructed to exit by the emu thread,
+					// and has now reached the end of the submitted frames.
+					// EmuThread will be in the process of exiting, so below
+					// we can just EmuThread_Join().
+					break;
 				}
 			}
 
-			if (!graphicsContext->InitFromRenderThread(&error_message)) {
-				System_Toast("Graphics initialization failed. Quitting.");
-				return 1;
+			{
+				std::lock_guard<std::mutex> guard(g_mutexWindow);
+				if (g_windowState.update) {
+					UpdateWindowState(window);
+				}
 			}
-
-			EmuThreadStart(graphicsContext);
-			graphicsContext->ThreadStart();
 		}
+		INFO_LOG(Log::System, "Requesting render thread exit...");
+		EmuThread_Join(graphicsContext, emuThread);
 	}
 
-	EmuThreadStop("shutdown");
-
-	if (waitOnExit) {
-		graphicsContext->ThreadFrameUntilCondition([]() {
-			return emuThreadState == (int)EmuThreadState::STOPPED || emuThreadState == (int)EmuThreadState::DISABLED;
-		});
-	}
-
-	EmuThreadJoin();
+#if !PPSSPP_PLATFORM(MAC)
+	stop_battery_poll_thread = true;
+	SDL_SignalSemaphore(battery_poll_thread_sema);
+	battery_poll_thread.join();
+	SDL_DestroySemaphore(battery_poll_thread_sema);
+#endif
 
 	delete joystick;
 
-	graphicsContext->ThreadEnd();
+	// Destroys Draw, which is used in NativeShutdown to shutdown.
+	graphicsContext->ShutdownSurface();
+	graphicsContext->ShutdownAPI();
+	delete graphicsContext;
 
 	NativeShutdown();
 
-	// Destroys Draw, which is used in NativeShutdown to shutdown.
-	graphicsContext->ShutdownFromRenderThread();
-	graphicsContext->Shutdown();
-	delete graphicsContext;
 
-	if (audioDev > 0) {
-		SDL_PauseAudioDevice(audioDev, 1);
-		SDL_CloseAudioDevice(audioDev);
+	for (int i = 0; i < SDL_SYSTEM_CURSOR_COUNT; ++i) {
+		if (g_builtinCursors[i]) {
+			SDL_DestroyCursor(g_builtinCursors[i]);
+			g_builtinCursors[i] = nullptr;
+		}
 	}
+
+	StopSDLAudioDevice();
 	SDL_Quit();
 #if PPSSPP_PLATFORM(RPI)
 	bcm_host_deinit();

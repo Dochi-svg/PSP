@@ -57,7 +57,7 @@
       <CompileAsWinRT>false</CompileAsWinRT>
       <SDLCheck>false</SDLCheck>
       <AdditionalIncludeDirectories>../..;../../ext/OpenXR-SDK/include;../../ext/native;../../ext/snappy;../../ext/glslang;../../ext/zlib;../../ext/libpng17;../../ext/zstd/lib;$(ProjectDir);$(GeneratedFilesDir);$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>NOMINMAX;_CRT_NONSTDC_NO_DEPRECATE;_CRT_SECURE_NO_WARNINGS;_UNICODE;UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_CRT_NO_POSIX_ERROR_CODES;NOMINMAX;_CRT_NONSTDC_NO_DEPRECATE;_CRT_SECURE_NO_WARNINGS;_UNICODE;UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ForcedIncludeFiles>pch.h</ForcedIncludeFiles>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <LanguageStandard>stdcpp17</LanguageStandard>
@@ -74,7 +74,7 @@
       <SDLCheck>false</SDLCheck>
       <ForcedIncludeFiles>pch.h</ForcedIncludeFiles>
       <AdditionalIncludeDirectories>../..;../../ext/OpenXR-SDK/include;../../ext/native;../../ext/snappy;../../ext/glslang;../../ext/zlib;../../ext/libpng17;../../ext/zstd/lib;$(ProjectDir);$(GeneratedFilesDir);$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>NOMINMAX;_CRT_NONSTDC_NO_DEPRECATE;_CRT_SECURE_NO_WARNINGS;_ARM_WINAPI_PARTITION_DESKTOP_SDK_AVAILABLE=1;%(ClCompile.PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_CRT_NO_POSIX_ERROR_CODES;NOMINMAX;_CRT_NONSTDC_NO_DEPRECATE;_CRT_SECURE_NO_WARNINGS;_ARM_WINAPI_PARTITION_DESKTOP_SDK_AVAILABLE=1;%(ClCompile.PreprocessorDefinitions)</PreprocessorDefinitions>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <LanguageStandard>stdcpp17</LanguageStandard>
     </ClCompile>
@@ -106,7 +106,6 @@
     <ClInclude Include="..\..\Common\Data\Collections\ConstMap.h" />
     <ClInclude Include="..\..\Common\Data\Collections\FixedSizeQueue.h" />
     <ClInclude Include="..\..\Common\Data\Collections\Hashmaps.h" />
-    <ClInclude Include="..\..\Common\Data\Collections\ThreadSafeList.h" />
     <ClInclude Include="..\..\Common\Data\Collections\TinySet.h" />
     <ClInclude Include="..\..\Common\Data\Collections\CyclicBuffer.h" />
     <ClInclude Include="..\..\Common\Data\Color\RGBAUtil.h" />
@@ -125,6 +124,7 @@
     <ClInclude Include="..\..\Common\Data\Format\ZIMSave.h" />
     <ClInclude Include="..\..\Common\Data\Hash\Hash.h" />
     <ClInclude Include="..\..\Common\Data\Random\Rng.h" />
+    <ClInclude Include="..\..\Common\Data\Text\Demangle.h" />
     <ClInclude Include="..\..\Common\Data\Text\I18n.h" />
     <ClInclude Include="..\..\Common\Data\Text\Parsers.h" />
     <ClInclude Include="..\..\Common\Data\Text\WrapText.h" />
@@ -163,12 +163,12 @@
     <ClInclude Include="..\..\Common\Net\WebsocketServer.h" />
     <ClInclude Include="..\..\Common\Profiler\Profiler.h" />
     <ClInclude Include="..\..\Common\Render\AtlasGen.h" />
+    <ClInclude Include="..\..\Common\Render\DropShadow.h" />
     <ClInclude Include="..\..\Common\Render\DrawBuffer.h" />
     <ClInclude Include="..\..\Common\Render\ManagedTexture.h" />
     <ClInclude Include="..\..\Common\Render\TextureAtlas.h" />
     <ClInclude Include="..\..\Common\Render\Text\draw_text.h" />
     <ClInclude Include="..\..\Common\Render\Text\draw_text_android.h" />
-    <ClInclude Include="..\..\Common\Render\Text\draw_text_qt.h" />
     <ClInclude Include="..\..\Common\Render\Text\draw_text_uwp.h" />
     <ClInclude Include="..\..\Common\Render\Text\draw_text_win.h" />
     <ClInclude Include="..\..\Common\Serialize\Serializer.h" />
@@ -191,7 +191,7 @@
     <ClInclude Include="..\..\Common\DbgNew.h" />
     <ClInclude Include="..\..\Common\ExceptionHandlerSetup.h" />
     <ClInclude Include="..\..\Common\GhidraClient.h" />
-    <ClInclude Include="..\..\Common\GraphicsContext.h" />
+    <ClInclude Include="..\..\Common\GPU\GraphicsContext.h" />
     <ClInclude Include="..\..\Common\Log.h" />
     <ClInclude Include="..\..\Common\Log\LogManager.h" />
     <ClInclude Include="..\..\Common\LogReporting.h" />
@@ -221,6 +221,7 @@
     <ClInclude Include="..\..\Common\UI\PopupScreens.h" />
     <ClInclude Include="..\..\Common\UI\Root.h" />
     <ClInclude Include="..\..\Common\UI\Screen.h" />
+    <ClInclude Include="..\..\Common\UI\ScreenManager.h" />
     <ClInclude Include="..\..\Common\UI\ScrollView.h" />
     <ClInclude Include="..\..\Common\UI\TabHolder.h" />
     <ClInclude Include="..\..\Common\UI\Tween.h" />
@@ -235,6 +236,7 @@
     <ClInclude Include="..\..\Common\VR\VRInput.h" />
     <ClInclude Include="..\..\Common\VR\VRMath.h" />
     <ClInclude Include="..\..\Common\VR\VRRenderer.h" />
+    <ClInclude Include="..\..\Common\VR\VRVulkan.h" />
     <ClInclude Include="..\..\Common\x64Analyzer.h" />
     <ClInclude Include="..\..\Common\x64Emitter.h" />
     <ClInclude Include="..\..\ext\aemu_postoffice\client\delay_impl.h" />
@@ -242,6 +244,19 @@
     <ClInclude Include="..\..\ext\aemu_postoffice\client\postoffice_client.h" />
     <ClInclude Include="..\..\ext\aemu_postoffice\client\postoffice_mem.h" />
     <ClInclude Include="..\..\ext\aemu_postoffice\client\sock_impl.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\client\list.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\client\enet.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\adhocctl\client\adhocctl.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\adhocctl\client\adhocctl_mem.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\server_cpp\server.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\server_cpp\session.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\server_cpp\semaphore.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\server_cpp\log.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\server_cpp\common.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\server_cpp\enet.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\server_cpp\snapshot.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\server_cpp\native_socket.h" />
+    <ClInclude Include="..\..\ext\aemu_postoffice\server_cpp\config.h" />
     <ClInclude Include="..\..\ext\at3_standalone\aac_defines.h" />
     <ClInclude Include="..\..\ext\at3_standalone\at3_decoders.h" />
     <ClInclude Include="..\..\ext\at3_standalone\atrac.h" />
@@ -291,9 +306,8 @@
     <ClInclude Include="..\..\ext\lzma-sdk\LzmaDec.h" />
     <ClInclude Include="..\..\ext\lzma-sdk\Precomp.h" />
     <ClInclude Include="..\..\ext\lzma-sdk\RotateDefs.h" />
-    <ClInclude Include="..\..\ext\minimp3\minimp3.h" />
-    <ClInclude Include="..\..\ext\minimp3\minimp3_ex.h" />
-    <ClInclude Include="..\..\ext\naett\naett.h" />
+    <ClInclude Include="..\..\ext\naett-lib\naett.h" />
+    <ClInclude Include="..\..\ext\naett-lib\src\naett_internal.h" />
     <ClInclude Include="..\..\ext\pugixml\pugiconfig.hpp" />
     <ClInclude Include="..\..\ext\pugixml\pugixml.hpp" />
     <ClInclude Include="targetver.h" />
@@ -327,6 +341,7 @@
     <ClCompile Include="..\..\Common\Data\Format\ZIMLoad.cpp" />
     <ClCompile Include="..\..\Common\Data\Format\ZIMSave.cpp" />
     <ClCompile Include="..\..\Common\Data\Hash\Hash.cpp" />
+    <ClCompile Include="..\..\Common\Data\Text\Demangle.cpp" />
     <ClCompile Include="..\..\Common\Data\Text\I18n.cpp" />
     <ClCompile Include="..\..\Common\Data\Text\Parsers.cpp" />
     <ClCompile Include="..\..\Common\Data\Text\WrapText.cpp" />
@@ -361,12 +376,12 @@
     <ClCompile Include="..\..\Common\Net\WebsocketServer.cpp" />
     <ClCompile Include="..\..\Common\Profiler\Profiler.cpp" />
     <ClCompile Include="..\..\Common\Render\AtlasGen.cpp" />
+    <ClCompile Include="..\..\Common\Render\DropShadow.cpp" />
     <ClCompile Include="..\..\Common\Render\DrawBuffer.cpp" />
     <ClCompile Include="..\..\Common\Render\ManagedTexture.cpp" />
     <ClCompile Include="..\..\Common\Render\TextureAtlas.cpp" />
     <ClCompile Include="..\..\Common\Render\Text\draw_text.cpp" />
     <ClCompile Include="..\..\Common\Render\Text\draw_text_android.cpp" />
-    <ClCompile Include="..\..\Common\Render\Text\draw_text_qt.cpp" />
     <ClCompile Include="..\..\Common\Render\Text\draw_text_uwp.cpp" />
     <ClCompile Include="..\..\Common\Render\Text\draw_text_win.cpp" />
     <ClCompile Include="..\..\Common\Serialize\Serializer.cpp" />
@@ -406,6 +421,7 @@
     <ClCompile Include="..\..\Common\UI\PopupScreens.cpp" />
     <ClCompile Include="..\..\Common\UI\Root.cpp" />
     <ClCompile Include="..\..\Common\UI\Screen.cpp" />
+    <ClCompile Include="..\..\Common\UI\ScreenManager.cpp" />
     <ClCompile Include="..\..\Common\UI\ScrollView.cpp" />
     <ClCompile Include="..\..\Common\UI\TabHolder.cpp" />
     <ClCompile Include="..\..\Common\UI\Tween.cpp" />
@@ -420,6 +436,7 @@
     <ClCompile Include="..\..\Common\VR\VRInput.cpp" />
     <ClCompile Include="..\..\Common\VR\VRMath.cpp" />
     <ClCompile Include="..\..\Common\VR\VRRenderer.cpp" />
+    <ClCompile Include="..\..\Common\VR\VRVulkan.cpp" />
     <ClCompile Include="..\..\Common\x64Analyzer.cpp" />
     <ClCompile Include="..\..\Common\x64Emitter.cpp" />
     <ClCompile Include="..\..\ext\aemu_postoffice\client\delay_impl_cpp.cpp" />
@@ -428,6 +445,34 @@
     <ClCompile Include="..\..\ext\aemu_postoffice\client\postoffice.c" />
     <ClCompile Include="..\..\ext\aemu_postoffice\client\postoffice_mem_stdc.c" />
     <ClCompile Include="..\..\ext\aemu_postoffice\client\sock_impl_windows.c" />
+    <ClCompile Include="..\..\ext\aemu_postoffice\client\list.c" />
+    <ClCompile Include="..\..\ext\aemu_postoffice\client\enet.c" />
+    <ClCompile Include="..\..\ext\aemu_postoffice\adhocctl\client\adhocctl.c" />
+    <ClCompile Include="..\..\ext\aemu_postoffice\adhocctl\client\adhocctl_mem.c" />
+    <ClCompile Include="..\..\ext\aemu_postoffice\server_cpp\server.cpp">
+      <ObjectFileName>$(IntDir)aemu_server_%(Filename).obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\..\ext\aemu_postoffice\server_cpp\session.cpp">
+      <ObjectFileName>$(IntDir)aemu_server_%(Filename).obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\..\ext\aemu_postoffice\server_cpp\semaphore.cpp">
+      <ObjectFileName>$(IntDir)aemu_server_%(Filename).obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\..\ext\aemu_postoffice\server_cpp\log.cpp">
+      <ObjectFileName>$(IntDir)aemu_server_%(Filename).obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\..\ext\aemu_postoffice\server_cpp\common.cpp">
+      <ObjectFileName>$(IntDir)aemu_server_%(Filename).obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\..\ext\aemu_postoffice\server_cpp\enet.cpp">
+      <ObjectFileName>$(IntDir)aemu_server_%(Filename).obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\..\ext\aemu_postoffice\server_cpp\snapshot.cpp">
+      <ObjectFileName>$(IntDir)aemu_server_%(Filename).obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\..\ext\aemu_postoffice\server_cpp\native_socket_windows.cpp">
+      <ObjectFileName>$(IntDir)aemu_server_%(Filename).obj</ObjectFileName>
+    </ClCompile>
     <ClCompile Include="..\..\ext\at3_standalone\atrac.cpp" />
     <ClCompile Include="..\..\ext\at3_standalone\atrac3.cpp" />
     <ClCompile Include="..\..\ext\at3_standalone\atrac3plus.cpp" />
@@ -470,12 +515,14 @@
     <ClCompile Include="..\..\ext\lzma-sdk\7zFile.c" />
     <ClCompile Include="..\..\ext\lzma-sdk\7zStream.c" />
     <ClCompile Include="..\..\ext\lzma-sdk\Bcj2.c" />
+    <ClCompile Include="..\..\ext\lzma-sdk\Bra.c" />
+    <ClCompile Include="..\..\ext\lzma-sdk\Bra86.c" />
     <ClCompile Include="..\..\ext\lzma-sdk\CpuArch.c" />
     <ClCompile Include="..\..\ext\lzma-sdk\Delta.c" />
     <ClCompile Include="..\..\ext\lzma-sdk\Lzma2Dec.c" />
     <ClCompile Include="..\..\ext\lzma-sdk\LzmaDec.c" />
-    <ClCompile Include="..\..\ext\minimp3\minimp3.cpp" />
-    <ClCompile Include="..\..\ext\naett\naett.c" />
+    <ClCompile Include="..\..\ext\naett-lib\src\naett_core.c" />
+    <ClCompile Include="..\..\ext\naett-lib\src\naett_win.c" />
     <ClCompile Include="..\..\ext\pugixml\pugixml.cpp" />
   </ItemGroup>
   <ItemGroup>

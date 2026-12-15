@@ -33,6 +33,7 @@
 #include <cstring>
 #include <vector>
 #include <cstdlib>
+#include <cstdint>
 
 #include "Common/CommonTypes.h"
 #include "Common/Log.h"
@@ -153,10 +154,37 @@ public:
 
 	size_t Offset() const { return *ptr - ptrStart_; }
 
+	// Restrict reads (MODE_READ / MODE_VERIFY) to not go past the end of the
+	// buffer. Not required for write/measure, but harmless to set.
+	void SetReadEnd(u8 *end) { end_ = end; }
+
+	// Number of bytes left before the end of the read buffer, or SIZE_MAX if
+	// no end was set. Only meaningful in MODE_READ/MODE_VERIFY.
+	size_t Remaining() const {
+		if (!end_) {
+			return SIZE_MAX;
+		}
+		if (*ptr >= end_) {
+			return 0;
+		}
+		return (size_t)(end_ - *ptr);
+	}
+
+	// Returns true if we can safely read/compare 'size' more bytes. On
+	// failure, marks an error and switches to MODE_NOOP.
+	bool CheckRead(size_t size) {
+		if (end_ && size > Remaining()) {
+			SetError(ERROR_FAILURE);
+			return false;
+		}
+		return true;
+	}
+
 private:
 	const char *firstBadSectionTitle_ = nullptr;
-	const char *curTitle_;
+	const char *curTitle_ = nullptr;
 	u8 *ptrStart_;
+	u8 *end_ = nullptr;
 	std::vector<SerializeCheckpoint> checkpoints_;
 	size_t curCheckpoint_ = 0;
 	size_t measuredSize_ = 0;
@@ -170,20 +198,22 @@ public:
 		ERROR_BAD_FILE,
 		ERROR_BROKEN_STATE,
 		ERROR_BAD_ALLOC,
+		ERROR_FILE_MISSING,
 	};
 
-	// May fail badly if ptr doesn't point to valid data.
+	// May fail badly if ptr doesn't point to valid data. On failure, errorString is the title of the
+	// section that failed.
 	template<class T>
-	static Error LoadPtr(u8 *ptr, T &_class, std::string *errorString)
+	static Error LoadPtr(u8 *ptr, size_t size, T &_class, std::string *errorString)
 	{
 		PointerWrap p(&ptr, PointerWrap::MODE_READ);
+		p.SetReadEnd(ptr + size);
 		_class.DoState(p);
 
 		if (p.error != p.ERROR_FAILURE) {
 			return ERROR_NONE;
 		} else {
-			std::string badSectionTitle = p.GetBadSectionTitle() ? p.GetBadSectionTitle() : "(unknown bad section)";
-			*errorString = std::string("Failure at ") + badSectionTitle;
+			*errorString = p.GetBadSectionTitle() ? p.GetBadSectionTitle() : "unknown section";
 			return ERROR_BROKEN_STATE;
 		}
 	}
@@ -198,7 +228,8 @@ public:
 	}
 
 	// If *saved is null, will allocate storage using malloc.
-	// If it's not null, it will be used, but only hope can save you from overruns at the end. For libretro.
+	// If it's not null, it will be used, and *savedSize is its capacity: a state that doesn't fit fails with
+	// ERROR_BAD_ALLOC. For libretro.
 	template<class T>
 	static Error MeasureAndSavePtr(T &_class, u8 **saved, size_t *savedSize)
 	{
@@ -210,6 +241,8 @@ public:
 		size_t measuredSize = p.Offset();
 		u8 *data;
 		if (*saved) {
+			if (measuredSize > *savedSize)
+				return ERROR_BAD_ALLOC;
 			data = *saved;
 		} else {
 			data = (u8 *)malloc(measuredSize);
@@ -260,15 +293,17 @@ public:
 	template<class T>
 	static Error Load(const Path &filename, std::string *gitVersion, T& _class, std::string *failureReason)
 	{
-		*failureReason = "LoadStateWrongVersion";
+		// failureReason is the section LoadPtr failed in. A truncated or corrupt file isn't necessarily
+		// from another version.
+		failureReason->clear();
 
 		u8 *ptr = nullptr;
 		size_t sz;
-		Error error = LoadFile(filename, gitVersion, ptr, sz, failureReason);
+		Error error = LoadFile(filename, gitVersion, ptr, sz);
 		if (error == ERROR_NONE) {
 			failureReason->clear();
-			error = LoadPtr(ptr, _class, failureReason);
-			delete [] ptr;
+			error = LoadPtr(ptr, sz, _class, failureReason);
+			free(ptr);
 			INFO_LOG(Log::SaveState, "ChunkReader: Done loading '%s'", filename.c_str());
 		} else {
 			WARN_LOG(Log::SaveState, "ChunkReader: Error found during load of '%s'", filename.c_str());
@@ -302,19 +337,34 @@ public:
 		std::vector<u8> buffer(sz);
 
 		// Step 2: Dump the state.
-		ptr = &buffer[0];
-		p.SetMode(PointerWrap::MODE_WRITE);
+		p.RewindForWrite(buffer.data());
 		_class.DoState(p);
+		if (!p.CheckAfterWrite()) {
+			return ERROR_BROKEN_STATE;
+		}
 
 		// Step 3: Verify the state.
-		ptr = &buffer[0];
+		ptr = buffer.data();
 		p.SetMode(PointerWrap::MODE_VERIFY);
+		p.SetReadEnd(buffer.data() + sz);
 		_class.DoState(p);
 
+		if (p.error == PointerWrap::ERROR_FAILURE) {
+			return ERROR_BROKEN_STATE;
+		}
 		return ERROR_NONE;
 	}
 
-	static Error GetFileTitle(const Path &filename, std::string *title);
+	static Error GetFileTitle(const Path &filename, std::string *title, std::string *gitVersion = nullptr);
+
+	// The file half of Load() and Save(), for doing it away from the state itself. LoadFile hands back
+	// a new[]'d buffer; SaveFile takes ownership of a malloc'd one (as from MeasureAndSavePtr).
+	// The buffer is allocated with malloc (so the allocation can fail cleanly), free it with free().
+	static Error LoadFile(const Path &filename, std::string *gitVersion, u8 *&buffer, size_t &sz);
+	// Reads only the first size bytes of the state, decompressing no more than that. Not for snappy
+	// compressed (old) states.
+	static Error LoadFileStart(const Path &filename, u8 *out, size_t size);
+	static Error SaveFile(const Path &filename, const std::string &title, const char *gitVersion, u8 *buffer, size_t sz);
 
 private:
 	struct SChunkHeader
@@ -332,7 +382,5 @@ private:
 		REVISION_CURRENT = REVISION_TITLE,
 	};
 
-	static Error LoadFile(const Path &filename, std::string *gitVersion, u8 *&buffer, size_t &sz, std::string *failureReason);
-	static Error SaveFile(const Path &filename, const std::string &title, const char *gitVersion, u8 *buffer, size_t sz);
 	static Error LoadFileHeader(File::IOFile &pFile, SChunkHeader &header, std::string *title);
 };

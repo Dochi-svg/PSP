@@ -67,7 +67,7 @@ bool AsyncIOManager::PopResult(u32 handle, AsyncIOResult &result) {
 		resultsPending_.erase(handle);
 
 		if (result.invalidateAddr && result.result > 0) {
-			currentMIPS->InvalidateICache(result.invalidateAddr, (int)result.result);
+			currentMIPS->InvalidateICacheRangeImmediate(result.invalidateAddr, (int)result.result);
 		}
 		return true;
 	} else {
@@ -156,7 +156,8 @@ void AsyncIOManager::DoState(PointerWrap &p) {
 	if (!s)
 		return;
 
-	SyncThread();
+	// Even while stepping, an operation in flight could write into the memory being loaded.
+	SyncThread(true);
 	std::lock_guard<std::mutex> guard(resultsLock_);
 	Do(p, resultsPending_);
 	if (s >= 2) {
@@ -164,6 +165,7 @@ void AsyncIOManager::DoState(PointerWrap &p) {
 	} else {
 		std::map<u32, size_t> oldResults;
 		Do(p, oldResults);
+		results_.clear();
 		for (auto it = oldResults.begin(), end = oldResults.end(); it != end; ++it) {
 			results_[it->first] = AsyncIOResult(it->second);
 		}

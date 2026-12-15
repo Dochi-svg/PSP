@@ -15,6 +15,7 @@
 // Official SVN repository and contact information can be found at
 // http://code.google.com/p/dolphin-emu/
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <snappy-c.h>
@@ -30,8 +31,6 @@ enum class SerializeCompressType {
 	SNAPPY = 1,
 	ZSTD = 2,
 };
-
-static constexpr SerializeCompressType SAVE_TYPE = SerializeCompressType::ZSTD;
 
 void PointerWrap::RewindForWrite(u8 *writePtr) {
 	_assert_(mode == MODE_MEASURE);
@@ -125,16 +124,28 @@ void PointerWrap::SetError(Error error_) {
 		// and also not logspam like MEASURE will do in an error case.
 		mode = PointerWrap::MODE_NOOP;
 		// Also, remember the bad section.
-		firstBadSectionTitle_ = curTitle_;
+		if (!firstBadSectionTitle_) {
+			firstBadSectionTitle_ = curTitle_;
+		}
 	}
 }
 
 bool PointerWrap::ExpectVoid(void *data, int size) {
+	if (size < 0) {
+		SetError(ERROR_FAILURE);
+		return false;
+	}
 	switch (mode) {
-	case MODE_READ:	if (memcmp(data, *ptr, size) != 0) return false; break;
+	case MODE_READ:
+		if (!CheckRead(size))
+			return false;
+		if (memcmp(data, *ptr, size) != 0) return false;
+		break;
 	case MODE_WRITE: memcpy(*ptr, data, size); break;
 	case MODE_MEASURE: break;  // MODE_MEASURE - don't need to do anything
 	case MODE_VERIFY:
+		if (!CheckRead(size))
+			return false;
 		for (int i = 0; i < size; i++)
 			_dbg_assert_msg_(((u8*)data)[i] == (*ptr)[i], "Savestate verification failure: %d (0x%X) (at %p) != %d (0x%X) (at %p).\n", ((u8*)data)[i], ((u8*)data)[i], &((u8*)data)[i], (*ptr)[i], (*ptr)[i], &(*ptr)[i]);
 		break;
@@ -145,11 +156,21 @@ bool PointerWrap::ExpectVoid(void *data, int size) {
 }
 
 void PointerWrap::DoVoid(void *data, int size) {
+	if (size < 0) {
+		SetError(ERROR_FAILURE);
+		return;
+	}
 	switch (mode) {
-	case MODE_READ:	memcpy(data, *ptr, size); break;
+	case MODE_READ:
+		if (!CheckRead(size))
+			return;
+		memcpy(data, *ptr, size);
+		break;
 	case MODE_WRITE: memcpy(*ptr, data, size); break;
 	case MODE_MEASURE: break;  // MODE_MEASURE - don't need to do anything
 	case MODE_VERIFY:
+		if (!CheckRead(size))
+			return;
 		for (int i = 0; i < size; i++)
 			_dbg_assert_msg_(((u8*)data)[i] == (*ptr)[i], "Savestate verification failure: %d (0x%X) (at %p) != %d (0x%X) (at %p).\n", ((u8*)data)[i], ((u8*)data)[i], &((u8*)data)[i], (*ptr)[i], (*ptr)[i], &(*ptr)[i]);
 		break;
@@ -165,14 +186,26 @@ void Do(PointerWrap &p, std::string &x) {
 	int stringLen = (int)x.length() + 1;
 	Do(p, stringLen);
 
-	if (stringLen < 0 || stringLen > MAX_SANE_STRING_LENGTH) {
+	// Must be at least 1 (the NUL terminator alone, for an empty string) so that
+	// stringLen - 1 below is never negative.
+	if (stringLen < 1 || stringLen > MAX_SANE_STRING_LENGTH) {
 		WARN_LOG(Log::SaveState, "Savestate failure: bad stringLen %d", stringLen);
 		p.SetError(PointerWrap::ERROR_FAILURE);
 		return;
 	}
+	// Ensure the whole string (including NUL terminator) is within bounds before reading.
+	if (p.mode == PointerWrap::MODE_READ || p.mode == PointerWrap::MODE_VERIFY) {
+		if (!p.CheckRead(stringLen))
+			return;
+	}
 
 	switch (p.mode) {
-	case PointerWrap::MODE_READ: x = (char*)*p.ptr; break;
+	case PointerWrap::MODE_READ:
+		// Use a length-bounded assign, not the raw-pointer constructor - the latter
+		// strlen()s for a NUL terminator, which CheckRead() above didn't guarantee
+		// exists within stringLen bytes for corrupted savestate data.
+		x.assign((const char *)*p.ptr, stringLen - 1);
+		break;
 	case PointerWrap::MODE_WRITE: memcpy(*p.ptr, x.c_str(), stringLen); break;
 	case PointerWrap::MODE_MEASURE: break;
 	case PointerWrap::MODE_NOOP: break;
@@ -185,10 +218,17 @@ void Do(PointerWrap &p, std::wstring &x) {
 	int stringLen = sizeof(wchar_t) * ((int)x.length() + 1);
 	Do(p, stringLen);
 
-	if (stringLen < 0 || stringLen > MAX_SANE_STRING_LENGTH) {
+	// The length is in bytes, so it has to be a whole number of characters, and at least the NUL
+	// terminator. Otherwise read() below computes a negative character count.
+	if (stringLen < (int)sizeof(wchar_t) || (stringLen % sizeof(wchar_t)) != 0 || stringLen > MAX_SANE_STRING_LENGTH) {
 		WARN_LOG(Log::SaveState, "Savestate failure: bad stringLen %d", stringLen);
 		p.SetError(PointerWrap::ERROR_FAILURE);
 		return;
+	}
+	// Ensure the whole string is within bounds before reading.
+	if (p.mode == PointerWrap::MODE_READ || p.mode == PointerWrap::MODE_VERIFY) {
+		if (!p.CheckRead(stringLen))
+			return;
 	}
 
 	auto read = [&]() {
@@ -213,10 +253,17 @@ void Do(PointerWrap &p, std::u16string &x) {
 	int stringLen = sizeof(char16_t) * ((int)x.length() + 1);
 	Do(p, stringLen);
 
-	if (stringLen < 0 || stringLen > MAX_SANE_STRING_LENGTH) {
+	// The length is in bytes, so it has to be a whole number of characters, and at least the NUL
+	// terminator. Otherwise read() below computes a negative character count.
+	if (stringLen < (int)sizeof(char16_t) || (stringLen % sizeof(char16_t)) != 0 || stringLen > MAX_SANE_STRING_LENGTH) {
 		WARN_LOG(Log::SaveState, "Savestate failure: bad stringLen %d", stringLen);
 		p.SetError(PointerWrap::ERROR_FAILURE);
 		return;
+	}
+	// Ensure the whole string is within bounds before reading.
+	if (p.mode == PointerWrap::MODE_READ || p.mode == PointerWrap::MODE_VERIFY) {
+		if (!p.CheckRead(stringLen))
+			return;
 	}
 
 	auto read = [&]() {
@@ -317,7 +364,8 @@ CChunkFileReader::Error CChunkFileReader::LoadFileHeader(File::IOFile &pFile, SC
 		}
 
 		if (title) {
-			*title = titleFixed;
+			// Not necessarily terminated in the file.
+			*title = std::string(titleFixed, strnlen(titleFixed, sizeof(titleFixed)));
 		}
 
 		headerSize += 128;
@@ -334,7 +382,12 @@ CChunkFileReader::Error CChunkFileReader::LoadFileHeader(File::IOFile &pFile, SC
 	return ERROR_NONE;
 }
 
-CChunkFileReader::Error CChunkFileReader::GetFileTitle(const Path &filename, std::string *title) {
+// Not necessarily null-terminated.
+static std::string HeaderGitVersion(const char (&gitVersion)[32]) {
+	return std::string(gitVersion, strnlen(gitVersion, sizeof(gitVersion)));
+}
+
+CChunkFileReader::Error CChunkFileReader::GetFileTitle(const Path &filename, std::string *title, std::string *gitVersion) {
 	if (!File::Exists(filename)) {
 		ERROR_LOG(Log::SaveState, "ChunkReader: File doesn't exist");
 		return ERROR_BAD_FILE;
@@ -342,14 +395,103 @@ CChunkFileReader::Error CChunkFileReader::GetFileTitle(const Path &filename, std
 
 	File::IOFile pFile(filename, "rb");
 	SChunkHeader header;
-	return LoadFileHeader(pFile, header, title);
+	Error err = LoadFileHeader(pFile, header, title);
+	if (err == ERROR_NONE && gitVersion) {
+		*gitVersion = HeaderGitVersion(header.GitVersion);
+	}
+	return err;
 }
 
-CChunkFileReader::Error CChunkFileReader::LoadFile(const Path &filename, std::string *gitVersion, u8 *&_buffer, size_t &sz, std::string *failureReason) {
-	if (!File::Exists(filename)) {
-		*failureReason = "LoadStateDoesntExist";
-		ERROR_LOG(Log::SaveState, "ChunkReader: File doesn't exist");
+// Streams the file through the decompressor, so the compressed data is never all in memory at once.
+// With onlyStart, stops once out is full, rather than requiring the data to be exactly that long.
+static bool DecompressZstdFromFile(File::IOFile &file, size_t compressedSize, u8 *out, size_t outSize, bool onlyStart = false) {
+	ZSTD_DCtx *ctx = ZSTD_createDCtx();
+	if (!ctx) {
+		return false;
+	}
+	std::vector<u8> in(ZSTD_DStreamInSize());
+	ZSTD_outBuffer output{ out, outSize, 0 };
+	size_t left = compressedSize;
+	size_t ret = 1;
+	bool success = true;
+	while (left > 0 && success) {
+		if (onlyStart && output.pos == outSize) {
+			break;
+		}
+		const size_t chunk = std::min(left, in.size());
+		if (!file.ReadBytes(in.data(), chunk)) {
+			ERROR_LOG(Log::SaveState, "ChunkReader: Error reading file");
+			success = false;
+			break;
+		}
+		left -= chunk;
+		ZSTD_inBuffer input{ in.data(), chunk, 0 };
+		while (input.pos < input.size && !(onlyStart && output.pos == outSize)) {
+			const size_t inPos = input.pos;
+			const size_t outPos = output.pos;
+			ret = ZSTD_decompressStream(ctx, &output, &input);
+			if (ZSTD_isError(ret) || (input.pos == inPos && output.pos == outPos)) {
+				// An error, or no progress: more data than the header's uncompressed size.
+				success = false;
+				break;
+			}
+		}
+	}
+	ZSTD_freeDCtx(ctx);
+	if (onlyStart) {
+		return success && output.pos == outSize;
+	}
+	// ret is 0 once a frame is completely decoded.
+	return success && ret == 0 && output.pos == outSize;
+}
+
+// Grows the output as it's produced, rather than allocating ZSTD_compressBound() (about the size of
+// the input) up front.
+static bool CompressZstd(const u8 *data, size_t size, std::vector<u8> *out) {
+	ZSTD_CCtx *ctx = ZSTD_createCCtx();
+	if (!ctx) {
+		return false;
+	}
+	// TODO: If free disk space is low, we could max this out to 22?
+	ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, ZSTD_CLEVEL_DEFAULT);
+	ZSTD_CCtx_setParameter(ctx, ZSTD_c_checksumFlag, 1);
+	ZSTD_CCtx_setPledgedSrcSize(ctx, size);
+	// States typically compress 3-4x.
+	out->reserve(size / 3);
+	const size_t chunk = ZSTD_CStreamOutSize();
+	ZSTD_inBuffer input{ data, size, 0 };
+	size_t remaining;
+	do {
+		const size_t pos = out->size();
+		out->resize(pos + chunk);
+		ZSTD_outBuffer output{ out->data() + pos, chunk, 0 };
+		remaining = ZSTD_compressStream2(ctx, &output, &input, ZSTD_e_end);
+		out->resize(pos + output.pos);
+	} while (!ZSTD_isError(remaining) && remaining != 0);
+	ZSTD_freeCCtx(ctx);
+	return !ZSTD_isError(remaining);
+}
+
+CChunkFileReader::Error CChunkFileReader::LoadFileStart(const Path &filename, u8 *out, size_t size) {
+	File::IOFile pFile(filename, "rb");
+	SChunkHeader header;
+	Error err = LoadFileHeader(pFile, header, nullptr);
+	if (err != ERROR_NONE) {
+		return err;
+	}
+	if (!header.Compress) {
+		return size <= header.ExpectedSize && pFile.ReadBytes(out, size) ? ERROR_NONE : ERROR_BAD_FILE;
+	}
+	if (SerializeCompressType(header.Compress) != SerializeCompressType::ZSTD || size > header.UncompressedSize) {
 		return ERROR_BAD_FILE;
+	}
+	return DecompressZstdFromFile(pFile, header.ExpectedSize, out, size, true) ? ERROR_NONE : ERROR_BAD_FILE;
+}
+
+CChunkFileReader::Error CChunkFileReader::LoadFile(const Path &filename, std::string *gitVersion, u8 *&_buffer, size_t &sz) {
+	if (!File::Exists(filename)) {
+		ERROR_LOG(Log::SaveState, "ChunkReader: File doesn't exist");
+		return ERROR_FILE_MISSING;
 	}
 
 	File::IOFile pFile(filename, "rb");
@@ -359,56 +501,76 @@ CChunkFileReader::Error CChunkFileReader::LoadFile(const Path &filename, std::st
 		return err;
 	}
 
-	// read the state
+	if (header.Compress) {
+		// Sanity cap on the decompressed size to avoid a giant allocation from
+		// an attacker-controlled header field. Real savestates (even with 64MB of
+		// RAM) are well under this.
+		if (header.UncompressedSize > 0x10000000) {
+			ERROR_LOG(Log::SaveState, "ChunkReader: UncompressedSize too large: %u", header.UncompressedSize);
+			return ERROR_BAD_FILE;
+		}
+	}
+
+	if (SerializeCompressType(header.Compress) == SerializeCompressType::ZSTD) {
+		u8 *uncomp_buffer = (u8 *)malloc(header.UncompressedSize);
+		if (!uncomp_buffer) {
+			return ERROR_BAD_FILE;
+		}
+		if (!DecompressZstdFromFile(pFile, header.ExpectedSize, uncomp_buffer, header.UncompressedSize)) {
+			ERROR_LOG(Log::SaveState, "ChunkReader: Failed to decompress file");
+			free(uncomp_buffer);
+			return ERROR_BAD_FILE;
+		}
+		_buffer = uncomp_buffer;
+		sz = header.UncompressedSize;
+		*gitVersion = HeaderGitVersion(header.GitVersion);
+		return ERROR_NONE;
+	}
+
+	// Uncompressed, or snappy (older states).
 	sz = header.ExpectedSize;
-	u8 *buffer = new u8[sz];
-	if (!pFile.ReadBytes(buffer, sz))
+	u8 *buffer = (u8 *)malloc(sz);
+	if (!buffer || !pFile.ReadBytes(buffer, sz))
 	{
 		ERROR_LOG(Log::SaveState, "ChunkReader: Error reading file");
-		delete [] buffer;
+		free(buffer);
 		return ERROR_BAD_FILE;
 	}
 
 	if (header.Compress) {
-		u8 *uncomp_buffer = new u8[header.UncompressedSize];
+		u8 *uncomp_buffer = (u8 *)malloc(header.UncompressedSize);
+		if (!uncomp_buffer) {
+			free(buffer);
+			return ERROR_BAD_FILE;
+		}
 		size_t uncomp_size = header.UncompressedSize;
 		bool success = false;
 		if (SerializeCompressType(header.Compress) == SerializeCompressType::SNAPPY) {
 			auto status = snappy_uncompress((const char *)buffer, sz, (char *)uncomp_buffer, &uncomp_size);
 			success = status == SNAPPY_OK;
-		} else if (SerializeCompressType(header.Compress) == SerializeCompressType::ZSTD) {
-			size_t status = ZSTD_decompress((char *)uncomp_buffer, uncomp_size, (const char *)buffer, sz);
-			success = !ZSTD_isError(status);
-			if (success) {
-				uncomp_size = status;
-			}
 		} else {
 			ERROR_LOG(Log::SaveState, "ChunkReader: Unexpected compression type %d", header.Compress);
 		}
 		if (!success) {
 			ERROR_LOG(Log::SaveState, "ChunkReader: Failed to decompress file");
-			delete [] uncomp_buffer;
-			delete [] buffer;
+			free(uncomp_buffer);
+			free(buffer);
 			return ERROR_BAD_FILE;
 		}
 		if ((u32)uncomp_size != header.UncompressedSize) {
 			ERROR_LOG(Log::SaveState, "Size mismatch: file: %u  calc: %u", header.UncompressedSize, (u32)uncomp_size);
-			delete [] uncomp_buffer;
-			delete [] buffer;
+			free(uncomp_buffer);
+			free(buffer);
 			return ERROR_BAD_FILE;
 		}
 		_buffer = uncomp_buffer;
 		sz = uncomp_size;
-		delete [] buffer;
+		free(buffer);
 	} else {
 		_buffer = buffer;
 	}
 
-	if (header.GitVersion[31]) {
-		*gitVersion = std::string(header.GitVersion, 32);
-	} else {
-		*gitVersion = header.GitVersion;
-	}
+	*gitVersion = HeaderGitVersion(header.GitVersion);
 
 	return ERROR_NONE;
 }
@@ -417,6 +579,24 @@ CChunkFileReader::Error CChunkFileReader::LoadFile(const Path &filename, std::st
 CChunkFileReader::Error CChunkFileReader::SaveFile(const Path &filename, const std::string &title, const char *gitVersion, u8 *buffer, size_t sz) {
 	INFO_LOG(Log::SaveState, "ChunkReader: Writing %s", filename.c_str());
 
+	// Compress before opening the file, which truncates it.
+	std::vector<u8> compressed;
+	SerializeCompressType usedType = SerializeCompressType::ZSTD;
+	const u8 *writeData = buffer;
+	size_t writeLen = sz;
+	if (CompressZstd(buffer, sz, &compressed)) {
+		// The uncompressed state isn't needed any more, so don't hold both while writing.
+		free(buffer);
+		buffer = nullptr;
+		writeData = compressed.data();
+		writeLen = compressed.size();
+	} else {
+		ERROR_LOG(Log::SaveState, "ChunkReader: Compression failed");
+		// We can still save uncompressed.
+		std::vector<u8>().swap(compressed);
+		usedType = SerializeCompressType::NONE;
+	}
+
 	File::IOFile pFile(filename, "wb");
 	if (!pFile) {
 		ERROR_LOG(Log::SaveState, "ChunkReader: Error opening file for write");
@@ -424,73 +604,11 @@ CChunkFileReader::Error CChunkFileReader::SaveFile(const Path &filename, const s
 		return ERROR_BAD_FILE;
 	}
 
-	// Make sure we can allocate a buffer to compress before compressing.
-	size_t write_len;
-	SerializeCompressType usedType = SAVE_TYPE;
-	switch (usedType) {
-	case SerializeCompressType::NONE:
-		write_len = 0;
-		break;
-	case SerializeCompressType::SNAPPY:
-		write_len = snappy_max_compressed_length(sz);
-		break;
-	case SerializeCompressType::ZSTD:
-		write_len = ZSTD_compressBound(sz);
-		break;
-	}
-	u8 *compressed_buffer = write_len == 0 ? nullptr : (u8 *)malloc(write_len);
-	u8 *write_buffer = buffer;
-	if (!compressed_buffer) {
-		if (write_len != 0)
-			ERROR_LOG(Log::SaveState, "ChunkReader: Unable to allocate compressed buffer");
-		// We'll save uncompressed.  Better than not saving...
-		write_len = sz;
-		usedType = SerializeCompressType::NONE;
-	} else {
-		bool success = true;
-		switch (usedType) {
-		case SerializeCompressType::NONE:
-			_assert_(false);
-			break;
-		case SerializeCompressType::SNAPPY:
-			success = snappy_compress((const char *)buffer, sz, (char *)compressed_buffer, &write_len) == SNAPPY_OK;
-			break;
-		case SerializeCompressType::ZSTD:
-			{
-				auto ctx = ZSTD_createCCtx();
-				if (!ctx) {
-					success = false;
-				} else {
-					// TODO: If free disk space is low, we could max this out to 22?
-					ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, ZSTD_CLEVEL_DEFAULT);
-					ZSTD_CCtx_setParameter(ctx, ZSTD_c_checksumFlag, 1);
-					ZSTD_CCtx_setPledgedSrcSize(ctx, sz);
-					write_len = ZSTD_compress2(ctx, compressed_buffer, write_len, buffer, sz);
-					success = !ZSTD_isError(write_len);
-				}
-				ZSTD_freeCCtx(ctx);
-			}
-			break;
-		}
-
-		if (success) {
-			free(buffer);
-			write_buffer = compressed_buffer;
-		} else {
-			ERROR_LOG(Log::SaveState, "ChunkReader: Compression failed");
-			free(compressed_buffer);
-
-			// We can still save uncompressed.
-			write_len = sz;
-			usedType = SerializeCompressType::NONE;
-		}
-	}
-
 	// Create header
 	SChunkHeader header{};
 	header.Compress = (int)usedType;
 	header.Revision = REVISION_CURRENT;
-	header.ExpectedSize = (u32)write_len;
+	header.ExpectedSize = (u32)writeLen;
 	header.UncompressedSize = (u32)sz;
 	truncate_cpy(header.GitVersion, gitVersion);
 
@@ -499,25 +617,28 @@ CChunkFileReader::Error CChunkFileReader::SaveFile(const Path &filename, const s
 	truncate_cpy(titleFixed, title.c_str());
 
 	// Now let's start writing out the file...
+	bool success = true;
 	if (!pFile.WriteArray(&header, 1)) {
 		ERROR_LOG(Log::SaveState, "ChunkReader: Failed writing header");
-		free(write_buffer);
-		return ERROR_BAD_FILE;
-	}
-	if (!pFile.WriteArray(titleFixed, sizeof(titleFixed))) {
+		success = false;
+	} else if (!pFile.WriteArray(titleFixed, sizeof(titleFixed))) {
 		ERROR_LOG(Log::SaveState, "ChunkReader: Failed writing title");
-		free(write_buffer);
-		return ERROR_BAD_FILE;
-	}
-
-	if (!pFile.WriteBytes(write_buffer, write_len)) {
+		success = false;
+	} else if (!pFile.WriteBytes(writeData, writeLen)) {
 		ERROR_LOG(Log::SaveState, "ChunkReader: Failed writing compressed data");
-		free(write_buffer);
-		return ERROR_BAD_FILE;
-	} else if (sz != write_len) {
-		INFO_LOG(Log::SaveState, "Savestate: Compressed %i bytes into %i", (int)sz, (int)write_len);
+		success = false;
+	} else if (sz != writeLen) {
+		INFO_LOG(Log::SaveState, "Savestate: Compressed %i bytes into %i", (int)sz, (int)writeLen);
 	}
-	free(write_buffer);
+	free(buffer);
+	// Buffered writes can still fail here (a full disk.)
+	if (!pFile.Close() && success) {
+		ERROR_LOG(Log::SaveState, "ChunkReader: Failed closing file");
+		success = false;
+	}
+	if (!success) {
+		return ERROR_BAD_FILE;
+	}
 
 	INFO_LOG(Log::SaveState, "ChunkReader: Done writing %s", filename.c_str());
 	return ERROR_NONE;

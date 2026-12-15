@@ -18,13 +18,45 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstring>
 #include <cstdint>
 
 enum GPUCore : int;
 
+// A rectangle in pixels, x2/y2 exclusive. Empty when x1 >= x2 or y1 >= y2.
+struct DrawnBounds {
+	int x1;
+	int y1;
+	int x2;
+	int y2;
+
+	bool IsEmpty() const {
+		return x1 >= x2 || y1 >= y2;
+	}
+	void Clear() {
+		x1 = y1 = x2 = y2 = 0;
+	}
+	void Add(const DrawnBounds &other) {
+		if (other.IsEmpty()) {
+			return;
+		}
+		if (IsEmpty()) {
+			*this = other;
+			return;
+		}
+		x1 = std::min(x1, other.x1);
+		y1 = std::min(y1, other.y1);
+		x2 = std::max(x2, other.x2);
+		y2 = std::max(y2, other.y2);
+	}
+	bool Intersects(const DrawnBounds &other) const {
+		return !IsEmpty() && !other.IsEmpty() && x1 < other.x2 && other.x1 < x2 && y1 < other.y2 && other.y1 < y2;
+	}
+};
+
 class GPUCommon;
-class GPUDebugInterface;
+class GPUCommon;
 class GraphicsContext;
 
 // PSP rasterization has two outputs, color and depth. Stencil is packed
@@ -46,7 +78,7 @@ enum class ShaderDepalMode {
 	OFF = 0,
 	NORMAL = 1,
 	SMOOTHED = 2,
-	CLUT8_8888 = 3,  // Read 8888 framebuffer as 8-bit CLUT.
+	CLUT8 = 3,  // Read a color framebuffer as 8-bit CLUT (the depal format bits say which format).
 };
 
 // Global GPU-related utility functions. 
@@ -68,79 +100,51 @@ inline unsigned int toFloat24(float f) {
 	return i >> 8;
 }
 
-// The ToString function lives in GPUCommonHW.cpp.
-struct GPUStatistics {
-	void Reset() {
-		ResetFrame();
-		numFlips = 0;
-	}
+// TODO: Not completely sure about the exact mechanics here, or where we need to use this.
+// Useful to experiment with.
+inline float roundToFloat24(float f) {
+	unsigned int i;
+	memcpy(&i, &f, 4);
+	i &= 0xFFFFFF00;
+	i += 0x80;  // TODO: Subtract for negative numbers?
+	float retval;
+	memcpy(&retval, &i, 4);
+	return retval;
+}
 
-	void ResetFrame() {
-		numDrawCalls = 0;
-		numVertexDecodes = 0;
-		numCulledDraws = 0;
-		numDrawSyncs = 0;
-		numListSyncs = 0;
-		numVertsSubmitted = 0;
-		numVertsDecoded = 0;
-		numUncachedVertsDrawn = 0;
-		numTextureInvalidations = 0;
-		numTextureInvalidationsByFramebuffer = 0;
-		numTexturesHashed = 0;
-		numTextureDataBytesHashed = 0;
-		numFlushes = 0;
-		numBBOXJumps = 0;
-		numPlaneUpdates = 0;
-		numTexturesDecoded = 0;
-		numFramebufferEvaluations = 0;
-		numFBOsCreated = 0;
-		numBlockingReadbacks = 0;
-		numReadbacks = 0;
-		numUploads = 0;
-		numCachedUploads = 0;
-		numDepal = 0;
-		numClears = 0;
-		numDepthCopies = 0;
-		numReinterpretCopies = 0;
-		numColorCopies = 0;
-		numCopiesForShaderBlend = 0;
-		numCopiesForSelfTex = 0;
-		numBlockTransfers = 0;
-		numReplacerTrackedTex = 0;
-		numCachedReplacedTextures = 0;
-		numClutTextures = 0;
-		msProcessingDisplayLists = 0;
-		msPrepareDepth = 0.0;
-		msCullDepth = 0.0;
-		msRasterizeDepth = 0.0;
-		msRasterTimeAvailable = 0.0;
-		numDepthRasterPrims = 0;
-		numDepthRasterEarlySize = 0;
-		numDepthRasterNoPixels = 0;
-		numDepthRasterTooSmall = 0;
-		numDepthRasterZCulled = 0;
-		numDepthEarlyBoxCulled = 0;
-		vertexGPUCycles = 0;
-		otherGPUCycles = 0;
-	}
+inline float truncateToFloat24(float f) {
+	unsigned int i;
+	memcpy(&i, &f, 4);
+	i &= 0xFFFFFF00;
+	float retval;
+	memcpy(&retval, &i, 4);
+	return retval;
+}
 
-	// Per frame statistics
+// TODO: Possibly use macros to disable expensive parts of stats tracking in release builds.
+struct GPUStatsPerFrame {
+	int numEnqueue;
+	int numUpdateStall;
+	int numDrawSyncs;
+	int numListSyncs;
+	int numGEInterrupts;
 	int numDrawCalls;
 	int numVertexDecodes;
 	int numCulledDraws;
-	int numDrawSyncs;
-	int numListSyncs;
 	int numFlushes;
+	int numSoftTransformedDraws;
+	int numSoftClippedTriangles;
 	int numBBOXJumps;
-	int numPlaneUpdates;
 	int numVertsSubmitted;
 	int numVertsDecoded;
-	int numUncachedVertsDrawn;
+	int numVertsDrawn;
 	int numTextureInvalidations;
+	int numTexturesChanged;
 	int numTextureInvalidationsByFramebuffer;
 	int numTexturesHashed;
 	int numTextureDataBytesHashed;
 	int numTexturesDecoded;
+	int numVideoTextures;
 	int numFramebufferEvaluations;
 	int numFBOsCreated;
 	int numBlockingReadbacks;
@@ -171,13 +175,34 @@ struct GPUStatistics {
 	int numDepthRasterTooSmall;
 	int numDepthRasterZCulled;
 	int numDepthEarlyBoxCulled;
+};
+
+struct GPUStatsTotals {
 	// Flip count. Doesn't really belong here.
 	int numFlips;
+	// Vulkan and Metal pipelines, and OpenGL programs, including those precompiled from the shader cache.
+	int numPipelinesCreated;
+};
+
+// The ToString function lives in GPUCommonHW.cpp.
+struct GPUStatistics {
+	void Reset() {
+		ResetFrame();
+		totals = {};
+	}
+
+	void ResetFrame() {
+		perFrame = {};
+	}
+
+	// Flip count. Doesn't really belong here.
+	GPUStatsPerFrame perFrame;
+	GPUStatsTotals totals;
 };
 
 extern GPUStatistics gpuStats;
 extern GPUCommon *gpu;
-extern GPUDebugInterface *gpuDebug;
+extern GPUCommon *gpu;
 
 namespace Draw {
 	class DrawContext;

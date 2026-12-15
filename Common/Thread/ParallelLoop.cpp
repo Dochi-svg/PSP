@@ -23,6 +23,16 @@ public:
 		counter_->Count();
 	}
 
+	// Cancellable so a Teardown() racing with an in-flight parallel loop still
+	// counts down the waiter's counter instead of leaving it blocked forever.
+	bool Cancellable() const override {
+		return true;
+	}
+
+	void Cancel() override {
+		counter_->Count();
+	}
+
 	std::function<void(int, int)> loop_;
 	WaitableCounter *counter_;
 
@@ -31,12 +41,15 @@ public:
 	const TaskPriority priority_;
 };
 
-WaitableCounter *ParallelRangeLoopWaitable(ThreadManager *threadMan, const std::function<void(int, int)> &loop, int lower, int upper, int minSize, TaskPriority priority) {
+WaitableCounter *ParallelRangeLoopWaitable(ThreadManager *threadMan, const std::function<void(int, int)> &loop, int lower, int upper, int minSize, int maxThreads, TaskPriority priority) {
 	if (minSize == -1) {
 		minSize = 1;
 	}
 
-	const int numLooperTasks = threadMan->GetNumLooperThreads();
+	int numLooperTasks = threadMan->GetNumLooperThreads();
+	if (maxThreads > 0) {
+		numLooperTasks = std::min(maxThreads, numLooperTasks);
+	}
 	int range = upper - lower;
 	if (range <= 0) {
 		// Nothing to do. A finished counter allocated to keep the API.
@@ -96,7 +109,7 @@ WaitableCounter *ParallelRangeLoopWaitable(ThreadManager *threadMan, const std::
 	}
 }
 
-void ParallelRangeLoop(ThreadManager *threadMan, const std::function<void(int, int)> &loop, int lower, int upper, int minSize, TaskPriority priority) {
+void ParallelRangeLoop(ThreadManager *threadMan, const std::function<void(int, int)> &loop, int lower, int upper, int minSize, int maxThreads, TaskPriority priority) {
 	if (cpu_info.num_cores == 1 || (minSize >= (upper - lower) && upper > lower)) {
 		// "Optimization" for single-core devices, or minSize larger than the range.
 		// No point in adding threading overhead, let's just do it inline (since this is the blocking variant).
@@ -109,7 +122,7 @@ void ParallelRangeLoop(ThreadManager *threadMan, const std::function<void(int, i
 		minSize = 1;
 	}
 
-	WaitableCounter *counter = ParallelRangeLoopWaitable(threadMan, loop, lower, upper, minSize, priority);
+	WaitableCounter *counter = ParallelRangeLoopWaitable(threadMan, loop, lower, upper, minSize, maxThreads, priority);
 	// TODO: Optimize using minSize. We'll just compute whether there's a remainer, remove it from the call to ParallelRangeLoopWaitable,
 	// and process the remainder right here. If there's no remainer, we'll steal a whole chunk.
 	if (counter) {
@@ -117,35 +130,23 @@ void ParallelRangeLoop(ThreadManager *threadMan, const std::function<void(int, i
 	}
 }
 
-// NOTE: Supports a max of 2GB.
 void ParallelMemcpy(ThreadManager *threadMan, void *dst, const void *src, size_t bytes, TaskPriority priority) {
+	constexpr size_t threshold = 1024 * 1024;
+	constexpr size_t blocksize = 512 * 1024;
+
 	// This threshold should be the same as the minimum split below, 128kb.
-	if (bytes < 128 * 1024) {
+	if (bytes < threshold) {
 		memcpy(dst, src, bytes);
 		return;
 	}
 
 	// unknown's testing showed that 128kB is an appropriate minimum size.
+	// That was a long time ago though. raised the limits.
+	// Capping the number of threads at 4, more than that is probably rarely useful.
 
 	char *d = (char *)dst;
 	const char *s = (const char *)src;
 	ParallelRangeLoop(threadMan, [d, s](int l, int h) {
 		memmove(d + l, s + l, h - l);
-	}, 0, (int)bytes, 128 * 1024, priority);
-}
-
-// NOTE: Supports a max of 2GB.
-void ParallelMemset(ThreadManager *threadMan, void *dst, uint8_t value, size_t bytes, TaskPriority priority) {
-	// This threshold can probably be a lot bigger.
-	if (bytes < 128 * 1024) {
-		memset(dst, 0, bytes);
-		return;
-	}
-
-	// unknown's testing showed that 128kB is an appropriate minimum size.
-
-	char *d = (char *)dst;
-	ParallelRangeLoop(threadMan, [d, value](int l, int h) {
-		memset(d + l, value, h - l);
-	}, 0, (int)bytes, 128 * 1024, priority);
+	}, 0, (int)bytes, blocksize, 4, priority);
 }
