@@ -10,20 +10,17 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
           submodules: false
 
-      - name: Init submodule yang terdaftar saja
+      - name: Init submodule
         run: |
-          git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}' | while read p; do
-            if git ls-files -s -- "$p" | grep -q '^160000'; then
-              git submodule update --init --recursive -- "$p" || exit 1
-            else
-              echo "Lewati $p (bukan submodule di repo)"
-            fi
-          done
+          git submodule update --init \
+            ext/aemu_postoffice \
+            ext/rcheevos \
+            ext/libchdr
 
       - name: Fetch tags (fallback, tidak boleh gagal)
         shell: bash
