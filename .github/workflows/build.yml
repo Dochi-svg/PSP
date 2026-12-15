@@ -28,6 +28,10 @@ jobs:
           URL=$(git config -f .gitmodules --get submodule.ext/oboe.url || echo https://github.com/google/oboe)
           [ -d ext/oboe/src ] || git clone --depth 1 "$URL" ext/oboe
 
+      - name: Patch SPIRV-Cross untuk NDK baru
+        run: |
+          sed -i '0,/^#include/s//#include <exception>\n#include/' ext/SPIRV-Cross/spirv_cross_containers.hpp
+
       - name: Fetch tags (fallback, tidak boleh gagal)
         shell: bash
         run: |
