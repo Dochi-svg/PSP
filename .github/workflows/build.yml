@@ -18,7 +18,11 @@ jobs:
       - name: Init submodule yang terdaftar saja
         run: |
           git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}' | while read p; do
-            git submodule update --init --recursive -- "$p" || exit 1
+            if git ls-files -s -- "$p" | grep -q '^160000'; then
+              git submodule update --init --recursive -- "$p" || exit 1
+            else
+              echo "Lewati $p (bukan submodule di repo)"
+            fi
           done
 
       - name: Fetch tags (fallback, tidak boleh gagal)
