@@ -57,7 +57,7 @@
 // Nomor urut tetap untuk tiap shader. Peta hash -> nomor disimpan di <glsl>/vs_index.txt
 // (satu baris per shader: "<hash hex> <nomor>"), jadi nomornya sama di setiap sesi.
 // Jangan hapus vs_index.txt tanpa menghapus semua vs*.glsl, karena nomornya akan berubah.
-static int VsGlslIndex(uint64_t hash, const Path &dir) {
+static int VsGlslIndex(uint64_t hash, const Path &dir, bool create) {
 	static std::mutex mtx;
 	static bool loaded = false;
 	static std::map<uint64_t, int> indexOf;
@@ -80,6 +80,9 @@ static int VsGlslIndex(uint64_t hash, const Path &dir) {
 	if (it != indexOf.end()) {
 		return it->second;
 	}
+	if (!create) {
+		return 0;  // Dump mati: shader baru tidak diberi nomor.
+	}
 	const int idx = nextIndex++;
 	indexOf[hash] = idx;
 	File::CreateDir(dir);
@@ -90,7 +93,39 @@ static int VsGlslIndex(uint64_t hash, const Path &dir) {
 	return idx;
 }
 
-static void VsGlslReplace(const void *idData, size_t idSize, char *buffer) {
+// Flip Y otomatis. Semua baris "outPos.y *= -1.0;" dibuang, lalu disisipkan lagi tepat sebelum
+// "gl_Position = outPos;" hanya kalau mode saat ini butuh flip (needFlip). Dump jadi sama untuk
+// mode buffered dan skip buffered. Tulis "// noautoflip" di file kalau ingin mengatur flip sendiri.
+static std::string VsApplyFlipY(const std::string &code, bool needFlip) {
+	if (code.find("// noautoflip") != std::string::npos) {
+		return code;
+	}
+	std::string out;
+	out.reserve(code.size() + 32);
+	size_t pos = 0;
+	while (pos < code.size()) {
+		const size_t eol = code.find('\n', pos);
+		const size_t end = (eol == std::string::npos) ? code.size() : eol + 1;
+		const std::string line = code.substr(pos, end - pos);
+		const size_t a = line.find_first_not_of(" \t");
+		const size_t b = line.find_last_not_of(" \t\r\n");
+		const bool isFlip = a != std::string::npos && line.compare(a, b - a + 1, "outPos.y *= -1.0;") == 0;
+		if (!isFlip) {
+			out += line;
+		}
+		pos = end;
+	}
+	if (needFlip) {
+		const size_t gp = out.find("gl_Position = outPos;");
+		if (gp != std::string::npos) {
+			const size_t ls = out.rfind('\n', gp);
+			out.insert(ls == std::string::npos ? 0 : ls + 1, "  outPos.y *= -1.0;\n");
+		}
+	}
+	return out;
+}
+
+static void VsGlslReplace(const void *idData, size_t idSize, char *buffer, bool flipY) {
 	// FNV-1a 64-bit atas seluruh byte ID shader.
 	uint64_t hash = 1469598103934665603ULL;
 	const uint8_t *bytes = (const uint8_t *)idData;
@@ -106,29 +141,44 @@ static void VsGlslReplace(const void *idData, size_t idSize, char *buffer) {
 	Path dir = g_Config.memStickDirectory / std::string("glsl");
 #endif
 	// Nama: vs001.glsl, vs002.glsl, ... (nomor urut tetap dari vs_index.txt).
-	snprintf(name, sizeof(name), "vs%03d.glsl", VsGlslIndex(hash, dir));
+	const int idx = VsGlslIndex(hash, dir, g_Config.bGlslDump);
+	if (idx <= 0) {
+		return;
+	}
+	snprintf(name, sizeof(name), "vs%03d.glsl", idx);
 	std::string file = (dir / std::string(name)).ToString();
 
 	std::ifstream in(file, std::ios::binary);
 	if (in.is_open()) {
+		if (!g_Config.bGlslReplace) {
+			return;  // Replace mati: pakai shader bawaan.
+		}
 		in.seekg(0, std::ios::end);
 		std::streamoff size = in.tellg();
 		in.seekg(0, std::ios::beg);
-		if (size > 0 && size < (std::streamoff)GLSL_REPLACE_BUFFER_SIZE) {
+		if (size > 0 && size < (std::streamoff)GLSL_REPLACE_BUFFER_SIZE - 64) {
 			std::string code((size_t)size, '\0');
 			in.read(&code[0], size);
 			if (in.gcount() == size) {
-				memcpy(buffer, code.data(), (size_t)size);
-				buffer[size] = '\0';
+				code = VsApplyFlipY(code, flipY);
+				if (code.size() < (size_t)GLSL_REPLACE_BUFFER_SIZE) {
+					memcpy(buffer, code.data(), code.size());
+					buffer[code.size()] = '\0';
+				}
 			}
 		}
 		return;
 	}
 
+	if (!g_Config.bGlslDump) {
+		return;
+	}
 	File::CreateDir(dir);
 	std::ofstream out(file, std::ios::binary);
 	if (out.is_open()) {
-		out.write(buffer, (std::streamsize)strlen(buffer));
+		// Dump selalu tanpa baris flip, jadi sama di mode buffered dan skip buffered.
+		const std::string neutral = VsApplyFlipY(std::string(buffer), false);
+		out.write(neutral.data(), (std::streamsize)neutral.size());
 	}
 }
 #endif
@@ -1262,7 +1312,7 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 	WRITE(p, "}\n");
 #ifdef __VERTEXT_GLSL_FILE__
 	if (ShaderLanguageIsOpenGL(compat.shaderLanguage)) {
-		VsGlslReplace(&id, sizeof(id), buffer);
+		VsGlslReplace(&id, sizeof(id), buffer, flipY);
 	}
 #endif
 	return true;

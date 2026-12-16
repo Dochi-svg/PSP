@@ -406,6 +406,8 @@ static constexpr ConfigSetting generalSettings[] = {
 		.Label(I18NCat::SYSTEM, "Use output buffer (with overlay) for recording"),
 	ConfigSetting("DumpAudio", SETTING(g_Config, bDumpAudio), false, CfgFlag::DEFAULT)
 		.Label(I18NCat::SYSTEM, "Record Audio"),
+	ConfigSetting("GlslDump", SETTING(g_Config, bGlslDump), true, CfgFlag::DEFAULT),
+	ConfigSetting("GlslReplace", SETTING(g_Config, bGlslReplace), true, CfgFlag::DEFAULT),
 	ConfigSetting("ShowSaveLoadIndicator", SETTING(g_Config, bShowSaveLoadIndicator), false, CfgFlag::DEFAULT)
 		.Label(I18NCat::DEVELOPER, "Show indicator when saving/loading"),
 	ConfigSetting("SaveLoadResetsAVdumping", SETTING(g_Config, bSaveLoadResetsAVdumping), false, CfgFlag::DEFAULT)

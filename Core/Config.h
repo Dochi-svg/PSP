@@ -206,6 +206,8 @@ public:
 	bool bDumpFrames;
 	bool bDumpVideoOutput;
 	bool bDumpAudio;
+	bool bGlslDump;     // tulis vs/fs*.glsl baru untuk shader yang belum punya file
+	bool bGlslReplace;  // pakai vs/fs*.glsl yang sudah ada sebagai pengganti shader
 	bool bSaveLoadResetsAVdumping;
 	bool bShowSaveLoadIndicator;
 	bool bEnableLogging;

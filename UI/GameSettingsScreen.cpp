@@ -166,6 +166,12 @@ void GameSettingsScreen::CreateTabs() {
 		FxSettings::Load();  // baca ulang definisi tiap tab dibuka, jadi edit file langsung terlihat
 		SettingsPageHost *host = page->Host();
 		page->Header(SettingText::Raw("Efek shader game"));
+		page->Custom(SettingText::Raw("Dump GLSL"), [](UI::ViewGroup *parent) -> UI::View * {
+			return parent->Add(new UI::CheckBox(&g_Config.bGlslDump, "Dump GLSL (tulis vs/fs*.glsl baru)"));
+		});
+		page->Custom(SettingText::Raw("Replace GLSL"), [](UI::ViewGroup *parent) -> UI::View * {
+			return parent->Add(new UI::CheckBox(&g_Config.bGlslReplace, "Replace GLSL (pakai vs/fs*.glsl editanmu)"));
+		});
 		const std::vector<FxSettingDef> fxDefs = FxSettings::Defs();
 		for (size_t i = 0; i < fxDefs.size(); i++) {
 			const FxSettingDef d = fxDefs[i];

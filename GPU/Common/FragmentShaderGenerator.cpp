@@ -60,7 +60,7 @@
 // Nomor urut tetap untuk tiap shader. Peta hash -> nomor disimpan di <glsl>/fs_index.txt
 // (satu baris per shader: "<hash hex> <nomor>"), jadi nomornya sama di setiap sesi.
 // Jangan hapus fs_index.txt tanpa menghapus semua fs*.glsl, karena nomornya akan berubah.
-static int FsGlslIndex(uint64_t hash, const Path &dir) {
+static int FsGlslIndex(uint64_t hash, const Path &dir, bool create) {
 	static std::mutex mtx;
 	static bool loaded = false;
 	static std::map<uint64_t, int> indexOf;
@@ -82,6 +82,9 @@ static int FsGlslIndex(uint64_t hash, const Path &dir) {
 	auto it = indexOf.find(hash);
 	if (it != indexOf.end()) {
 		return it->second;
+	}
+	if (!create) {
+		return 0;  // Dump mati: shader baru tidak diberi nomor.
 	}
 	const int idx = nextIndex++;
 	indexOf[hash] = idx;
@@ -109,11 +112,18 @@ static void FsGlslReplace(const void *idData, size_t idSize, char *buffer) {
 	Path dir = g_Config.memStickDirectory / std::string("glsl");
 #endif
 	// Nama: fs001.glsl, fs002.glsl, ... (nomor urut tetap dari fs_index.txt).
-	snprintf(name, sizeof(name), "fs%03d.glsl", FsGlslIndex(hash, dir));
+	const int idx = FsGlslIndex(hash, dir, g_Config.bGlslDump);
+	if (idx <= 0) {
+		return;
+	}
+	snprintf(name, sizeof(name), "fs%03d.glsl", idx);
 	std::string file = (dir / std::string(name)).ToString();
 
 	std::ifstream in(file, std::ios::binary);
 	if (in.is_open()) {
+		if (!g_Config.bGlslReplace) {
+			return;  // Replace mati: pakai shader bawaan.
+		}
 		in.seekg(0, std::ios::end);
 		std::streamoff size = in.tellg();
 		in.seekg(0, std::ios::beg);
@@ -128,6 +138,9 @@ static void FsGlslReplace(const void *idData, size_t idSize, char *buffer) {
 		return;
 	}
 
+	if (!g_Config.bGlslDump) {
+		return;
+	}
 	File::CreateDir(dir);
 	std::ofstream out(file, std::ios::binary);
 	if (out.is_open()) {
@@ -636,16 +649,26 @@ highp vec3 xUpVec() {
   return vec3(float(X_UP_AXIS == 0), float(X_UP_AXIS == 1), float(X_UP_AXIS == 2));
 }
 
+// Draw tanpa normal vertex (dunia/langit): 0 = arah atas konstan (mulus, tanpa patahan),
+// 1 = normal datar dari turunan posisi (lama, tiap segitiga beda terang).
+#define X_FACET_NORMAL 0
+
 highp vec3 xNormal() {
+#if X_FACET_NORMAL
   highp vec3 n  = cross(dFdx(v_2.xyz), dFdy(v_2.xyz));
   highp vec3 nv = cross(dFdx(v_3.xyz), dFdy(v_3.xyz));
+#endif
   if (v_4.w > 0.5) {
     highp float l = dot(v_4.xyz, v_4.xyz);
     return l > 0.0 ? v_4.xyz * inversesqrt(l) : xUpVec();
   }
+#if X_FACET_NORMAL
   if (dot(nv, v_3.xyz) > 0.0) n = -n;
   highp float l2 = dot(n, n);
   return l2 > 0.0 ? n * inversesqrt(l2) : xUpVec();
+#else
+  return xUpVec();
+#endif
 }
 
 highp vec3 xLight(highp vec3 Nw, highp vec3 Pw) {
@@ -1220,7 +1243,9 @@ highp vec3 xLight(highp vec3 Nw, highp vec3 Pw) {
 
 		// x: lighting bersama model & dunia, sebelum fog. flag 0 (through/UI/partikel) dilewati.
 		if (ShaderLanguageIsOpenGL(compat.shaderLanguage) && compat.glslES30) {
-			p.C("  if (flag != 0) v.rgb = clamp(v.rgb * xLight(xNormal(), v_3.xyz), 0.0, 1.0);\n");
+			// Efek x tidak diterapkan otomatis: aktifkan dengan menghapus "//" di dump fs*.glsl.
+			p.C("  // x: hapus '//' di baris bawah untuk mengaktifkan (flag 0 = UI/partikel dilewati).\n"
+				"  // if (flag != 0) v.rgb = clamp(v.rgb * xLight(xNormal(), v_3.xyz), 0.0, 1.0);\n");
 		}
 
 		if (enableFog) {
