@@ -1,8 +1,6 @@
 // Copyright 2008 Dolphin Emulator Project
 // Licensed under GPLv2+
 // Refer to the license.txt file included.
-#ifndef MOBILE_DEVICE
-
 #pragma once
 
 #include "Common/CommonTypes.h"
@@ -20,4 +18,3 @@ public:
 	static void Stop();
 	static Path LastFilename();
 };
-#endif

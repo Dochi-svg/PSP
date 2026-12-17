@@ -2,7 +2,6 @@
 // Licensed under GPLv2+
 // Refer to the license.txt file included.
 
-#ifndef MOBILE_DEVICE
 
 #if defined(__FreeBSD__)
 #define __STDC_CONSTANT_MACROS 1
@@ -53,6 +52,24 @@ static AVStream *s_stream = nullptr;
 static AVFrame *s_src_frame = nullptr;
 static AVFrame *s_scaled_frame = nullptr;
 static SwsContext *s_sws_context = nullptr;
+static FILE *s_file = nullptr;
+static int64_t s_frame_pts = 0;
+
+// Write through File::OpenCFile so Android SAF content URIs work, avio_open cannot.
+static int AVIDumpWrite(void *opaque, uint8_t *buf, int buf_size) {
+	return (int)fwrite(buf, 1, buf_size, (FILE *)opaque);
+}
+static int64_t AVIDumpSeek(void *opaque, int64_t offset, int whence) {
+	if (whence == AVSEEK_SIZE) {
+		FILE *f = (FILE *)opaque;
+		long pos = ftell(f);
+		fseek(f, 0, SEEK_END);
+		long size = ftell(f);
+		fseek(f, pos, SEEK_SET);
+		return size;
+	}
+	return fseek((FILE *)opaque, (long)offset, whence & ~AVSEEK_FORCE) == 0 ? ftell((FILE *)opaque) : -1;
+}
 
 #endif
 
@@ -85,6 +102,7 @@ bool AVIDump::Start(int w, int h)
 	s_current_width = w;
 	s_current_height = h;
 
+	s_frame_pts = 0;
 	InitAVCodec();
 	bool success = CreateAVI();
 	if (!success)
@@ -169,7 +187,15 @@ bool AVIDump::CreateAVI() {
 #endif
 
 	NOTICE_LOG(Log::G3D, "Opening file '%s' for dumping", g_filename.ToVisualString().c_str());
-	if (avio_open(&s_format_context->pb, filename, AVIO_FLAG_WRITE) < 0 || avformat_write_header(s_format_context, nullptr)) {
+	File::CreateEmptyFile(g_filename);
+	s_file = File::OpenCFile(g_filename, "wb");
+	if (!s_file) {
+		WARN_LOG(Log::G3D, "Could not open %s", g_filename.ToVisualString().c_str());
+		return false;
+	}
+	uint8_t *avioBuffer = (uint8_t *)av_malloc(8192);
+	s_format_context->pb = avio_alloc_context(avioBuffer, 8192, 1, s_file, nullptr, &AVIDumpWrite, &AVIDumpSeek);
+	if (!s_format_context->pb || avformat_write_header(s_format_context, nullptr)) {
 		WARN_LOG(Log::G3D, "Could not open %s", g_filename.ToVisualString().c_str());
 		return false;
 	}
@@ -222,6 +248,7 @@ void AVIDump::AddFrame() {
 	s_scaled_frame->format = s_codec_context->pix_fmt;
 	s_scaled_frame->width = s_width;
 	s_scaled_frame->height = s_height;
+	s_scaled_frame->pts = s_frame_pts++;
 
 	// Encode and write the image.
 	AVPacket pkt;
@@ -306,9 +333,16 @@ void AVIDump::CloseFile() {
 
 	if (s_format_context)
 	{
-		if (s_format_context->pb)
-			avio_close(s_format_context->pb);
+		if (s_format_context->pb) {
+			avio_flush(s_format_context->pb);
+			av_freep(&s_format_context->pb->buffer);
+			av_freep(&s_format_context->pb);
+		}
 		av_freep(&s_format_context);
+	}
+	if (s_file) {
+		fclose(s_file);
+		s_file = nullptr;
 	}
 
 	if (s_sws_context)
@@ -336,4 +370,3 @@ void AVIDump::CheckResolution(int width, int height) {
 	}
 #endif // USE_FFMPEG
 }
-#endif

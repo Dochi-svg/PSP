@@ -18,6 +18,12 @@
 #include <atomic>
 #include <mutex>
 #include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <set>
+#include <vector>
 
 #include "Common/Common.h"
 #include "Common/File/Path.h"
@@ -67,10 +73,230 @@ static int audioHostIntervalCycles;
 
 static s32 *mixBuffer;
 static s16 *clampedMixBuffer;
-#ifndef MOBILE_DEVICE
 WaveFileWriter g_wave_writer;
 static bool m_logAudio;
-#endif
+
+// Dump/replace audio per channel, on Android too.
+//
+// Every buffer a channel starts playing is identified by its address and a
+// hash of its PCM data, and lives at
+//   DIRECTORY_AUDIO/<discID>/ch1..ch8/<address>_<hash>.wav   (mixer channels)
+//   DIRECTORY_AUDIO/<discID>/src/<address>_<hash>.wav        (SRC/Output2,
+//                                                             usually BGM)
+// Dump writes that file if it does not exist yet, so the folders show which
+// channel carries BGM, which carries SFX, which carries voice. Replace
+// plays the file with the same name instead of the game's buffer: edit a
+// dumped file in place (or drop in your own WAV with that name) and it is
+// heard in game, at the channel's own volume/mute, padded with silence or
+// truncated to the buffer's length so game timing never shifts. Accepted
+// replacement format: PCM16 or float32 WAV, mono or stereo, any sample
+// rate (resampled to the channel rate).
+//
+// Note this identifies whole buffers as handed to sceAudio. A streaming
+// sound (most BGM) arrives as many small buffers, so it dumps as many
+// small files and replacing it means replacing each chunk; a one-shot SFX
+// or voice line is a single buffer and a single file.
+struct AudioChanReplace {
+	std::shared_ptr<const std::vector<s16>> samples;  // stereo, channel rate
+	bool identified = false;
+};
+static AudioChanReplace g_chanReplace[PSP_AUDIO_CHANNEL_MAX];
+static AudioChanReplace g_srcReplace;
+// key -> replacement samples, or null if there is no file for that buffer.
+// Cached so a streaming channel does not hit the filesystem per chunk.
+static std::map<std::string, std::shared_ptr<const std::vector<s16>>> g_replaceCache;
+static std::set<std::string> g_dumpSeen;
+static bool g_lastDumpAudio = false;
+static bool g_lastAudioReplace = false;
+
+static void __AudioDumpReplaceReset() {
+	for (auto &state : g_chanReplace) {
+		state.samples.reset();
+		state.identified = false;
+	}
+	g_srcReplace.samples.reset();
+	g_srcReplace.identified = false;
+	g_replaceCache.clear();
+	g_dumpSeen.clear();
+}
+
+static std::shared_ptr<const std::vector<s16>> __AudioLoadReplaceWav(const Path &path, int targetRate) {
+	// OpenCFile, not fopen: on Android the memstick may be a content URI.
+	FILE *f = File::OpenCFile(path, "rb");
+	if (!f) {
+		return nullptr;  // No replacement for this buffer. The normal case.
+	}
+	std::vector<u8> data;
+	u8 buf[16384];
+	size_t readBytes;
+	while ((readBytes = fread(buf, 1, sizeof(buf), f)) > 0) {
+		data.insert(data.end(), buf, buf + readBytes);
+	}
+	fclose(f);
+	
+	auto le16 = [](const u8 *p) -> u32 { return (u32)p[0] | ((u32)p[1] << 8); };
+	auto le32 = [](const u8 *p) -> u32 { return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24); };
+	u32 format = 0, channels = 0, sampleRate = 0, bits = 0;
+	const u8 *samples = nullptr;
+	size_t sampleBytes = 0;
+	if (data.size() >= 44 && memcmp(data.data(), "RIFF", 4) == 0 && memcmp(data.data() + 8, "WAVE", 4) == 0) {
+		size_t off = 12;
+		while (off + 8 <= data.size()) {
+			const u32 chunkSize = le32(&data[off + 4]);
+			const u8 *chunk = &data[off + 8];
+			const size_t avail = data.size() - (off + 8);
+			if (memcmp(&data[off], "fmt ", 4) == 0 && chunkSize >= 16 && avail >= 16) {
+				format = le16(chunk);
+				channels = le16(chunk + 2);
+				sampleRate = le32(chunk + 4);
+				bits = le16(chunk + 14);
+				if (format == 0xFFFE && chunkSize >= 40 && avail >= 40) {
+					// WAVE_FORMAT_EXTENSIBLE: the real format is in the SubFormat GUID.
+					format = le16(chunk + 24);
+				}
+			} else if (memcmp(&data[off], "data", 4) == 0) {
+				samples = chunk;
+				sampleBytes = std::min<size_t>(chunkSize, avail);
+			}
+			off += 8 + chunkSize + (chunkSize & 1);
+		}
+	}
+	const bool supported = samples && channels >= 1 && sampleRate > 0 && targetRate > 0 &&
+		((format == 1 && bits == 16) || (format == 3 && bits == 32));
+	if (!supported) {
+		ERROR_LOG(Log::sceAudio, "Replace audio: %s is not a PCM16/float32 WAV, playing game audio", path.c_str());
+		return nullptr;
+	}
+	const size_t bytesPerFrame = channels * (bits / 8);
+	const size_t framesIn = sampleBytes / bytesPerFrame;
+	if (framesIn == 0) {
+		return nullptr;
+	}
+	auto sampleAt = [&](size_t frame, u32 ch) -> int {
+		if (ch >= channels) {
+			ch = channels - 1;
+		}
+		const u8 *p = samples + (frame * channels + ch) * (bits / 8);
+		if (format == 3) {
+			float v;
+			memcpy(&v, p, sizeof(v));
+			return std::clamp((int)(v * 32767.0f), -32768, 32767);
+		}
+		const int v = (int)le16(p);
+		return v >= 32768 ? v - 65536 : v;
+	};
+	const size_t framesOut = std::max<size_t>(1, framesIn * (size_t)targetRate / sampleRate);
+	auto out = std::make_shared<std::vector<s16>>(framesOut * 2, 0);
+	for (size_t i = 0; i < framesOut; i++) {
+		const double srcPos = (double)i * sampleRate / targetRate;
+		const size_t i0 = std::min<size_t>((size_t)srcPos, framesIn - 1);
+		const size_t i1 = std::min(i0 + 1, framesIn - 1);
+		const double frac = srcPos - (double)i0;
+		for (u32 ch = 0; ch < 2; ch++) {
+			const double v = sampleAt(i0, ch) * (1.0 - frac) + sampleAt(i1, ch) * frac;
+			(*out)[i * 2 + ch] = (s16)std::clamp((int)v, -32768, 32767);
+		}
+	}
+	INFO_LOG(Log::sceAudio, "Replace audio: %s (%d frames at %d Hz)", path.c_str(), (int)framesOut, targetRate);
+	return out;
+}
+
+// Called when a channel starts a new buffer. Hashes the buffer, dumps it if
+// asked and not seen before, and loads its replacement if one exists.
+static void __AudioIdentifyBuffer(AudioChanReplace &state, const char *chanName, u32 address, u32 frames, bool mono, int sampleRate) {
+	state.samples.reset();
+	state.identified = true;
+	if (!g_Config.bDumpAudio && !g_Config.bAudioReplace) {
+		g_lastDumpAudio = false;
+		g_lastAudioReplace = false;
+		return;
+	}
+	// Toggling a switch back on re-checks the filesystem, so files added or
+	// edited while the game runs are picked up.
+	if (g_Config.bDumpAudio && !g_lastDumpAudio) {
+		g_dumpSeen.clear();
+	}
+	if (g_Config.bAudioReplace && !g_lastAudioReplace) {
+		g_replaceCache.clear();
+	}
+	g_lastDumpAudio = g_Config.bDumpAudio;
+	g_lastAudioReplace = g_Config.bAudioReplace;
+	
+	const u32 stride = mono ? 2 : 4;
+	if (address == 0 || frames == 0 || !Memory::IsValidRange(address, frames * stride)) {
+		return;
+	}
+	const u8 *pcm = (const u8 *)Memory::GetPointerUnchecked(address);
+	const size_t pcmBytes = (size_t)frames * stride;
+	// FNV-1a 64 over the format, length and PCM bytes, so the same sound at
+	// a different address or in a different format is a different file.
+	u64 hash = 14695981039346656037ULL;
+	auto mixHash = [&hash](u8 b) {
+		hash ^= b;
+		hash *= 1099511628211ULL;
+	};
+	mixHash(mono ? 1 : 2);
+	for (int i = 0; i < 4; i++) {
+		mixHash((u8)(frames >> (i * 8)));
+	}
+	for (size_t i = 0; i < pcmBytes; i++) {
+		mixHash(pcm[i]);
+	}
+	std::string discID = g_paramSFO.GetDiscID();
+	if (discID.empty()) {
+		discID = "UNKNOWN";
+	}
+	const std::string rel = StringFromFormat("%s/%s/%08x_%016llx.wav", discID.c_str(), chanName, address, (unsigned long long)hash);
+	const Path path = GetSysDirectory(DIRECTORY_AUDIO) / rel;
+	
+	if (g_Config.bDumpAudio && g_dumpSeen.insert(rel).second && !File::Exists(path)) {
+		Path dir = GetSysDirectory(DIRECTORY_AUDIO);
+		if (!File::Exists(dir)) {
+			File::CreateDir(dir);
+		}
+		dir = dir / discID;
+		if (!File::Exists(dir)) {
+			File::CreateDir(dir);
+		}
+		dir = dir / chanName;
+		if (!File::Exists(dir)) {
+			File::CreateDir(dir);
+		}
+		// Create the file first, like the old mix recording did: on Android
+		// the folder may be a SAF content URI where opening "wb" alone does
+		// not create a document.
+		File::CreateEmptyFile(path);
+		const s16_le *src = (const s16_le *)pcm;
+		std::vector<s16> stereo(frames * 2);
+		for (u32 i = 0; i < frames; i++) {
+			stereo[i * 2] = mono ? src[i] : src[i * 2];
+			stereo[i * 2 + 1] = mono ? src[i] : src[i * 2 + 1];
+		}
+		WaveFileWriter writer;
+		if (writer.Start(path, sampleRate)) {
+			writer.AddStereoSamples(stereo.data(), frames);
+			writer.Stop();
+			INFO_LOG(Log::sceAudio, "Dump audio: %s (%d frames)", path.c_str(), (int)frames);
+		}
+	}
+	if (g_Config.bAudioReplace) {
+		const std::string cacheKey = rel + "@" + std::to_string(sampleRate);
+		auto it = g_replaceCache.find(cacheKey);
+		if (it == g_replaceCache.end()) {
+			it = g_replaceCache.emplace(cacheKey, __AudioLoadReplaceWav(path, sampleRate)).first;
+		}
+		state.samples = it->second;
+	}
+}
+
+static bool __AudioReplaceSample(const AudioChanReplace &state, u32 frame, int &l, int &r) {
+	if (!state.samples || frame >= state.samples->size() / 2) {
+		return false;
+	}
+	l = (*state.samples)[frame * 2];
+	r = (*state.samples)[frame * 2 + 1];
+	return true;
+}
 
 static void hleAudioUpdate(u64 userdata, int cyclesLate) {
 	// Schedule the next cycle first.  __AudioUpdate() may consume cycles.
@@ -119,6 +345,7 @@ void __AudioInit() {
 	clampedMixBuffer = new s16[hwBlockSize * 2];
 	memset(mixBuffer, 0, hwBlockSize * 2 * sizeof(s32));
 
+	__AudioDumpReplaceReset();
 	System_AudioClear();
 }
 
@@ -221,11 +448,10 @@ void __AudioShutdown() {
 	}
 	g_audioSRC.clear();
 
-#ifndef MOBILE_DEVICE
-	if (g_Config.bDumpAudio) {
+	if (m_logAudio) {
 		__StopLogAudio();
 	}
-#endif
+	__AudioDumpReplaceReset();
 }
 
 // The audio driver never copies a buffer on the way in. It stores the pointer, and its mixer
@@ -600,35 +826,52 @@ static bool __AudioMixChannel(AudioChannel &chan) {
 	const u32 count = std::min(chan.remainingSamples, (u32)hwBlockSize);
 	const bool mono = chan.format == PSP_AUDIO_FORMAT_MONO;
 	const u32 stride = mono ? 2 : 4;
-
+	const u32 played = chan.bufferAddress != 0 ? (chan.sampleAddress - chan.bufferAddress) / stride : 0;
+	AudioChanReplace &replace = g_chanReplace[chan.index];
+	if (chan.sampleAddress == chan.bufferAddress && chan.bufferAddress != 0) {
+		// First block of a new buffer: this is the data that is about to
+		// play, so this is where it gets its address_hash name.
+		char chanName[8];
+		snprintf(chanName, sizeof(chanName), "ch%d", (int)chan.index + 1);
+		__AudioIdentifyBuffer(replace, chanName, chan.bufferAddress, chan.remainingSamples, mono, hwSampleRate);
+	}
+	
 	// The samples are consumed either way; muting only drops them on the floor.
 	if (!chan.mute && Memory::IsValidRange(chan.sampleAddress, count * stride)) {
-		const s16_le *src = (const s16_le *)Memory::GetPointerUnchecked(chan.sampleAddress);
 		const int leftVol = chan.leftVolume;
 		const int rightVol = chan.rightVolume;
-		// The start of the buffer was read when it became current.
-		u32 s = 0;
-		const u32 played = (chan.sampleAddress - chan.bufferAddress) / stride;
-		for (; s < count && played + s < chan.prefetch.count; s++) {
-			mixBuffer[s * 2] += ApplyChannelVolume(chan.prefetch.samples[(played + s) * 2], leftVol);
-			mixBuffer[s * 2 + 1] += ApplyChannelVolume(chan.prefetch.samples[(played + s) * 2 + 1], rightVol);
-		}
-		if (mono) {
-			// A mono channel reads the same sample into both sides, which is how the
-			// hardware expands it - there is no separate mono path in the mixer.
-			for (; s < count; s++) {
-				const s16 sample = src[s];
-				mixBuffer[s * 2] += ApplyChannelVolume(sample, leftVol);
-				mixBuffer[s * 2 + 1] += ApplyChannelVolume(sample, rightVol);
+		if (replace.samples) {
+			for (u32 s = 0; s < count; s++) {
+				int l = 0, r = 0;
+				__AudioReplaceSample(replace, played + s, l, r);
+				mixBuffer[s * 2] += ApplyChannelVolume(l, leftVol);
+				mixBuffer[s * 2 + 1] += ApplyChannelVolume(r, rightVol);
 			}
 		} else {
-			for (; s < count; s++) {
-				mixBuffer[s * 2] += ApplyChannelVolume(src[s * 2], leftVol);
-				mixBuffer[s * 2 + 1] += ApplyChannelVolume(src[s * 2 + 1], rightVol);
+			const s16_le *src = (const s16_le *)Memory::GetPointerUnchecked(chan.sampleAddress);
+			// The start of the buffer was read when it became current.
+			u32 s = 0;
+			for (; s < count && played + s < chan.prefetch.count; s++) {
+				mixBuffer[s * 2] += ApplyChannelVolume(chan.prefetch.samples[(played + s) * 2], leftVol);
+				mixBuffer[s * 2 + 1] += ApplyChannelVolume(chan.prefetch.samples[(played + s) * 2 + 1], rightVol);
+			}
+			if (mono) {
+				// A mono channel reads the same sample into both sides, which is how the
+				// hardware expands it - there is no separate mono path in the mixer.
+				for (; s < count; s++) {
+					const s16 sample = src[s];
+					mixBuffer[s * 2] += ApplyChannelVolume(sample, leftVol);
+					mixBuffer[s * 2 + 1] += ApplyChannelVolume(sample, rightVol);
+				}
+			} else {
+				for (; s < count; s++) {
+					mixBuffer[s * 2] += ApplyChannelVolume(src[s * 2], leftVol);
+					mixBuffer[s * 2 + 1] += ApplyChannelVolume(src[s * 2 + 1], rightVol);
+				}
 			}
 		}
 	}
-
+	
 	chan.sampleAddress += count * stride;
 	chan.remainingSamples -= count;
 	if (chan.remainingSamples == 0) {
@@ -661,15 +904,22 @@ static bool __AudioMixSRC(AudioSRCChannel &chan) {
 			break;
 		}
 
+		if (chan.playedSamples == 0 && !g_srcReplace.identified && chan.buffers[0].address != 0) {
+			__AudioIdentifyBuffer(g_srcReplace, "src", chan.buffers[0].address, chan.buffers[0].samples,
+				chan.format == PSP_AUDIO_FORMAT_MONO, inRate);
+		}
 		int l0, r0;
-		if (!chan.mute && __AudioSRCReadSample(chan, 0, chan.playedSamples, l0, r0)) {
+		const bool replaced = !chan.mute && __AudioReplaceSample(g_srcReplace, chan.playedSamples, l0, r0);
+		if (!chan.mute && (replaced || __AudioSRCReadSample(chan, 0, chan.playedSamples, l0, r0))) {
 			int l1 = l0;
 			int r1 = r0;
 			if (resampling) {
-				// Interpolate against the sample after this one. At the end of a buffer that
-				// is the start of the next, since the codec reads the two descriptors as one
-				// unbroken stream - holding the last sample instead would tick at every join.
-				if (chan.playedSamples + 1 < chan.buffers[0].samples) {
+				if (replaced) {
+					__AudioReplaceSample(g_srcReplace, chan.playedSamples + 1, l1, r1);
+				} else if (chan.playedSamples + 1 < chan.buffers[0].samples) {
+					// Interpolate against the sample after this one. At the end of a buffer that
+					// is the start of the next, since the codec reads the two descriptors as one
+					// unbroken stream - holding the last sample instead would tick at every join.
 					__AudioSRCReadSample(chan, 0, chan.playedSamples + 1, l1, r1);
 				} else if (chan.bufferCount > 1) {
 					__AudioSRCReadSample(chan, 1, 0, l1, r1);
@@ -693,6 +943,9 @@ static bool __AudioMixSRC(AudioSRCChannel &chan) {
 				chan.buffers[0] = chan.buffers[1];
 				chan.bufferCount--;
 				chan.playedSamples = 0;
+				// Next buffer gets its own address_hash identity.
+				g_srcReplace.samples.reset();
+				g_srcReplace.identified = false;
 				__AudioSRCPrefetch(chan);
 				woke |= __AudioSRCCompleted(chan);
 			}
@@ -707,7 +960,11 @@ void __AudioUpdate(bool resetRecording) {
 	// to the CPU. Much better to throttle the frame rate on frame display and just throw away audio
 	// if the buffer somehow gets full.
 	memset(mixBuffer, 0, hwBlockSize * 2 * sizeof(s32));
-
+	if (resetRecording) {
+		// Savestate load: buffers in flight are re-identified when they next
+		// start, and edited replacement files are re-read.
+		__AudioDumpReplaceReset();
+	}
 	audioMixing = true;
 	mixerDMABusy = __AudioAnyChannelPlaying();
 	bool woke = false;
@@ -733,41 +990,6 @@ void __AudioUpdate(bool resetRecording) {
 		}
 
 		System_AudioPushSamples(mixBuffer, hwBlockSize, multiplier);
-
-#ifndef MOBILE_DEVICE
-		if (g_Config.bSaveLoadResetsAVdumping && resetRecording) {
-			__StopLogAudio();
-			std::string discID = g_paramSFO.GetDiscID();
-			Path audio_file_name = GetSysDirectory(DIRECTORY_AUDIO) / StringFromFormat("%s_%s.wav", discID.c_str(), KernelTimeNowFormatted().c_str()).c_str();
-			INFO_LOG(Log::Common, "Restarted audio recording to: %s", audio_file_name.c_str());
-			if (!File::Exists(GetSysDirectory(DIRECTORY_AUDIO)))
-				File::CreateDir(GetSysDirectory(DIRECTORY_AUDIO));
-			File::CreateEmptyFile(audio_file_name);
-			__StartLogAudio(audio_file_name);
-		}
-		if (!m_logAudio) {
-			if (g_Config.bDumpAudio) {
-				// Use gameID_EmulatedTimestamp for filename
-				std::string discID = g_paramSFO.GetDiscID();
-				Path audio_file_name = GetSysDirectory(DIRECTORY_AUDIO) / StringFromFormat("%s_%s.wav", discID.c_str(), KernelTimeNowFormatted().c_str());
-				INFO_LOG(Log::Common,"Recording audio to: %s", audio_file_name.c_str());
-				// Create the path just in case it doesn't exist
-				if (!File::Exists(GetSysDirectory(DIRECTORY_AUDIO)))
-					File::CreateDir(GetSysDirectory(DIRECTORY_AUDIO));
-				File::CreateEmptyFile(audio_file_name);
-				__StartLogAudio(audio_file_name);
-			}
-		} else {
-			if (g_Config.bDumpAudio) {
-				for (int i = 0; i < hwBlockSize * 2; i++) {
-					clampedMixBuffer[i] = clamp_s16(mixBuffer[i]);
-				}
-				g_wave_writer.AddStereoSamples(clampedMixBuffer, hwBlockSize);
-			} else {
-				__StopLogAudio();
-			}
-		}
-#endif
 	}
 
 	// Only once the block is out. Rescheduling runs any due events, and when this tick was late
@@ -778,7 +1000,6 @@ void __AudioUpdate(bool resetRecording) {
 	}
 }
 
-#ifndef MOBILE_DEVICE
 void __StartLogAudio(const Path& filename) {
 	if (!m_logAudio) {
 		if (!g_wave_writer.Start(filename, 44100)) {
@@ -806,7 +1027,6 @@ void __StopLogAudio() {
 		WARN_LOG(Log::sceAudio, "Audio logging has already been stopped");
 	}
 }
-#endif
 
 void WAVDump::Reset() {
 	__AudioUpdate(true);

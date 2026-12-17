@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <cstdio>
+#include <vector>
 #include "Common/GPU/thin3d.h"
 #include "Common/GPU/ShaderWriter.h"
 
@@ -39,10 +41,20 @@
 #include "Core/ConfigValues.h"
 #include "Core/System.h"
 #include "Core/HW/Display.h"
+#include "Common/File/FileUtil.h"
+#include "Common/Render/ManagedTexture.h"
 #include "GPU/Common/Overlay.h"
 #include "GPU/Common/PostShader.h"
 #include "GPU/Common/PresentationCommon.h"
 #include "GPU/GPUState.h"
+#include "Core/ELF/ParamSFO.h"
+#ifdef USE_FFMPEG
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libswscale/swscale.h>
+}
+#endif
 #include "Common/GPU/ShaderTranslation.h"
 
 struct Vertex {
@@ -650,7 +662,8 @@ void PresentationCommon::CreateDeviceObjects() {
 			fs->Release();
 		}
 	}
-	overlayVdata_ = draw_->CreateBuffer(sizeof(Vertex) * 4, BufferUsageFlag::DYNAMIC | BufferUsageFlag::VERTEXDATA);
+	// 4 quads: the background around the game is up to 4 strips in non-buffered mode.
+	overlayVdata_ = draw_->CreateBuffer(sizeof(Vertex) * 16, BufferUsageFlag::DYNAMIC | BufferUsageFlag::VERTEXDATA);
 	// Not resetting restorePostShader_: after a device loss, BeginFrame uses it to bring the post-shader back.
 }
 
@@ -680,6 +693,12 @@ void PresentationCommon::DestroyDeviceObjects() {
 	DoRelease(overlayVdata_);
 	DoRelease(overlayTexture_);
 	overlayGeneration_ = 0xFFFFFFFF;
+	DoRelease(bgTexture_);
+	bgTextureTried_ = false;
+	DoRelease(videoTexture_);
+#ifdef USE_FFMPEG
+	VideoReplaceClose();
+#endif
 	DoRelease(samplerNearest_);
 	DoRelease(samplerLinear_);
 	DoRelease(vdata_);
@@ -1148,6 +1167,395 @@ void PresentationCommon::DrawOverlay(const OverlayLayout &layout, const OutputPa
 	draw_->Draw(4, 0);
 }
 
+// Universal video replace: VIDEO/<gameID>/replace.mp4 (fallback VIDEO/replace.mp4),
+// video track only, audio ignored. Decoded with the vendored FFmpeg, which needs
+// the MOV demuxer enabled. Timing is wall clock from when the toggle turns on.
+#ifdef USE_FFMPEG
+struct VideoReplacePlayer {
+	FILE *file = nullptr;
+	AVFormatContext *fmt = nullptr;
+	AVCodecContext *codec = nullptr;
+	AVFrame *frame = nullptr;
+	AVFrame *rgb = nullptr;
+	SwsContext *sws = nullptr;
+	std::vector<uint8_t> rgba;
+	int stream = -1;
+	int width = 0;
+	int height = 0;
+	double startTime = 0.0;
+	double firstPts = 0.0;
+	bool active = false;
+	bool failed = false;
+	bool haveFrame = false;
+};
+static VideoReplacePlayer g_videoReplace;
+
+static int VideoReplaceRead(void *opaque, uint8_t *buf, int buf_size) {
+	size_t n = fread(buf, 1, buf_size, (FILE *)opaque);
+	return n > 0 ? (int)n : AVERROR_EOF;
+}
+static int64_t VideoReplaceSeek(void *opaque, int64_t offset, int whence) {
+	FILE *f = (FILE *)opaque;
+	if (whence == AVSEEK_SIZE) {
+		long pos = ftell(f);
+		fseek(f, 0, SEEK_END);
+		long size = ftell(f);
+		fseek(f, pos, SEEK_SET);
+		return size;
+	}
+	return fseek(f, (long)offset, whence & ~AVSEEK_FORCE) == 0 ? ftell(f) : -1;
+}
+static void VideoReplaceClose() {
+	auto &p = g_videoReplace;
+	if (p.sws) sws_freeContext(p.sws);
+	if (p.rgb) av_frame_free(&p.rgb);
+	if (p.frame) av_frame_free(&p.frame);
+	if (p.codec) avcodec_free_context(&p.codec);
+	if (p.fmt) {
+		if (p.fmt->pb) {
+			av_freep(&p.fmt->pb->buffer);
+			av_freep(&p.fmt->pb);
+		}
+		avformat_close_input(&p.fmt);
+	}
+	if (p.file) fclose(p.file);
+	p = VideoReplacePlayer();
+}
+static bool VideoReplaceOpen() {
+	auto &p = g_videoReplace;
+	av_register_all();
+	std::string discID = g_paramSFO.GetDiscID();
+	Path path = GetSysDirectory(DIRECTORY_VIDEO) / discID / "replace.mp4";
+	if (discID.empty() || !File::Exists(path)) {
+		path = GetSysDirectory(DIRECTORY_VIDEO) / "replace.mp4";
+	}
+	p.file = File::OpenCFile(path, "rb");
+	if (!p.file) {
+		ERROR_LOG(Log::G3D, "Video replace: could not open %s", path.c_str());
+		p.failed = true;
+		return false;
+	}
+	p.fmt = avformat_alloc_context();
+	uint8_t *avioBuffer = (uint8_t *)av_malloc(8192);
+	p.fmt->pb = avio_alloc_context(avioBuffer, 8192, 0, p.file, &VideoReplaceRead, nullptr, &VideoReplaceSeek);
+	if (!p.fmt->pb || avformat_open_input(&p.fmt, nullptr, nullptr, nullptr) < 0 ||
+		avformat_find_stream_info(p.fmt, nullptr) < 0) {
+		ERROR_LOG(Log::G3D, "Video replace: could not demux %s (MOV demuxer enabled?)", path.c_str());
+		VideoReplaceClose();
+		g_videoReplace.failed = true;
+		return false;
+	}
+	p.stream = av_find_best_stream(p.fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+	if (p.stream < 0) {
+		VideoReplaceClose();
+		g_videoReplace.failed = true;
+		return false;
+	}
+	AVStream *st = p.fmt->streams[p.stream];
+	AVCodec *decoder = avcodec_find_decoder(st->codecpar->codec_id);
+	p.codec = decoder ? avcodec_alloc_context3(decoder) : nullptr;
+	if (!p.codec || avcodec_parameters_to_context(p.codec, st->codecpar) < 0 ||
+		avcodec_open2(p.codec, decoder, nullptr) < 0) {
+		ERROR_LOG(Log::G3D, "Video replace: no decoder for codec %d (H.264 8-bit only)", (int)st->codecpar->codec_id);
+		VideoReplaceClose();
+		g_videoReplace.failed = true;
+		return false;
+	}
+	p.width = p.codec->width;
+	p.height = p.codec->height;
+	p.frame = av_frame_alloc();
+	p.rgb = av_frame_alloc();
+	p.rgba.resize((size_t)p.width * p.height * 4);
+	p.rgb->format = AV_PIX_FMT_RGBA;
+	p.rgb->width = p.width;
+	p.rgb->height = p.height;
+	p.rgb->data[0] = p.rgba.data();
+	p.rgb->linesize[0] = p.width * 4;
+	p.sws = sws_getContext(p.width, p.height, p.codec->pix_fmt, p.width, p.height,
+		AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+	p.startTime = time_now_d();
+	p.firstPts = -1.0;
+	p.active = true;
+	INFO_LOG(Log::G3D, "Video replace: playing %s (%dx%d)", path.c_str(), p.width, p.height);
+	return true;
+}
+// Decodes until a frame due by wall clock. Returns true if rgba changed.
+static bool VideoReplaceStep() {
+	auto &p = g_videoReplace;
+	bool changed = false;
+	for (int i = 0; i < 16; i++) {
+		AVPacket pkt;
+		av_init_packet(&pkt);
+		pkt.data = nullptr;
+		pkt.size = 0;
+		int readResult = av_read_frame(p.fmt, &pkt);
+		if (readResult < 0) {
+			// Loop.
+			av_seek_frame(p.fmt, p.stream, 0, AVSEEK_FLAG_BACKWARD);
+			avcodec_flush_buffers(p.codec);
+			p.startTime = time_now_d();
+			p.firstPts = -1.0;
+			return changed;
+		}
+		if (pkt.stream_index != p.stream) {
+			av_packet_unref(&pkt);
+			continue;  // Audio and everything else: ignored.
+		}
+		avcodec_send_packet(p.codec, &pkt);
+		av_packet_unref(&pkt);
+		while (avcodec_receive_frame(p.codec, p.frame) == 0) {
+			AVStream *st = p.fmt->streams[p.stream];
+			double pts = p.frame->best_effort_timestamp == AV_NOPTS_VALUE ? 0.0 :
+				p.frame->best_effort_timestamp * av_q2d(st->time_base);
+			if (p.firstPts < 0.0) {
+				p.firstPts = pts;
+				p.startTime = time_now_d();
+			}
+			sws_scale(p.sws, p.frame->data, p.frame->linesize, 0, p.height, p.rgb->data, p.rgb->linesize);
+			p.haveFrame = true;
+			changed = true;
+			if (pts - p.firstPts >= time_now_d() - p.startTime) {
+				return changed;
+			}
+		}
+	}
+	return changed;
+}
+#endif  // USE_FFMPEG
+
+bool PresentationCommon::UpdateVideoReplaceTexture() {
+#ifndef USE_FFMPEG
+	return false;
+#else
+	auto &p = g_videoReplace;
+	if (!g_Config.bVideoReplace) {
+		if (p.active || p.failed) {
+			VideoReplaceClose();
+		}
+		DoRelease(videoTexture_);
+		return false;
+	}
+	if (p.failed) {
+		return false;
+	}
+	if (!p.active && !VideoReplaceOpen()) {
+		return false;
+	}
+	if (VideoReplaceStep() || !videoTexture_) {
+		if (!p.haveFrame) {
+			return false;
+		}
+		DoRelease(videoTexture_);
+		Draw::TextureDesc desc{};
+		desc.type = Draw::TextureType::LINEAR2D;
+		desc.format = Draw::DataFormat::R8G8B8A8_UNORM;
+		desc.width = p.width;
+		desc.height = p.height;
+		desc.depth = 1;
+		desc.mipLevels = 1;
+		desc.generateMips = false;
+		desc.tag = "video_replace";
+		desc.initData.push_back(p.rgba.data());
+		videoTexture_ = draw_->CreateTexture(desc);
+	}
+	return videoTexture_ != nullptr;
+#endif
+}
+
+bool PresentationCommon::DrawVideoReplace(const DisplayLayoutConfig &config, const OutputParams &output, const FRect &gameRect) {
+	if (IsVREnabled() || UseCardboard(config) || output.pixelWidth <= 0 || output.pixelHeight <= 0) {
+		return false;
+	}
+	if (!UpdateVideoReplaceTexture()) {
+		return false;
+	}
+	// Fit inside the game rect, preserving aspect.
+	const float imgAspect = (float)videoTexture_->Width() / (float)videoTexture_->Height();
+	const float rectAspect = gameRect.w / gameRect.h;
+	float w = gameRect.w, h = gameRect.h;
+	if (imgAspect > rectAspect) {
+		h = w / imgAspect;
+	} else {
+		w = h * imgAspect;
+	}
+	const float x0 = gameRect.x + (gameRect.w - w) * 0.5f;
+	const float y0 = gameRect.y + (gameRect.h - h) * 0.5f;
+	Vertex verts[4] = {
+		{ x0, y0, 0, 0.0f, 0.0f, 0xFFFFFFFF },
+		{ x0 + w, y0, 0, 1.0f, 0.0f, 0xFFFFFFFF },
+		{ x0, y0 + h, 0, 0.0f, 1.0f, 0xFFFFFFFF },
+		{ x0 + w, y0 + h, 0, 1.0f, 1.0f, 0xFFFFFFFF },
+	};
+	const bool flipped = draw_->GetDeviceCaps().coordConvention == CoordConvention::OpenGL;
+	const float invDestW = 2.0f / output.pixelWidth;
+	const float invDestH = 2.0f / output.pixelHeight;
+	for (auto &v : verts) {
+		v.x = v.x * invDestW - 1.0f;
+		v.y = v.y * invDestH - 1.0f;
+		if (flipped)
+			v.y = -v.y;
+	}
+	draw_->UpdateBuffer(overlayVdata_, (const uint8_t *)verts, 0, sizeof(verts), Draw::UPDATE_DISCARD);
+	draw_->BindPipeline(texColor_);
+	Draw::VsTexColUB ub{};
+	memcpy(ub.WorldViewProj, output.rotMatrix.m, sizeof(float) * 16);
+	draw_->UpdateDynamicUniformBuffer(&ub, sizeof(ub));
+	draw_->BindTexture(0, videoTexture_);
+	draw_->BindSamplerStates(0, 1, &samplerLinear_);
+	draw_->BindVertexBuffer(overlayVdata_, 0);
+	Draw::Viewport viewport{ 0.0f, 0.0f, (float)output.pixelWidth, (float)output.pixelHeight, 0.0f, 1.0f };
+	draw_->SetViewport(viewport);
+	draw_->SetScissorRect(0, 0, output.pixelWidth, output.pixelHeight);
+	draw_->Draw(4, 0);
+	return true;
+}
+// Loads the custom UI background once. Returns false if there is none (or it failed to load).
+bool PresentationCommon::PrepareBackgroundTexture() {
+	if (bgTexture_)
+		return true;
+	if (bgTextureTried_)
+		return false;
+	bgTextureTried_ = true;
+
+	const Path bgPng = GetSysDirectory(DIRECTORY_SYSTEM) / "background.png";
+	const Path bgJpg = GetSysDirectory(DIRECTORY_SYSTEM) / "background.jpg";
+	if (!File::Exists(bgPng) && !File::Exists(bgJpg))
+		return false;
+	const Path &bgFile = File::Exists(bgPng) ? bgPng : bgJpg;
+
+	bgTexture_ = CreateTextureFromFile(draw_, bgFile.c_str(), ImageFileType::DETECT, true);
+	if (bgTexture_ && (bgTexture_->Width() <= 0 || bgTexture_->Height() <= 0)) {
+		DoRelease(bgTexture_);
+	}
+	return bgTexture_ != nullptr;
+}
+
+// Draws the background image over the whole output, cropped to fill (aspect preserved), before the game.
+// With gameRect set (non-buffered rendering, game already in the backbuffer), only the
+// strips outside gameRect are drawn, with UVs matching the full-screen image so the
+// picture is continuous behind the game. Returns true if something was drawn.
+bool PresentationCommon::DrawLetterboxBackground(const DisplayLayoutConfig &config, const OutputParams &output, const FRect *gameRect) {
+	if (IsVREnabled() || UseCardboard(config) || output.pixelWidth <= 0 || output.pixelHeight <= 0)
+		return false;
+	
+	const FRect &rc = gameRect ? *gameRect : rc_;
+	// Nothing to fill if the game already covers the entire output.
+	if ((gameRect || !(outputFlags_ & OutputFlags::PILLARBOX)) &&
+		rc.x <= 0.5f && rc.y <= 0.5f &&
+		rc.x + rc.w >= (float)output.pixelWidth - 0.5f &&
+		rc.y + rc.h >= (float)output.pixelHeight - 0.5f) {
+		return false;
+	}
+	
+	struct Strip { float x, y, w, h; };
+	Strip strips[4];
+	int stripCount = 0;
+	auto addStrip = [&](float x, float y, float w, float h) {
+		// Clamp to the output: the game rect can hang off an edge with offset/scale.
+		const float x1 = std::min(x + w, (float)output.pixelWidth);
+		const float y1 = std::min(y + h, (float)output.pixelHeight);
+		x = std::max(x, 0.0f);
+		y = std::max(y, 0.0f);
+		if (x1 - x > 0.5f && y1 - y > 0.5f) {
+			strips[stripCount++] = { x, y, x1 - x, y1 - y };
+		}
+	};
+	if (gameRect) {
+		addStrip(0.0f, 0.0f, rc.x, (float)output.pixelHeight);  // left
+		addStrip(rc.x + rc.w, 0.0f, (float)output.pixelWidth - (rc.x + rc.w), (float)output.pixelHeight);  // right
+		addStrip(rc.x, 0.0f, rc.w, rc.y);  // top
+		addStrip(rc.x, rc.y + rc.h, rc.w, (float)output.pixelHeight - (rc.y + rc.h));  // bottom
+	} else {
+		addStrip(0.0f, 0.0f, (float)output.pixelWidth, (float)output.pixelHeight);
+	}
+	if (stripCount == 0) {
+		return false;
+	}
+	
+	if (!PrepareBackgroundTexture())
+		return false;
+	
+	const float imgAspect = (float)bgTexture_->Width() / (float)bgTexture_->Height();
+	const float scrAspect = (float)output.pixelWidth / (float)output.pixelHeight;
+	float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+	if (imgAspect > scrAspect) {
+		// Image is wider than the screen, crop the sides.
+		const float w = scrAspect / imgAspect;
+		u0 = (1.0f - w) * 0.5f;
+		u1 = u0 + w;
+	} else {
+		// Image is taller than the screen, crop top and bottom.
+		const float h = imgAspect / scrAspect;
+		v0 = (1.0f - h) * 0.5f;
+		v1 = v0 + h;
+	}
+	
+	Vertex verts[16];
+	for (int i = 0; i < stripCount; i++) {
+		const Strip &s = strips[i];
+		const float su0 = u0 + (s.x / output.pixelWidth) * (u1 - u0);
+		const float su1 = u0 + ((s.x + s.w) / output.pixelWidth) * (u1 - u0);
+		const float sv0 = v0 + (s.y / output.pixelHeight) * (v1 - v0);
+		const float sv1 = v0 + ((s.y + s.h) / output.pixelHeight) * (v1 - v0);
+		verts[i * 4 + 0] = { s.x, s.y, 0, su0, sv0, 0xFFFFFFFF };  // TL
+		verts[i * 4 + 1] = { s.x + s.w, s.y, 0, su1, sv0, 0xFFFFFFFF };  // TR
+		verts[i * 4 + 2] = { s.x, s.y + s.h, 0, su0, sv1, 0xFFFFFFFF };  // BL
+		verts[i * 4 + 3] = { s.x + s.w, s.y + s.h, 0, su1, sv1, 0xFFFFFFFF };  // BR
+	}
+	// Same transform as DrawOverlay and the game quad.
+	const bool flipped = draw_->GetDeviceCaps().coordConvention == CoordConvention::OpenGL;
+	const float invDestW = 2.0f / output.pixelWidth;
+	const float invDestH = 2.0f / output.pixelHeight;
+	for (int i = 0; i < stripCount * 4; i++) {
+		verts[i].x = verts[i].x * invDestW - 1.0f;
+		verts[i].y = verts[i].y * invDestH - 1.0f;
+		if (flipped)
+			verts[i].y = -verts[i].y;
+	}
+	draw_->UpdateBuffer(overlayVdata_, (const uint8_t *)verts, 0, sizeof(Vertex) * 4 * stripCount, Draw::UPDATE_DISCARD);
+	
+	draw_->BindPipeline(texColor_);
+	Draw::VsTexColUB ub{};
+	memcpy(ub.WorldViewProj, output.rotMatrix.m, sizeof(float) * 16);
+	draw_->UpdateDynamicUniformBuffer(&ub, sizeof(ub));
+	draw_->BindTexture(0, bgTexture_);
+	draw_->BindSamplerStates(0, 1, &samplerLinear_);
+	draw_->BindVertexBuffer(overlayVdata_, 0);
+	
+	Draw::Viewport viewport{ 0.0f, 0.0f, (float)output.pixelWidth, (float)output.pixelHeight, 0.0f, 1.0f };
+	draw_->SetViewport(viewport);
+	draw_->SetScissorRect(0, 0, output.pixelWidth, output.pixelHeight);
+	for (int i = 0; i < stripCount; i++) {
+		draw_->Draw(4, i * 4);
+	}
+	return true;
+}
+
+bool PresentationCommon::DrawNonBufferedBackground(const DisplayLayoutConfig &config) {
+	const OutputParams output = GetOutput();
+	const FRect frame = GetScreenFrame(config.bIgnoreScreenInsets, output);
+	
+	// A Background overlay already fills the area around the game, same as in
+	// buffered rendering (see CopyToOutput). Don't draw over it.
+	OverlayLayout overlay;
+	const bool bgOverlay = GetOverlayLayout(config, frame.x, frame.y, frame.w, frame.h, &overlay) &&
+		overlay.layer == OverlayLayer::Background;
+	
+	// rc_ is only computed in RunPostshaderPasses, which non-buffered rendering
+	// does not run for the display framebuffer, so compute the game rect here.
+	// The rotation matches the other non-buffered paths (DrawPixels,
+	// DrawFramebufferToOutput), which lock it horizontal.
+	FRect gameRect;
+	CalculateDisplayOutputRect(config, &gameRect, 480.0f, 272.0f, frame, ROTATION_LOCKED_HORIZONTAL, output.orientation);
+	
+	bool drew = !bgOverlay && DrawLetterboxBackground(config, output, &gameRect);
+	drew = DrawVideoReplace(config, output, gameRect) || drew;
+	if (drew) {
+		draw_->Invalidate(InvalidationFlags::CACHED_RENDER_STATE);
+	}
+	return drew;
+}
+
 #ifdef __LIBRETRO__
 void PresentationCommon::CopyToLibretroVR() {
 	if (!srcFramebuffer_ && !srcTexture_) {
@@ -1259,10 +1667,18 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
 		drawOverlay = GetOverlayLayout(config, frame.x, frame.y, frame.w, frame.h, &overlay) && PrepareOverlayTexture(overlay);
 	}
 
+	// Fill the area around the game with the custom background, unless a Background overlay does that already.
+	const bool drewBackground = !(outputFlags_ & OutputFlags::NATIVE_SIZE) &&
+		!(drawOverlay && overlay.layer == OverlayLayer::Background) &&
+		DrawLetterboxBackground(config, output);
+
 	if (!srcFramebuffer_ && !srcTexture_) {
 		// Bound blank. Keep the overlay up though, so it doesn't flicker during loading and such.
+		DrawVideoReplace(config, output, rc_);
 		if (drawOverlay) {
 			DrawOverlay(overlay, output);
+		}
+		if (drawOverlay || drewBackground) {
 			draw_->Invalidate(InvalidationFlags::CACHED_RENDER_STATE);
 		}
 		presentedThisFrame_ = true;
@@ -1342,6 +1758,7 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
 		draw_->Draw(4, 0);
 	}
 
+	DrawVideoReplace(config, output, rc_);
 	if (drawOverlay && overlay.layer == OverlayLayer::Foreground) {
 		DrawOverlay(overlay, output);
 	}

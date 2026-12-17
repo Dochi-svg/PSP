@@ -186,6 +186,20 @@ void GameSettingsScreen::CreateTabs() {
 				return slider;
 			});
 		}
+		page->Header(SettingText::Raw("Dump / replace audio per channel"));
+		page->Custom(SettingText::Raw("Dump Audio"), [](UI::ViewGroup *parent) -> UI::View * {
+			return parent->Add(new UI::CheckBox(&g_Config.bDumpAudio, "Dump Audio (tulis <alamat>_<hash>.wav per channel ch1-ch8/src)"));
+		});
+		page->Custom(SettingText::Raw("Replace Audio"), [](UI::ViewGroup *parent) -> UI::View * {
+			return parent->Add(new UI::CheckBox(&g_Config.bAudioReplace, "Replace Audio (pakai file <alamat>_<hash>.wav editanmu)"));
+		});
+		page->Header(SettingText::Raw("Dump / replace video universal"));
+		page->Custom(SettingText::Raw("Dump Video"), [](UI::ViewGroup *parent) -> UI::View * {
+			return parent->Add(new UI::CheckBox(&g_Config.bDumpVideo, "Dump Video (rekam layar ke AVI FFV1, tanpa audio)"));
+		});
+		page->Custom(SettingText::Raw("Replace Video"), [](UI::ViewGroup *parent) -> UI::View * {
+			return parent->Add(new UI::CheckBox(&g_Config.bVideoReplace, "Replace Video (putar VIDEO/<gameID>/replace.mp4, tanpa audio)"));
+		});
 		page->Choice(SettingText::Raw("Reset efek shader ke default")).OnClick([host](UI::EventParams &) {
 			FxSettings::ResetToDefaults();
 			host->RecreatePageViews();

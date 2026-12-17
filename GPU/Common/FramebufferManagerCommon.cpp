@@ -1870,6 +1870,11 @@ void FramebufferManagerCommon::CopyDisplayToOutput(const DisplayLayoutConfig &co
 	if (useBufferedRendering_) {
 		presentation_->CopyToOutput(config);
 	} else {
+		// The game was drawn straight into the backbuffer, so there is no
+		// presentation pass to put the custom background under it. Fill the
+		// letterbox/pillarbox strips around the game rect instead, now that
+		// the game is done drawing.
+		presentation_->DrawNonBufferedBackground(config);
 		presentation_->NotifyPresent();
 	}
 }

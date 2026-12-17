@@ -186,6 +186,11 @@ public:
 
 	void RunPostshaderPasses(const DisplayLayoutConfig &config, OutputFlags flags, int uvRotation, float u0, float v0, float u1, float v1);
 	void CopyToOutput(const DisplayLayoutConfig &config);
+	// Non-buffered rendering: the game is already in the backbuffer, so fill only
+	// the letterbox/pillarbox area around it with the custom background.
+	bool DrawNonBufferedBackground(const DisplayLayoutConfig &config);
+	// MP4 replace overlay, video only. Draws over gameRect if enabled.
+	bool DrawVideoReplace(const DisplayLayoutConfig &config, const OutputParams &output, const FRect &gameRect);
 
 	void CalculateRenderResolution(const DisplayLayoutConfig &config, int *width, int *height, int *scaleFactor, bool *upscaling, bool *ssaa) const;
 
@@ -215,6 +220,13 @@ protected:
 	bool PrepareOverlayTexture(const OverlayLayout &layout);
 	void DrawOverlay(const OverlayLayout &layout, const OutputParams &output);
 
+	// Custom background (system/background.png|jpg) shown in the letterbox/pillarbox area.
+	bool PrepareBackgroundTexture();
+	bool UpdateVideoReplaceTexture();
+	// gameRect: if set, only the area outside it is filled (non-buffered rendering,
+	// where the game has already been drawn into the backbuffer).
+	bool DrawLetterboxBackground(const DisplayLayoutConfig &config, const OutputParams &output, const FRect *gameRect = nullptr);
+
 	bool UseCardboard(const DisplayLayoutConfig &config) const;
 	void GetCardboardSettings(const DisplayLayoutConfig &config, const OutputParams &output, CardboardSettings *cardboardSettings) const;
 	void CalculatePostShaderUniforms(int bufferWidth, int bufferHeight, int targetWidth, int targetHeight, const ShaderInfo *shaderInfo, PostShaderUniforms *uniforms) const;
@@ -233,6 +245,11 @@ protected:
 	Draw::Buffer *overlayVdata_ = nullptr;
 	Draw::Texture *overlayTexture_ = nullptr;
 	uint32_t overlayGeneration_ = 0xFFFFFFFF;
+
+	// Custom background image for the area around the game. Loaded lazily, once per device.
+	Draw::Texture *bgTexture_ = nullptr;
+	bool bgTextureTried_ = false;
+	Draw::Texture *videoTexture_ = nullptr;
 
 	std::vector<Draw::Pipeline *> postShaderPipelines_;
 	std::vector<Draw::Framebuffer *> postShaderFramebuffers_;

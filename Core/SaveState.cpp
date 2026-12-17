@@ -68,8 +68,8 @@
 #include "Core/HW/MMIO.h"
 #include "Core/MIPS/MeCore.h"
 
-#ifndef MOBILE_DEVICE
 #include "Core/AVIDump.h"
+#ifndef MOBILE_DEVICE
 #include "Core/HLE/__sceAudio.h"
 #endif
 
@@ -1201,17 +1201,17 @@ int g_screenshotFailures;
 	}
 
 	static void ResetAVDumping() {
-#ifndef MOBILE_DEVICE
 		if (g_Config.bSaveLoadResetsAVdumping) {
-			if (g_Config.bDumpFrames) {
+			if (g_Config.bDumpVideo) {
 				AVIDump::Stop();
 				AVIDump::Start(PSP_CoreParameter().renderWidth, PSP_CoreParameter().renderHeight);
 			}
+#ifndef MOBILE_DEVICE
 			if (g_Config.bDumpAudio) {
 				WAVDump::Reset();
 			}
-		}
 #endif
+		}
 	}
 
 	// Freeze-frame reloads its snapshot every frame, which would undo any other load right away. So a

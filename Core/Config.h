@@ -208,6 +208,9 @@ public:
 	bool bDumpAudio;
 	bool bGlslDump;     // tulis vs/fs*.glsl baru untuk shader yang belum punya file
 	bool bGlslReplace;  // pakai vs/fs*.glsl yang sudah ada sebagai pengganti shader
+	bool bAudioReplace;  // pakai WAV <alamat>_<hash>.wav per channel sebagai pengganti buffer audio game
+	bool bDumpVideo;  // rekam layar ke AVI FFV1, video saja
+	bool bVideoReplace;  // putar VIDEO/<gameID>/replace.mp4 menutupi rect game, video saja
 	bool bSaveLoadResetsAVdumping;
 	bool bShowSaveLoadIndicator;
 	bool bEnableLogging;

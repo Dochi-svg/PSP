@@ -48,9 +48,7 @@ using namespace std::placeholders;
 #include "Common/StringUtils.h"
 #include "Common/TimeUtil.h"
 
-#ifndef MOBILE_DEVICE
 #include "Core/AVIDump.h"
-#endif
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
 #include "Core/CoreTiming.h"
@@ -104,9 +102,7 @@ using namespace std::placeholders;
 #include "Windows/MainWindow.h"
 #endif
 
-#ifndef MOBILE_DEVICE
 static AVIDump avi;
-#endif
 
 class FadingChatButton : public UI::ChoiceWithValueDisplay {
 public:
@@ -508,14 +504,12 @@ EmuScreen::~EmuScreen() {
 
 	g_logManager.DisableOutput(LogOutput::RingBuffer);
 
-#ifndef MOBILE_DEVICE
-	if (g_Config.bDumpFrames && startDumping_)
+	if (g_Config.bDumpVideo && startDumping_)
 	{
 		avi.Stop();
 		g_OSD.Show(OSDType::MESSAGE_INFO, "AVI Dump stopped.", 2.0f);
 		startDumping_ = false;
 	}
-#endif
 
 	if (GetUIState() == UISTATE_EXIT)
 		g_Discord.ClearPresence();
@@ -1041,27 +1035,12 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
 		}
 		break;
 
-#ifndef MOBILE_DEVICE
 	case VIRTKEY_RECORD:
 		if (down) {
-			if (g_Config.bDumpFrames == g_Config.bDumpAudio) {
-				g_Config.bDumpFrames = !g_Config.bDumpFrames;
-				g_Config.bDumpAudio = !g_Config.bDumpAudio;
-			} else {
-				// This hotkey should always toggle both audio and video together.
-				// So let's make sure that's the only outcome even if video OR audio was already being dumped.
-				if (g_Config.bDumpFrames) {
-					AVIDump::Stop();
-					AVIDump::Start(PSP_CoreParameter().renderWidth, PSP_CoreParameter().renderHeight);
-					g_Config.bDumpAudio = true;
-				} else {
-					WAVDump::Reset();
-					g_Config.bDumpFrames = true;
-				}
-			}
+			// Video only, audio dump/replace has its own toggles.
+			g_Config.bDumpVideo = !g_Config.bDumpVideo;
 		}
 		break;
-#endif
 
 	case VIRTKEY_SAVE_STATE:
 		if (down) {
@@ -1724,16 +1703,15 @@ void EmuScreen::HandleFlip() {
 	Achievements::FrameUpdate();
 
 	// This video dumping stuff is bad. Or at least completely broken with frameskip..
-#ifndef MOBILE_DEVICE
-	if (g_Config.bDumpFrames && !startDumping_) {
+	if (g_Config.bDumpVideo && !startDumping_) {
 		auto sy = GetI18NCategory(I18NCat::SYSTEM);
 		avi.Start(PSP_CoreParameter().renderWidth, PSP_CoreParameter().renderHeight);
 		g_OSD.Show(OSDType::MESSAGE_INFO, sy->T("AVI Dump started."), 1.0f);
 		startDumping_ = true;
 	}
-	if (g_Config.bDumpFrames && startDumping_) {
+	if (g_Config.bDumpVideo && startDumping_) {
 		avi.AddFrame();
-	} else if (!g_Config.bDumpFrames && startDumping_) {
+	} else if (!g_Config.bDumpVideo && startDumping_) {
 		auto sy = GetI18NCategory(I18NCat::SYSTEM);
 		avi.Stop();
 		g_OSD.Show(OSDType::MESSAGE_INFO, sy->T("AVI Dump stopped."), 3.0f, "avi_dump");
@@ -1743,7 +1721,6 @@ void EmuScreen::HandleFlip() {
 		});
 		startDumping_ = false;
 	}
-#endif
 }
 
 bool EmuScreen::ShouldRunEmulation(ScreenRenderMode mode) const {
