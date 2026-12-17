@@ -103,6 +103,8 @@ using namespace std::placeholders;
 #endif
 
 static AVIDump avi;
+// startDumping_ member is guarded by MOBILE_DEVICE in EmuScreen.h, use a local.
+static bool s_startDumping = false;
 
 class FadingChatButton : public UI::ChoiceWithValueDisplay {
 public:
@@ -504,11 +506,11 @@ EmuScreen::~EmuScreen() {
 
 	g_logManager.DisableOutput(LogOutput::RingBuffer);
 
-	if (g_Config.bDumpVideo && startDumping_)
+	if (g_Config.bDumpVideo && s_startDumping)
 	{
 		avi.Stop();
 		g_OSD.Show(OSDType::MESSAGE_INFO, "AVI Dump stopped.", 2.0f);
-		startDumping_ = false;
+		s_startDumping = false;
 	}
 
 	if (GetUIState() == UISTATE_EXIT)
@@ -1703,15 +1705,15 @@ void EmuScreen::HandleFlip() {
 	Achievements::FrameUpdate();
 
 	// This video dumping stuff is bad. Or at least completely broken with frameskip..
-	if (g_Config.bDumpVideo && !startDumping_) {
+	if (g_Config.bDumpVideo && !s_startDumping) {
 		auto sy = GetI18NCategory(I18NCat::SYSTEM);
 		avi.Start(PSP_CoreParameter().renderWidth, PSP_CoreParameter().renderHeight);
 		g_OSD.Show(OSDType::MESSAGE_INFO, sy->T("AVI Dump started."), 1.0f);
-		startDumping_ = true;
+		s_startDumping = true;
 	}
-	if (g_Config.bDumpVideo && startDumping_) {
+	if (g_Config.bDumpVideo && s_startDumping) {
 		avi.AddFrame();
-	} else if (!g_Config.bDumpVideo && startDumping_) {
+	} else if (!g_Config.bDumpVideo && s_startDumping) {
 		auto sy = GetI18NCategory(I18NCat::SYSTEM);
 		avi.Stop();
 		g_OSD.Show(OSDType::MESSAGE_INFO, sy->T("AVI Dump stopped."), 3.0f, "avi_dump");
@@ -1719,7 +1721,7 @@ void EmuScreen::HandleFlip() {
 		g_OSD.SetClickCallback("avi_dump", [lastFilename]() {
 			System_ShowFileInFolder(lastFilename);
 		});
-		startDumping_ = false;
+		s_startDumping = false;
 	}
 }
 
