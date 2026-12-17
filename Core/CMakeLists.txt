@@ -100,14 +100,12 @@ list(APPEND CoreExtra
 	MIPS/LoongArch64/LoongArch64VfpuDot.h
 )
 
-if(NOT MOBILE_DEVICE)
-	list(APPEND CoreExtra
-		AVIDump.cpp
-		AVIDump.h
-		WaveFile.cpp
-		WaveFile.h
-	)
-endif()
+list(APPEND CoreExtra
+	AVIDump.cpp
+	AVIDump.h
+	WaveFile.cpp
+	WaveFile.h
+)
 
 if((MACOSX OR IOS) AND NOT LIBRETRO)
 	list(APPEND CoreExtra
