@@ -217,6 +217,11 @@ static void PreparePacket(AVPacket* pkt) {
 #endif
 
 void AVIDump::AddFrame() {
+#ifdef USE_FFMPEG
+	// Start() may have failed (file/encoder) and CloseFile() freed these.
+	if (!s_format_context || !s_codec_context || !s_scaled_frame)
+		return;
+#endif
 	u32 w = 0;
 	u32 h = 0;
 	if (g_Config.bDumpVideoOutput) {
@@ -306,7 +311,10 @@ Path AVIDump::LastFilename() {
 
 void AVIDump::Stop() {
 #ifdef USE_FFMPEG
-	av_write_trailer(s_format_context);
+	// ResetAVDumping() calls Stop() on savestate load even if dumping
+	// never actually started.
+	if (s_format_context)
+		av_write_trailer(s_format_context);
 	CloseFile();
 	s_file_index = 0;
 #endif
