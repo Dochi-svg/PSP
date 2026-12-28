@@ -81,7 +81,7 @@ static bool m_logAudio;
 // Dump/replace audio per channel, segmented, on Android too.
 //
 // A segment starts when a channel sounds after silence and closes after
-// 300 ms of silence, so streaming BGM is one file per song instead of one
+// 2 s of silence, so streaming BGM is one file per song instead of one
 // file per buffer. Files sit flat in DIRECTORY_AUDIO, distinguished only
 // by name: <discID>_ch<1-9>_<hash8>.wav, where ch9 is SRC/Output2 and
 // hash8 is FNV-1a 32 over the segment's first block. Which channel a game
@@ -90,6 +90,8 @@ static bool m_logAudio;
 // to an earlier dump on the same channel and the new file is discarded.
 // Replace plays <discID>_ch<1-9>_<hash8>.pcm, raw s16le stereo 44100 Hz,
 // from the segment start (a same-named .wav is accepted as fallback).
+// Silence needed to close a segment: 2 s at 44100 Hz, so speech pauses stay in one file.
+static const int kAudioSilenceCloseFrames = 88200;
 struct AudioSegment {
 	bool active = false;
 	bool fedThisBlock = false;
@@ -394,7 +396,7 @@ static void __AudioFeedSegment(int index, const s16 *stereo, u32 frames) {
 		seg.pcm.insert(seg.pcm.end(), stereo, stereo + frames * 2);
 	}
 	seg.silenceFrames = peak <= 64 ? seg.silenceFrames + (int)frames : 0;
-	if (seg.silenceFrames > 13230 || seg.pcm.size() / 2 > (size_t)hwSampleRate * 600) {
+	if (seg.silenceFrames > kAudioSilenceCloseFrames || seg.pcm.size() / 2 > (size_t)hwSampleRate * 600) {
 		__AudioCloseSegment(index);
 	}
 }
@@ -405,7 +407,15 @@ static void __AudioSegmentTick() {
 		AudioSegment &seg = g_segments[i];
 		if (seg.active && !seg.fedThisBlock) {
 			seg.silenceFrames += hwBlockSize;
-			if (seg.silenceFrames > 13230) {
+			// Keep the pause in the dump (the close trims it if it is at the end),
+			// and keep the replacement running so it stays in sync.
+			if (g_Config.bDumpAudio) {
+				seg.pcm.insert(seg.pcm.end(), (size_t)hwBlockSize * 2, (s16)0);
+			}
+			if (seg.replace) {
+				seg.replaceCursor += hwBlockSize;
+			}
+			if (seg.silenceFrames > kAudioSilenceCloseFrames) {
 				__AudioCloseSegment(i);
 			}
 		}

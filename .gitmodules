@@ -1,9 +1,3 @@
-[submodule "libretro/libretro-common"]
-	path = libretro/libretro-common
-	url = https://github.com/libretro/libretro-common.git
-[submodule "pspautotests"]
-	path = pspautotests
-	url = https://github.com/hrydgard/pspautotests.git
 [submodule "ext/armips"]
 	path = ext/armips
 	url = https://github.com/Kingcom/armips.git
@@ -41,15 +35,9 @@
 [submodule "ext/libadrenotools"]
 	path = ext/libadrenotools
 	url = https://github.com/hrydgard/libadrenotools.git
-[submodule "ext/OpenXR-SDK"]
-	path = ext/OpenXR-SDK
-	url = https://github.com/KhronosGroup/OpenXR-SDK.git
 [submodule "ext/lua"]
 	path = ext/lua
 	url = https://github.com/hrydgard/ppsspp-lua.git
-[submodule "ext/freetype"]
-	path = ext/freetype
-	url = https://github.com/hrydgard/freetype.git
 [submodule "ext/nanosvg"]
 	path = ext/nanosvg
 	url = https://github.com/hrydgard/nanosvg.git
@@ -57,9 +45,6 @@
 	path = ext/aemu_postoffice
 	url = https://github.com/Kethen/aemu_postoffice.git
 	branch = ppsspp
-[submodule "frametests"]
-	path = frametests
-	url = https://github.com/hrydgard/ppsspp-frametest-ci.git
 [submodule "ext/oboe"]
 	path = ext/oboe
 	url = https://github.com/google/oboe.git
